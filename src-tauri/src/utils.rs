@@ -54,6 +54,13 @@ pub fn cancel_current_operation(app: &AppHandle) {
         .try_state::<Arc<crate::session::SessionTracker>>()
         .and_then(|t| t.current_session_id());
 
+    // A cancel aborts everything — including any delayed paste armed by
+    // the session being cancelled. Without this, a pending paste can fire
+    // after the cancel completes (send_input/send_external_input
+    // invalidate on new-session starts; cancel is the other invalidation
+    // point).
+    crate::pending_paste::cancel_for_new_session();
+
     // CRITICAL: Cancel streaming transcription FIRST (uses StreamingCancelFlag, no lock needed).
     // This must happen before any other operations to stop live captions immediately,
     // preventing wasted GPU work on partial audio that will be discarded anyway.

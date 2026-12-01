@@ -140,7 +140,7 @@ pub enum AppState {
 /// Emit an `app-state` event to both the overlay window and the main window.
 /// This provides a single source of truth for frontend state, supplementing
 /// the existing `show-overlay`/`hide-overlay` events during the migration period.
-pub fn emit_app_state(app: &AppHandle, state: &AppState) {
+pub fn emit_app_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     // Emit to overlay window (primary consumer)
     if let Some(overlay) = app.get_webview_window("recording_overlay") {
         let _ = overlay.emit("app-state", state);
@@ -1001,6 +1001,14 @@ impl CoordinatorCore {
                     self.transition_to(Stage::Idle);
                     self.sync_state(active_use, current_state);
                 }
+                // Idle-transition hide: when the coordinator decides Idle the NSPanel
+                // must actually be hidden at the OS level — the guarded hides in the
+                // pipeline are suppressed during active stages, and re-shows (stop's
+                // show_transcribing_overlay, the async task's show_processing_overlay)
+                // can land after cancel_current_operation's force_hide. force_hide hops
+                // to the main thread; any show for a session started by a LATER command
+                // is queued after it (FIFO), so a new recording's panel always wins.
+                crate::overlay::force_hide_recording_overlay(app);
                 if was_active {
                     info!("Cancel received, resetting handy-keys pressed-hotkey state");
                     let t = Instant::now();
@@ -1031,6 +1039,13 @@ impl CoordinatorCore {
                     self.hard_cap_extension = Duration::ZERO;
                     self.transition_to(Stage::Idle);
                     self.sync_state(active_use, current_state);
+                    // Terminal Processing→Idle: hide the panel here. The async task's tail
+                    // hides are guarded by is_active_use() and are suppressed while the
+                    // stage is Processing, so without this the panel can linger while the
+                    // frontend renders null. MUST stay BEFORE the pending_press branch: a
+                    // drain-started recording's show is queued later on the main thread
+                    // (FIFO) and must land after this hide.
+                    crate::overlay::force_hide_recording_overlay(app);
                     info!("Session complete, resetting handy-keys pressed-hotkey state");
                     crate::shortcut::handy_keys::reset_all_pressed_hotkeys(app);
                     // Pipeline drained: start a press that arrived while the
@@ -1709,6 +1724,10 @@ impl TranscriptionCoordinator {
 
                     // Wrap ALL recovery work in catch_unwind so a secondary panic
                     // (e.g. in set_tray_state) doesn't kill the coordinator thread.
+                    // Clear active_use BEFORE the hide below so its is_active_use guard
+                    // passes; otherwise the guarded hide is suppressed and panic recovery
+                    // leaves a visible panel over an Idle coordinator.
+                    active_use_clone.store(false, Ordering::SeqCst);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // Reset audio recorder if it's stuck in Recording state.
                         // This is the key fix for "stop doesn't work after a panic" —
@@ -1724,7 +1743,6 @@ impl TranscriptionCoordinator {
                         crate::utils::set_tray_state(&app, crate::utils::TrayIconState::Idle);
                     }));
 
-                    active_use_clone.store(false, Ordering::SeqCst);
                     if let Ok(mut guard) = current_state_clone.write() {
                         *guard = AppState::Idle {
                             session_id: current_session,
@@ -2043,6 +2061,14 @@ fn start(
                 app,
             );
         }
+        // The action already showed the overlay before the recorder check
+        // failed (e.g. TranscribeAction::start's show_recording_overlay), and
+        // with the stage rolled back to Idle nothing else will hide it — the
+        // async task never starts. A visible "recording"-state panel over an
+        // Idle coordinator is the invisible click-blocking panel bug (that
+        // state does not force click-through, so cursor entry flips the panel
+        // to click-accepting).
+        crate::overlay::force_hide_recording_overlay(app);
     }
 }
 

@@ -1,5 +1,34 @@
 # Handy-Fork Learning Log
 
+## Cmd+Escape cancel leaves a visible-but-empty NSPanel that blocks clicks (2026-12-01)
+
+### Problem
+
+- After a Cmd+Escape cancel, the overlay NSPanel could stay on screen with the frontend already rendering nothing ("visible-but-invisible-content") and intercept clicks: the cursor merely entering its rect flipped it to click-accepting (`mouseEntered` swizzle), so the ghost panel swallowed clicks aimed at apps underneath until another session showed/hid it.
+
+### Root Cause
+
+- Three Idle transitions never hid the panel at the OS level, and the remaining hides were either suppressed or left it click-accepting:
+  - `CoordinatorCore::process_command`'s `Command::Cancel` and `Command::ProcessingFinished` arms only mutated stage/shared state — no OS-level hide. The pipeline's own hides (`hide_recording_overlay`) are guarded by `is_active_use()`, which still reads true while the stage is Processing, so they no-op exactly when the panel needs to disappear.
+  - `cancel_current_operation` did call `force_hide_recording_overlay`, but a stop can re-show the overlay afterwards (stop's `show_transcribing_overlay`, the async task's `show_processing_overlay`), landing after the force-hide on the main-thread queue.
+  - `start()`'s START-ROLLBACK else-branch (`is_recording_effective()` false after the action already showed the recording overlay) rolled the stage back to Idle but hid nothing — a Recording-state panel over an Idle coordinator, and that state does not force click-through.
+  - Hides pre-set the panel click-ACCEPTING (`set_ignores_mouse_events(false)` before `hide()`), so any missed re-show came up blocking instead of pass-through.
+  - Panic recovery stored `active_use = false` only AFTER the guarded hide inside the recovery `catch_unwind`, so the guard suppressed that hide too.
+- Related staleness: a cancelled session's armed delayed paste (`pending_paste`) was only invalidated on new-session starts (`send_input`/`send_external_input`), never on cancel, so it could fire after the cancel completed.
+
+### Fix
+
+- Unconditional OS-level hide on every coordinator Idle transition, placed per-transition so FIFO main-thread ordering keeps a new session's show after the hide:
+  - `Command::Cancel` arm (after the transition if/else-if, before the `was_active` block): `crate::overlay::force_hide_recording_overlay(app)`.
+  - `Command::ProcessingFinished` arm: hide right after the terminal `Stage::Idle` `sync_state`, INSIDE the Processing-stage + stale-session guard (Confirming and stale sessions never hide), and BEFORE the `pending_press` drain branch so a drain-started recording's show queues after it.
+  - `start()` START-ROLLBACK else-branch: hide after the stage rollback so a failed start cannot leave a visible panel.
+  - Panic recovery: moved `active_use_clone.store(false, ...)` to BEFORE the recovery `catch_unwind` so the existing guarded hide passes its guard (guard 1 — session id — still protects new sessions; kept as a guarded hide, not force).
+- Click-through-on-hide hardening in `overlay.rs`:
+  - `force_hide_recording_overlay` main-thread closure now also resets `OVERLAY_CAN_BECOME_KEY` (a stale true from a cancelled router edit made the swizzled `mouseExited` skip restoring click-through for future sessions) and leaves the hidden panel click-THROUGH (`set_ignores_mouse_events(true)`) — `show_overlay_state_main` always re-arms pass-through after `show()`, so the show path is unaffected.
+  - `hide_recording_overlay`'s guard-passing branch flipped to `set_ignores_mouse_events(true)` with the same reasoning: a hidden panel must never intercept clicks; a missed re-show now comes up pass-through instead of blocking.
+- `cancel_current_operation` now calls `crate::pending_paste::cancel_for_new_session()` right after the `cancelled_sid` snapshot, so a cancel invalidates the session's armed delayed paste.
+- Compilation adaptation (semantics unchanged): `force_hide_recording_overlay` and `emit_app_state` are now generic over `<R: Runtime>` (matching the existing `reset_all_pressed_hotkeys<R: Runtime>` precedent) because the new call sites live in `CoordinatorCore::process_command`, which the test harness drives with a mock Tauri runtime; the macOS panel conversion spells the turbofish `RecordingOverlayPanel<R>` (the `tauri_panel!` macro generates a generic struct).
+
 ## Chord hotkey reaction-time collisions: tap floor + stop-press grace in the coordinator (2026-11-23)
 
 ### Problem

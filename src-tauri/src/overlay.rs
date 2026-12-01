@@ -6,7 +6,7 @@ use log::{debug, info};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime};
 
 use crate::transcription_coordinator::TranscriptionCoordinator;
 
@@ -1412,14 +1412,15 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
                 // Reset force click-through so next show starts with clean state.
                 OVERLAY_FORCE_CLICK_THROUGH.store(false, Ordering::SeqCst);
 
-                // On macOS, reset ignores_mouse_events to false (accept events)
-                // before hiding, so the next show starts with a clean state.
-                // show_overlay_state will set ignores_mouse_events(true) again
-                // when the overlay reappears.
+                // On macOS, leave the panel click-THROUGH when hiding: a hidden panel
+                // must never intercept clicks. show_overlay_state_main re-arms
+                // ignores_mouse_events(true) after show(), so this does not affect the
+                // normal show path; it only makes a missed re-show come up pass-through
+                // instead of click-blocking.
                 #[cfg(target_os = "macos")]
                 {
                     if let Ok(panel) = window_clone.to_panel::<RecordingOverlayPanel>() {
-                        panel.set_ignores_mouse_events(false);
+                        panel.set_ignores_mouse_events(true);
                     }
                 }
                 let _ = window_clone.hide();
@@ -1434,7 +1435,7 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
 /// Used for cancel operation where the overlay must close regardless of state.
 ///
 /// FIXED: Removed thread spawn to prevent orphaned threads on crash.
-pub fn force_hide_recording_overlay(app_handle: &AppHandle) {
+pub fn force_hide_recording_overlay<R: Runtime>(app_handle: &AppHandle<R>) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Emit force: true to bypass the frontend state check for cancel
         let _ = overlay_window.emit("hide-overlay", serde_json::json!({ "force": true }));
@@ -1450,12 +1451,20 @@ pub fn force_hide_recording_overlay(app_handle: &AppHandle) {
             // Reset force click-through so next show starts with clean state.
             OVERLAY_FORCE_CLICK_THROUGH.store(false, Ordering::SeqCst);
 
-            // On macOS, reset ignores_mouse_events to false before hiding,
-            // so the next show starts with a clean state.
+            // Reset the key-window flag: while it is true, the swizzled
+            // mouseExited skips restoring click-through, so a stale true from a
+            // cancelled router edit keeps future sessions' panels click-accepting
+            // after the cursor leaves. force_hide only fires on abort/terminal
+            // transitions, never mid-edit (ProcessingFinished no-ops on Confirming).
             #[cfg(target_os = "macos")]
             {
-                if let Ok(panel) = window_clone.to_panel::<RecordingOverlayPanel>() {
-                    panel.set_ignores_mouse_events(false);
+                OVERLAY_CAN_BECOME_KEY.store(false, Ordering::SeqCst);
+                // Leave the panel click-THROUGH while hidden: a hidden panel must
+                // never block clicks. show_overlay_state_main always re-arms
+                // ignores_mouse_events(true) after show(), so this is invisible to
+                // the normal show path.
+                if let Ok(panel) = window_clone.to_panel::<RecordingOverlayPanel<R>>() {
+                    panel.set_ignores_mouse_events(true);
                 }
             }
             let _ = window_clone.hide();
