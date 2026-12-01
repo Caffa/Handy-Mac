@@ -2,19 +2,27 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-11-23
+updated: 2026-12-01
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
 ## Where it stands
 
-- On branch `feature/voice-insert-api` (tip 18849f69): fuzzy fallback tier in `apply_word_replacements` (audio_toolkit/text.rs) — Exact Replacements mode now fuzzy-corrects 1–3-word n-grams against replacement strings of ≥8 normalized ASCII chars via the existing find_best_match scoring (normalized Levenshtein + Soundex ×0.3 boost, threshold from settings.word_correction_threshold, default 0.18); one table entry now fixes Parakeet's "Zattell Casten" mishearings of "Zettelkasten"; 18 apply_word_replacements tests (12 migrated + 6 new) + 303 text::tests pass.
+- On branch `feature/voice-insert-api` (tip 3c41d46f): the "invisible overlay blocks clicks after Cmd+Escape cancel" bug is fixed — the transcription coordinator now force-hides the overlay panel on every route back to Idle (Command::Cancel, Command::ProcessingFinished, and the start() rollback path), the hide path re-arms panel click-through before concealing, force_hide resets OVERLAY_CAN_BECOME_KEY, and cancelling also aborts pending delayed pastes; 719 lib tests pass, build green, pushed to origin.
+- Fuzzy fallback tier in `apply_word_replacements` (audio_toolkit/text.rs, 18849f69): Exact Replacements mode fuzzy-corrects 1–3-word n-grams against replacement strings ≥8 chars (normalized Levenshtein + Soundex ×0.3, threshold from settings.word_correction_threshold, default 0.18); one table entry now fixes Parakeet's "Zattell Casten" mishearings of "Zettelkasten"; 18 apply_word_replacements tests + 303 text::tests pass.
 - Reaction-time timing fixes for the recording hotkey coordinator (transcription_coordinator.rs, f900ae50): 450ms minimum tap window at both release sites, a 500ms grace that swallows same-binding keyboard stop presses right after recording starts (external triggers, cancels, and other bindings exempt), grace measured from the immutable recording start rather than the VAD-slid timestamp; coordinator tests 65→80.
 - Mic retention across fallback (a636ba86) landed: the selected mic survives default-fallback, and MicrophoneSelector shows the retained-but-absent mic as a disabled option.
-- Runtime verification still pending: fuzzy word replacements, AirPods Pro mute-gesture fix, delayed-paste web-field detection, voice insert API Phase 1, live-captions pre-buffer fix.
-- Planned next: patch the two VAD-slide timing bugs surfaced in the timing review (300s silence timeout / 30s warning unreachable in the live loop — recordings run to the 1h hard cap — and live hold-release tap/hold detection measuring `held` from the slid `since` rather than `started_at`); then Phase 2 — exact token placement via split transcription; Phase 3 — Obsidian "Link Dictate Co" plugin.
+- Awaiting Pamela's runtime checks: the Cmd+Escape overlay fix, fuzzy word replacements, AirPods Pro mute-gesture fix, delayed-paste web-field detection, voice insert API Phase 1, live-captions pre-buffer fix. Planned next: two VAD-slide timing bugs from the timing review (300s silence timeout / 30s warning unreachable in the live loop, and live hold-release detection measuring held from the slid `since`); then Phase 2 — exact token placement via split transcription; Phase 3 — Obsidian "Link Dictate Co" plugin.
 
 ## Log
+
+### 2026-12-01 — Invisible overlay blocks clicks after Cmd+Escape cancel, fixed
+
+Fixed the bug where the hidden overlay panel kept swallowing clicks after cancelling with Cmd+Escape (commit 3c41d46f, pushed to origin): the transcription coordinator now calls overlay::force_hide_recording_overlay on Command::Cancel, Command::ProcessingFinished, and the START-ROLLBACK path in start(), panic recovery clears active_use before the guarded hide, overlay.rs hide functions re-arm the panel's click-through (set_ignores_mouse_events(true)) before concealing, force_hide resets OVERLAY_CAN_BECOME_KEY, and utils.rs cancel_current_operation also cancels pending delayed pastes. Root cause and fix recorded in learning-log.md. Verified: cargo check clean, 719 lib tests pass, bun run build passes.
+
+Next: Pamela confirms clicking into other apps works normally right after a Cmd+Escape cancel.
+
+https://discord.com/channels/1486966847810043924/1576906491561254984
 
 ### 2026-11-23 — Fuzzy fallback for word replacements
 
