@@ -2,19 +2,28 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-12-04
+updated: 2026-12-05
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
 ## Where it stands
 
-- On branch `feature/voice-insert-api` (tip 727af644): deterministic, token-aware punctuation tidying at voice-insert splice joins landed in src-tauri/src/voice_insert/splice.rs (cd2cc4af, 68271222, 727af644) — gated pre-token strip of sentence-final punctuation runs, gated post-token demote to ",", ungated attach of kept punctuation, all through the shared splice_display choke point; token text never mutated, no-token output byte-identical; 39 splice tests (25+ new), voice_insert suite 59 green, pushed to origin.
+- On branch `feature/voice-insert-api` (tip 61680c9f): voice-insert tokens now persist in history — new nullable `delivered_text` column (Migration 13) written only when tokens were spliced into actually-pasted text (dictation success + router no-router fallback), cleared on retranscribe, and shown raw in the history UI/copy/search; 748 lib tests pass, clippy/fmt clean, bun run build green.
+- Deterministic, token-aware punctuation tidying at voice-insert splice joins landed in src-tauri/src/voice_insert/splice.rs (cd2cc4af, 68271222, 727af644) — gated pre-token strip of sentence-final punctuation runs, gated post-token demote to ",", ungated attach of kept punctuation, all through the shared splice_display choke point; token text never mutated, no-token output byte-identical; 39 splice tests (25+ new), voice_insert suite 59 green, pushed to origin.
 - Fuzzy fallback tier in `apply_word_replacements` (audio_toolkit/text.rs, 18849f69): Exact Replacements mode fuzzy-corrects 1–3-word n-grams against replacement strings ≥8 chars (normalized Levenshtein + Soundex ×0.3, threshold from settings.word_correction_threshold, default 0.18); one table entry now fixes Parakeet's "Zattell Casten" mishearings of "Zettelkasten"; 18 apply_word_replacements tests + 303 text::tests pass.
 - Reaction-time timing fixes for the recording hotkey coordinator (transcription_coordinator.rs, f900ae50): 450ms minimum tap window at both release sites, a 500ms grace that swallows same-binding keyboard stop presses right after recording starts (external triggers, cancels, and other bindings exempt), grace measured from the immutable recording start rather than the VAD-slid timestamp; coordinator tests 65→80.
 - Mic retention across fallback (a636ba86) landed: the selected mic survives default-fallback, and MicrophoneSelector shows the retained-but-absent mic as a disabled option.
 - Awaiting Pamela's runtime checks: the Cmd+Escape overlay fix, fuzzy word replacements, AirPods Pro mute-gesture fix, delayed-paste web-field detection, voice insert API Phase 1, live-captions pre-buffer fix, splice-point punctuation tidying. Planned next: two VAD-slide timing bugs from the timing review (300s silence timeout / 30s warning unreachable in the live loop, and live hold-release detection measuring held from the slid `since`); then Phase 2 — exact token placement via split transcription; Phase 3 — Obsidian "Link Dictate Co" plugin.
 
 ## Log
+
+### 2026-12-05 — Voice-insert tokens persisted in history (delivered_text)
+
+History now keeps what was actually pasted when voice-insert tokens were spliced in (commits 7084af1a, bb0cd0f1, 61680c9f, pushed to origin): Migration 13 adds the nullable transcription_history.delivered_text column, written by the dictation success path at save time and by the new update_delivered_text in the router no-router fallback, cleared to NULL by retranscribe/regenerate, and NULL everywhere nothing was spliced (router-configured mode stays token-free — Phase-1 limitation unchanged). The history list, copy button, and search now use delivered_text ?? transcription_text, rendering raw [[Target|Alias]] literals (styled token rendering deferred). Verified: 748 lib tests pass including 2 new history tests (round-trip through a production-backed SELECT, retranscribe clears delivered_text), clippy warning profile byte-identical to baseline, cargo fmt clean, bun run build green; the single cargo-test doctest failure (noise_suppression.rs) is pre-existing on the branch baseline.
+
+Next: Pamela dictates with tokens inserted and confirms history shows, copies, and searches the delivered wikilink text.
+
+https://discord.com/channels/1486966847810043924/1578442679707238505
 
 ### 2026-12-04 — Deterministic punctuation tidying at voice-insert splice joins
 

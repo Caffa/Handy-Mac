@@ -109,6 +109,29 @@ Out of scope, kept verbatim by design: fullwidth/CJK punctuation (`。，！…`
 - Tokens start arriving with prose-style content (not wikilinks) where a lowercase first letter does not imply continuation — gate on token shape.
 - Phase 2 split-transcription lands (exact time placement) — the tidy stays valid (it is join-local) but its trigger points move.
 
+## 2026-12-05: Voice-insert tokens persisted in history (delivered_text)
+
+### Status
+
+**Accepted**
+
+### Context
+
+The voice insert API splices tokens into the text that is actually pasted — strictly after LLM post-processing in dictation, and in the paste-fallback when no router script is configured — but `transcription_history.transcription_text` only ever stored the spoken transcription. After the paste, the history UI, its copy button, and its search all showed the token-free spoken text, so the `[[Target|Alias]]` the user actually delivered into their editor was unrecoverable from history. Retranscribe/regenerate (`update_transcription`) replaces the spoken text on retry, which would leave any stored pasted text stale.
+
+### Decision
+
+- **New nullable column `transcription_history.delivered_text` (Migration 13) — the final text as actually pasted, written only when tokens were spliced into it.** The dictation success path passes it at `save_entry_with_vad` (`actions/transcribe.rs`); the router no-router fallback calls the new `update_delivered_text` after computing the pasted text (`actions/router.rs`). Every other path stores NULL: router-configured mode (it delivers token-free text — Phase-1 limitation, unchanged) and all failure paths (nothing was pasted).
+- **Retranscribe/regenerate clears it.** `update_transcription` sets `delivered_text = NULL` in its UPDATE: the retried transcription has not been spliced or pasted yet.
+- **History shows the delivered text when present, as raw literal wikilink text** (`delivered_text ?? transcription_text` for display and copy; search matches either text). Styled/clickable token rendering is deferred — the raw `[[Target|Alias]]` literal is shown for now. Ground-truth editing stays anchored to `transcription_text` (ground truth = what was spoken, not injected tokens).
+
+### Reconsider when
+
+- Styled/clickable token rendering in history is requested.
+- Retry should re-splice tokens into the retranscribed text (today the retry clears `delivered_text`).
+- Phase 2 exact placement lands (split transcription changes what "delivered" means per entry).
+- Router-configured mode starts splicing tokens (then its save should write `delivered_text` too).
+
 ## 2026-11-16: Voice insert API (localhost HTTP → live-token splice into transcription)
 
 ### Status
@@ -123,7 +146,7 @@ External tools (scripts, an eventual Obsidian plugin) need to inject text into a
 
 - **Transport: localhost-only, hand-rolled HTTP/1.1 parsed with `httparse`** (the only new dependency). Bind 127.0.0.1 only, one request per connection (`Connection: close`, no keep-alive), `Transfer-Encoding` rejected with 501, per-request handling panic-isolated via `catch_unwind` → 500. `tiny_http` is unmaintained; axum/hyper drag a server framework in for three endpoints (POST /insert, GET /state, GET /health). Auth is a bearer token (sha256 over pid + clock nanos + counter, persisted in settings, mirrored into a shared `Arc<RwLock<String>>` so regeneration applies without restart). The server gates on `AppState::Recording` only — Confirming/UsbCycling answer 409. A bind failure logs and continues app startup; the server never blocks boot.
 - **Registry keyed by `SessionId`, owned outside the coordinator.** `VoiceInsertRegistry` is managed Tauri state beside `SessionTracker`; the actions hook `begin`/`finalize`/`take_final` into the recording lifecycle and the coordinator never learns about it. `begin` replaces any previous Active wholesale — self-cleaning on cancel/timeout/USB-cycle; no teardown path to forget.
-- **Splice strictly AFTER `process_transcription_output`.** The LLM post-process and Chinese-variant conversion run on the raw transcription and never see token text, so they cannot rewrite, translate, or "clean" it. History entries stay token-free. Known intentional behavior change: a recording with tokens but no speech still pastes (the dead-mic skip is bypassed when tokens exist).
+- **Splice strictly AFTER `process_transcription_output`.** The LLM post-process and Chinese-variant conversion run on the raw transcription and never see token text, so they cannot rewrite, translate, or "clean" it. History entries stay token-free. (Superseded 2026-12-05 — delivered_text; see the 2026-12-05 ADR.) Known intentional behavior change: a recording with tokens but no speech still pastes (the dead-mic skip is bypassed when tokens exist).
 - **Phase 1 anchors are approximate fractions**: char fraction against the display meter's monotonic max (batch-fallback lengths are non-monotonic, so the meter takes a max), falling back to elapsed-time fraction when no display text was seen, word-boundary-snapped (5-char forward scan, CJK-safe by char indexing). Every live-captions emission re-splices from the same base string (`splice_display` at `min(chars_anchor, len)`), which defeats the 2.5s rewrite without any frontend state.
 - **Colored alias display is frontend-only.** Live captions render `[[Target|Alias]]` as a colored inline `Alias` (indigo accent, brackets stripped); the final pasted text keeps the full wikilink syntax.
 
