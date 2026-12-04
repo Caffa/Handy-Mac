@@ -73,6 +73,9 @@ static MIGRATIONS: &[M] = &[
     // Migration 12: Add file_name_vad column for VAD-filtered recording reference.
     // The main file_name now stores the raw (unfiltered) recording.
     M::up("ALTER TABLE transcription_history ADD COLUMN file_name_vad TEXT;"),
+    // Migration 13: Add delivered_text column — the final text as actually pasted,
+    // including spliced voice-insert tokens (NULL when no tokens were spliced).
+    M::up("ALTER TABLE transcription_history ADD COLUMN delivered_text TEXT;"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -129,6 +132,9 @@ pub struct HistoryEntry {
     pub saved: bool,
     pub title: String,
     pub transcription_text: String,
+    /// Final text as actually pasted, including spliced voice-insert tokens;
+    /// set only when tokens were spliced.
+    pub delivered_text: Option<String>,
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
     pub post_process_requested: bool,
@@ -381,6 +387,7 @@ impl HistoryManager {
             "quality",
             "speech_speed",
             "file_name_vad",
+            "delivered_text",
         ];
 
         // Get actual columns from the database
@@ -425,6 +432,7 @@ impl HistoryManager {
                 "routing_result" => "routing_result TEXT",
                 "tags" => "tags TEXT",
                 "file_name_vad" => "file_name_vad TEXT",
+                "delivered_text" => "delivered_text TEXT",
                 // Base columns should never be missing (table creation), but handle gracefully
                 _ => {
                     warn!("Unexpected missing column '{}', skipping", column);
@@ -461,6 +469,7 @@ impl HistoryManager {
             saved: row.get("saved")?,
             title: row.get("title")?,
             transcription_text: row.get("transcription_text")?,
+            delivered_text: row.get("delivered_text").unwrap_or(None),
             // Handle optional columns that may not exist in older databases
             post_processed_text: row.get("post_processed_text").unwrap_or(None),
             post_process_prompt: row.get("post_process_prompt").unwrap_or(None),
@@ -491,6 +500,7 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         model_id: Option<String>,
         routed: bool,
+        delivered_text: Option<String>,
     ) -> Result<HistoryEntry> {
         self.save_entry_with_vad(
             file_name,
@@ -501,6 +511,7 @@ impl HistoryManager {
             model_id,
             routed,
             None,
+            delivered_text,
         )
     }
 
@@ -515,6 +526,7 @@ impl HistoryManager {
         model_id: Option<String>,
         routed: bool,
         file_name_vad: Option<String>,
+        delivered_text: Option<String>,
     ) -> Result<HistoryEntry> {
         let timestamp = Utc::now().timestamp();
         let title = self.format_timestamp_title(timestamp);
@@ -527,19 +539,21 @@ impl HistoryManager {
                 saved,
                 title,
                 transcription_text,
+                delivered_text,
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
                 model_id,
                 routed,
                 file_name_vad
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 &file_name,
                 timestamp,
                 false,
                 &title,
                 &transcription_text,
+                &delivered_text,
                 &post_processed_text,
                 &post_process_prompt,
                 post_process_requested,
@@ -556,6 +570,7 @@ impl HistoryManager {
             saved: false,
             title,
             transcription_text,
+            delivered_text,
             post_processed_text,
             post_process_prompt,
             post_process_requested,
@@ -595,12 +610,46 @@ impl HistoryManager {
         model_id: Option<String>,
     ) -> Result<HistoryEntry> {
         let conn = self.get_connection()?;
+        let entry = Self::update_transcription_with_conn(
+            &conn,
+            id,
+            transcription_text,
+            post_processed_text,
+            post_process_prompt,
+            model_id,
+        )?;
+
+        debug!("Updated transcription for history entry {}", id);
+
+        if let Err(e) = (HistoryUpdate::Updated {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(entry)
+    }
+
+    /// UPDATE + re-select shared by `update_transcription` and the tests.
+    /// A retranscription replaces the spoken text, so any delivered text from
+    /// the previous paste (spliced voice-insert tokens) is stale — cleared to NULL.
+    fn update_transcription_with_conn(
+        conn: &Connection,
+        id: i64,
+        transcription_text: String,
+        post_processed_text: Option<String>,
+        post_process_prompt: Option<String>,
+        model_id: Option<String>,
+    ) -> Result<HistoryEntry> {
         let updated = conn.execute(
             "UPDATE transcription_history
              SET transcription_text = ?1,
                  post_processed_text = ?2,
                  post_process_prompt = ?3,
-                 model_id = ?4
+                 model_id = ?4,
+                 delivered_text = NULL
              WHERE id = ?5",
             params![
                 transcription_text,
@@ -617,21 +666,11 @@ impl HistoryManager {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, file_name_vad
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, file_name_vad
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
             )?;
-
-        debug!("Updated transcription for history entry {}", id);
-
-        if let Err(e) = (HistoryUpdate::Updated {
-            entry: entry.clone(),
-        })
-        .emit(&self.app_handle)
-        {
-            error!("Failed to emit history-updated event: {}", e);
-        }
 
         Ok(entry)
     }
@@ -656,13 +695,57 @@ impl HistoryManager {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
             )?;
 
         debug!("Updated routing result for history entry {}", id);
+
+        if let Err(e) = (HistoryUpdate::Updated {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(entry)
+    }
+
+    /// Set the delivered text (final text as actually pasted, including spliced
+    /// voice-insert tokens) for an existing history entry.
+    /// Used by paths that paste before they can compute the delivered text,
+    /// e.g. the router no-router fallback.
+    pub fn update_delivered_text(
+        &self,
+        id: i64,
+        delivered_text: Option<String>,
+    ) -> Result<HistoryEntry> {
+        let conn = self.get_connection()?;
+        let updated = conn.execute(
+            "UPDATE transcription_history
+             SET delivered_text = ?1
+             WHERE id = ?2",
+            params![delivered_text, id],
+        )?;
+
+        if updated == 0 {
+            return Err(anyhow!(
+                "History entry {id} not found for delivered text update."
+            ));
+        }
+
+        let entry = conn
+            .query_row(
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                 FROM transcription_history WHERE id = ?1",
+                params![id],
+                Self::map_history_entry,
+            )?;
+
+        debug!("Updated delivered text for history entry {}", id);
 
         if let Err(e) = (HistoryUpdate::Updated {
             entry: entry.clone(),
@@ -807,7 +890,7 @@ impl HistoryManager {
             (Some(cursor_id), Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
                      FROM transcription_history
                      WHERE id < ?1
                      ORDER BY id DESC
@@ -821,7 +904,7 @@ impl HistoryManager {
             (None, Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
                      FROM transcription_history
                      ORDER BY id DESC
                      LIMIT ?1",
@@ -833,7 +916,7 @@ impl HistoryManager {
             }
             (_, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
                      FROM transcription_history
                      ORDER BY id DESC ",
                 )?;
@@ -862,6 +945,7 @@ impl HistoryManager {
                 saved,
                 title,
                 transcription_text,
+                delivered_text,
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
@@ -897,6 +981,7 @@ impl HistoryManager {
                 saved,
                 title,
                 transcription_text,
+                delivered_text,
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
@@ -1041,6 +1126,7 @@ impl HistoryManager {
                 saved,
                 title,
                 transcription_text,
+                delivered_text,
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
@@ -1075,6 +1161,7 @@ impl HistoryManager {
                 saved,
                 title,
                 transcription_text,
+                delivered_text,
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
@@ -1132,7 +1219,7 @@ impl HistoryManager {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text,
-                    post_processed_text, post_process_prompt, post_process_requested,
+                    delivered_text, post_processed_text, post_process_prompt, post_process_requested,
                     model_id, routed, routing_result, tags, ground_truth, quality, speech_speed,
                     file_name_vad
              FROM transcription_history
@@ -1153,7 +1240,7 @@ impl HistoryManager {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text,
-                    post_processed_text, post_process_prompt, post_process_requested,
+                    delivered_text, post_processed_text, post_process_prompt, post_process_requested,
                     model_id, routed, routing_result, tags, ground_truth, quality, speech_speed,
                     file_name_vad
              FROM transcription_history
@@ -1821,5 +1908,85 @@ mod tests {
 
         assert_eq!(entry.timestamp, 100);
         assert_eq!(entry.transcription_text, "completed");
+    }
+
+    /// Insert an entry with a delivered_text value, mirroring the production
+    /// INSERT in `save_entry_with_vad` (the manager needs an AppHandle, which
+    /// unit tests don't have — same reason `insert_entry` writes raw SQL).
+    fn insert_with_delivered(
+        conn: &Connection,
+        timestamp: i64,
+        text: &str,
+        delivered: &str,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO transcription_history (
+                file_name,
+                timestamp,
+                saved,
+                title,
+                transcription_text,
+                delivered_text,
+                post_processed_text,
+                post_process_prompt,
+                post_process_requested,
+                model_id,
+                routed,
+                file_name_vad
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                format!("handy-{timestamp}.wav "),
+                timestamp,
+                false,
+                format!("Recording {}", timestamp),
+                text,
+                delivered,
+                Option::<String>::None,
+                Option::<String>::None,
+                false,
+                Option::<String>::None,
+                false,
+                Option::<String>::None,
+            ],
+        )
+        .expect("insert history entry with delivered text ");
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn delivered_text_round_trips_through_real_select() {
+        let conn = setup_conn();
+        let id = insert_with_delivered(&conn, 100, "spoken words", "spoken [[Target|Alias]]");
+
+        // Read back through a SELECT backing a production method, not a test-only query.
+        let entry = HistoryManager::get_latest_completed_entry_with_conn(&conn)
+            .expect("should find completed entry ")
+            .expect("completed entry found ");
+
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.transcription_text, "spoken words");
+        assert_eq!(
+            entry.delivered_text.as_deref(),
+            Some("spoken [[Target|Alias]]")
+        );
+    }
+
+    #[test]
+    fn update_transcription_clears_delivered_text() {
+        let conn = setup_conn();
+        let id = insert_with_delivered(&conn, 100, "spoken words", "pasted [[Target|Alias]]");
+
+        let entry = HistoryManager::update_transcription_with_conn(
+            &conn,
+            id,
+            "retried words".to_string(),
+            None,
+            None,
+            None,
+        )
+        .expect("update transcription ");
+
+        assert_eq!(entry.transcription_text, "retried words");
+        assert_eq!(entry.delivered_text, None);
     }
 }
