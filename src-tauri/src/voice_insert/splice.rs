@@ -13,6 +13,20 @@
 //!   re-derives its text from the same underlying base string, re-splicing
 //!   from that base each tick defeats the 2.5s batch rewrite that would
 //!   otherwise drop already-inserted tokens.
+//!
+//! Both targets share [`insert_token_at`], which applies a deterministic,
+//! token-aware, punctuation-aware tidy at each splice join. Dictations
+//! carry sentence-break artifacts around inserted tokens (`in.[[Note]]`,
+//! `[[Note]] . and`, `[[Note]] , which`), so at every join: when the
+//! sentence provably continues after the token (the following word starts
+//! lowercase, or the token text starts lowercase), spurious sentence-final
+//! marks are stripped before the token and demoted to a single comma after
+//! it; otherwise sentence-final marks attach verbatim to the token and lone
+//! commas/semicolons/colons attach with one space. The tidy is join-local
+//! and conservative: token text is never mutated, joins without join
+//! punctuation (CJK marks, whitespace-only leads) and newline-adjacent
+//! joins are byte-level no-ops, and dictations without tokens are
+//! untouched.
 
 /// A single externally inserted token with both anchor coordinate systems.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,25 +224,29 @@ fn strip_pre_token_punct(out: &mut String, base_run_start: usize, continues: boo
     }
 }
 
-/// Append a trimmed token with single-space padding: a space before the token
-/// when the output so far is non-empty and does not already end with
-/// whitespace, and a space after when the next base char is not itself
-/// whitespace (mid-word insertion).
+/// Append a trimmed token with single-space padding, tidying both sides of
+/// the splice join.
 ///
-/// Before padding, the gated pre-token strip may tidy a sentence-final run
-/// off the output tail (see [`strip_pre_token_punct`]).
+/// Before padding, the gated pre-token strip may remove a sentence-final run
+/// from the output tail (see [`strip_pre_token_punct`]). After the token, the
+/// parsed base lead decides — atomically — between the pre-existing trailing
+/// pad (whitespace-only or bailed lead) and the canonical join emission
+/// (see [`emit_post_token_join`]): a pad is never pushed before deciding,
+/// which is exactly how the `]] ,` artifact was born.
 fn insert_token_at(
     out: &mut String,
     base_chars: &[char],
-    copied: usize,
+    copied: &mut usize,
     text: &str,
     base_run_start: usize,
 ) {
     // Parse the join continuation once, before mutating `out`; the same
-    // description gates the pre-token strip here and the post-token
-    // emission that follows the token.
-    let continues = parse_join_continuation(base_chars, copied)
-        .is_some_and(|join| sentence_continues(&join, text));
+    // description gates the pre-token strip and drives the post-token
+    // emission.
+    let join = parse_join_continuation(base_chars, *copied);
+    let continues = join
+        .as_ref()
+        .is_some_and(|join| sentence_continues(join, text));
 
     strip_pre_token_punct(out, base_run_start, continues);
 
@@ -236,9 +254,51 @@ fn insert_token_at(
         out.push(' ');
     }
     out.push_str(text.trim());
-    if copied < base_chars.len() && !base_chars[copied].is_whitespace() {
+
+    match join {
+        Some(join) if !join.punct.is_empty() => {
+            emit_post_token_join(out, base_chars, copied, &join, continues);
+        }
+        _ => {
+            // Whitespace-only or bailed lead: pre-existing pad, verbatim.
+            if *copied < base_chars.len() && !base_chars[*copied].is_whitespace() {
+                out.push(' ');
+            }
+        }
+    }
+}
+
+/// Emit the canonical post-token join in place of the parsed base lead and
+/// advance the copy cursor exactly to `lead_end`, so the consumed run is
+/// never re-copied by the remainder pass.
+///
+/// - Sentence-continuing join: the whole punctuation run is demoted to a
+///   single comma (`…[[X]]. and…` → `…[[X]], and…`).
+/// - Otherwise (capital continuation, digit/punct-first word, or end of
+///   text): the punctuation run is attached verbatim, zero space before it
+///   (`…[[X]] . It…` → `…[[X]]. It…`).
+///
+/// One space follows when base content remains after the lead; nothing is
+/// emitted at end of text, keeping the output free of trailing space.
+fn emit_post_token_join(
+    out: &mut String,
+    base_chars: &[char],
+    copied: &mut usize,
+    join: &JoinContinuation,
+    continues: bool,
+) {
+    let demote = continues && join.punct.iter().any(|&c| is_sentence_final(c));
+    if demote {
+        out.push(',');
+    } else {
+        for &ch in &join.punct {
+            out.push(ch);
+        }
+    }
+    if join.lead_end < base_chars.len() {
         out.push(' ');
     }
+    *copied = join.lead_end;
 }
 
 /// Splice finalized tokens into the final transcription text.
@@ -250,7 +310,11 @@ fn insert_token_at(
 /// 2. target char index = round(fraction × base char count);
 /// 3. word-boundary snap: scan forward for whitespace within 5 chars, else
 ///    insert at the target index;
-/// 4. insert the trimmed token with single-space padding.
+/// 4. insert the trimmed token with single-space padding;
+/// 5. tidy the join (see [`insert_token_at`]): gated pre-token strip of
+///    sentence-final runs before the token, and canonical post-token
+///    emission (comma demotion or verbatim attachment) in place of the
+///    base's leading punctuation run.
 ///
 /// An empty token list returns the base unchanged (idempotent).
 pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals) -> String {
@@ -278,7 +342,13 @@ pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals
 
         let base_run_start = out.len();
         copy_base_chars_up_to(&base_chars, &mut out, &mut copied, index);
-        insert_token_at(&mut out, &base_chars, copied, &token.text, base_run_start);
+        insert_token_at(
+            &mut out,
+            &base_chars,
+            &mut copied,
+            &token.text,
+            base_run_start,
+        );
     }
 
     // Copy the remainder of the base.
@@ -306,7 +376,13 @@ pub fn splice_display(live_text: &str, tokens: &[InjectedToken]) -> String {
         let index = token.chars_anchor.min(live_len);
         let base_run_start = out.len();
         copy_base_chars_up_to(&live_chars, &mut out, &mut copied, index);
-        insert_token_at(&mut out, &live_chars, copied, &token.text, base_run_start);
+        insert_token_at(
+            &mut out,
+            &live_chars,
+            &mut copied,
+            &token.text,
+            base_run_start,
+        );
     }
 
     copy_base_chars_up_to(&live_chars, &mut out, &mut copied, live_len);
@@ -608,5 +684,117 @@ mod tests {
         // byte-identical; only join punctuation around it is considered.
         let out = splice_display("see also and more", &[token("[[X]].", 8, 0)]);
         assert_eq!(out, "see also [[X]]. and more");
+    }
+
+    // --- Post-token emission (comma demotion / verbatim attachment) ---
+
+    #[test]
+    fn headline_artifact_pretoken_dictated_period() {
+        // Headline artifact 1 (test matrix 1 / 21a): "…as I said
+        // in.[[Novel Draft]] and later…" — the dictation's tail dot is
+        // stripped before the token.
+        let out = at_base_chars("as I said in. and later", 12, "[[Novel Draft]]");
+        assert_eq!(out, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn headline_artifact_posttoken_dictated_period() {
+        // Headline artifact 2 (test matrix 8 / 21b): "…see also
+        // [[Research Notes]]. and later…" — the surviving dot demotes to a
+        // comma because the sentence continues.
+        let out = splice_display("see also. and later", &[token("[[Research Notes]]", 8, 0)]);
+        assert_eq!(out, "see also [[Research Notes]], and later");
+    }
+
+    #[test]
+    fn headline_artifact_space_before_comma() {
+        // Headline artifact 3 (test matrix 11a / 21c): "…the [[Map]] ,
+        // which…" — the lone comma attaches to the token with one space.
+        let out = splice_display("the, which", &[token("[[Map]]", 3, 0)]);
+        assert_eq!(out, "the [[Map]], which");
+    }
+
+    #[test]
+    fn post_demotes_spaced_punct_run_via_tokens() {
+        // Test matrix 9: the artifact mechanism where the punctuation sits
+        // detached in the base lead ("see also . and later") rather than
+        // attached to the dictation tail — still one comma after emission.
+        let out = at_base_chars("see also . and later", 8, "[[Research Notes]]");
+        assert_eq!(out, "see also [[Research Notes]], and later");
+    }
+
+    #[test]
+    fn post_preserves_genuine_sentence_boundary() {
+        // Test matrix 10a: "It" is capitalized and the sentence really
+        // ended — the period survives, attached to the token, capital kept.
+        let out = splice_display("back to. It anchors", &[token("[[Zettelkasten]]", 7, 0)]);
+        assert_eq!(out, "back to [[Zettelkasten]]. It anchors");
+    }
+
+    #[test]
+    fn pre_and_post_gated_off_by_capital_continuation() {
+        // Test matrix 10b: capital continuation gates off both sides at
+        // once — the pre-token dot stays in place and no post artifact
+        // cleanup fires.
+        let out = splice_display("as I said in. Then we", &[token("[[X]]", 13, 0)]);
+        assert_eq!(out, "as I said in. [[X]] Then we");
+    }
+
+    #[test]
+    fn comma_attach_ungated_capital_continuation() {
+        // Test matrix 11b: comma attach happens regardless of the gate —
+        // "Which" capitalized still yields an attached comma.
+        let out = splice_display("the, Which", &[token("[[Map]]", 3, 0)]);
+        assert_eq!(out, "the [[Map]], Which");
+    }
+
+    #[test]
+    fn post_demotes_multi_char_run_to_single_comma() {
+        // Test matrix 12: ".." + lowercase continuation collapses to a
+        // single comma.
+        let out = splice_display("see.. and later", &[token("[[x]]", 3, 0)]);
+        assert_eq!(out, "see [[x]], and later");
+    }
+
+    #[test]
+    fn post_attaches_sentence_final_at_end_of_text() {
+        // Test matrix 13: sentence-final run at end of text attaches
+        // verbatim with no trailing space.
+        let out = splice_display("see .", &[token("[[Map]]", 3, 0)]);
+        assert_eq!(out, "see [[Map]].");
+    }
+
+    #[test]
+    fn multi_token_tidied_first_join_keeps_second_placement() {
+        // Test matrix 14: the first join's post-rule consumes its base lead
+        // (cursor lands exactly on lead_end); the second token's placement
+        // and its own tidy stay uncorrupted.
+        let out = splice_display(
+            "one. two. three",
+            &[token("[[t1]]", 3, 0), token("[[t2]]", 8, 0)],
+        );
+        assert_eq!(out, "one [[t1]], two [[t2]], three");
+    }
+
+    #[test]
+    fn pre_strip_removes_dot_before_token_display_path() {
+        // Display-path twin of the headline pre-token artifact: the dot is
+        // already inside `out` when the token lands (anchor past it), so
+        // only the strip can tidy it.
+        let out = splice_display(
+            "as I said in. and later",
+            &[token("[[Novel Draft]]", 13, 0)],
+        );
+        assert_eq!(out, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn strip_never_crosses_into_previous_token_text() {
+        // Token one ends with its own period; token two anchors at the same
+        // spot. The strip's base-run boundary stops the backward scan, so
+        // token one's text survives byte-identical (this is what the
+        // naive out-tail scan would eat: "a [[X1] [[x2]] b").
+        let out = splice_display("a. b", &[token("[[X1]].", 2, 0), token("[[x2]]", 2, 0)]);
+        assert_eq!(out, "a [[X1]]. [[x2]] b");
     }
 }
