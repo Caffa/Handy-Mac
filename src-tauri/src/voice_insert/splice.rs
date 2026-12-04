@@ -66,11 +66,172 @@ fn copy_base_chars_up_to(
     }
 }
 
+/// Sentence-final punctuation: a character that can close a sentence at a
+/// splice join. Mirror of the `opens_sentence` precedent in
+/// `audio_toolkit::text` (that helper is word-scoped and private there, so
+/// splice keeps its own copy).
+fn is_sentence_final(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '…')
+}
+
+/// Punctuation that participates in a splice join: sentence-final marks plus
+/// mid-sentence separators. Deliberately ASCII + `…` only — fullwidth/CJK
+/// marks (。，！…) are not join punctuation, so CJK joins are structural
+/// no-ops for the tidy.
+fn is_join_punct(c: char) -> bool {
+    is_sentence_final(c) || matches!(c, ',' | ';' | ':')
+}
+
+/// The base-side lead of one splice join: the run of whitespace and/or join
+/// punctuation that follows the copy cursor, plus whether the word after it
+/// continues the sentence (starts lowercase).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JoinContinuation {
+    /// Base-char index just past the leading whitespace/punctuation run.
+    lead_end: usize,
+    /// The join-punctuation characters in the run, in order (whitespace
+    /// excluded). Empty when the lead is whitespace-only or absent.
+    punct: Vec<char>,
+    /// Whether the first character after the run is a lowercase alphabetic
+    /// character. `None` when nothing follows (end of base). Digit- or
+    /// punctuation-first continuations read as `Some(false)`.
+    next_word_lowercase: Option<bool>,
+}
+
+/// Parse the continuation that follows `from` in the base text.
+///
+/// Returns `None` to bail out of every tidy rule and keep the verbatim
+/// pre-tidy behavior: when a newline would be consumed (line/paragraph
+/// formatting is preserved), or when the punctuation run is multi-char with
+/// no sentence-final mark (e.g. `,,` — unhandled, kept verbatim).
+fn parse_join_continuation(base_chars: &[char], from: usize) -> Option<JoinContinuation> {
+    if from >= base_chars.len() {
+        // Token lands at the end of the base: there is no lead to consume,
+        // but the join still gates the pre-token strip (no word follows).
+        return Some(JoinContinuation {
+            lead_end: from,
+            punct: Vec::new(),
+            next_word_lowercase: None,
+        });
+    }
+
+    let mut punct = Vec::new();
+    let mut idx = from;
+    while idx < base_chars.len() {
+        let ch = base_chars[idx];
+        if ch == '\n' || ch == '\r' {
+            return None; // preserve line/paragraph formatting
+        }
+        if is_join_punct(ch) {
+            punct.push(ch);
+        } else if !ch.is_whitespace() {
+            break;
+        }
+        idx += 1;
+    }
+
+    // Multi-char runs without any sentence-final mark (e.g. `,,`) are
+    // unhandled: bail entirely rather than guess at the author's intent.
+    if punct.len() > 1 && !punct.iter().any(|&c| is_sentence_final(c)) {
+        return None;
+    }
+
+    let next_word_lowercase = base_chars
+        .get(idx)
+        .map(|&c| c.is_alphabetic() && c.is_lowercase());
+    Some(JoinContinuation {
+        lead_end: idx,
+        punct,
+        next_word_lowercase,
+    })
+}
+
+/// Conservative sentence-continuation gate for one join: the sentence is
+/// deemed to continue after the token when the word following the join
+/// starts lowercase, or when the token text itself starts with a lowercase
+/// alphanumeric character. No word/connective lists — digits, punctuation
+/// and end-of-text all count as "not continuing".
+fn sentence_continues(join: &JoinContinuation, token_text: &str) -> bool {
+    if join.next_word_lowercase == Some(true) {
+        return true;
+    }
+    token_text
+        .trim()
+        .chars()
+        .find(|&c| c.is_alphanumeric())
+        .is_some_and(|c| c.is_lowercase())
+}
+
+/// Gated pre-token strip: when the sentence continues after the token,
+/// remove a sentence-final punctuation run (plus the trailing whitespace in
+/// front of it) from the output tail, so the leading pad logic re-adds
+/// exactly one space. Comma-only runs are never stripped, and any newline in
+/// the scanned tail bails out entirely to preserve line/paragraph
+/// formatting.
+///
+/// `base_run_start` is the output byte offset where this insertion's
+/// freshly copied base segment begins; the scan never crosses it, so text
+/// derived from previously inserted tokens (or their join emissions) is
+/// never mutated.
+fn strip_pre_token_punct(out: &mut String, base_run_start: usize, continues: bool) {
+    if !continues {
+        return;
+    }
+
+    // Walk (byte offset, char) pairs backwards so the final truncate lands
+    // on a char boundary — `…` is multi-byte and a char-count offset would
+    // panic.
+    let mut cut: Option<usize> = None;
+    let mut sentence_final = false;
+    let mut punct_seen = 0;
+    for (byte_idx, ch) in out.char_indices().rev() {
+        if byte_idx < base_run_start {
+            break; // never touch text emitted before this base segment
+        }
+        if ch == '\n' || ch == '\r' {
+            return; // keep line/paragraph formatting
+        }
+        if punct_seen == 0 && ch.is_whitespace() {
+            cut = Some(byte_idx);
+            continue;
+        }
+        if is_join_punct(ch) {
+            sentence_final |= is_sentence_final(ch);
+            punct_seen += 1;
+            cut = Some(byte_idx);
+            continue;
+        }
+        break;
+    }
+
+    let cut = cut.filter(|_| sentence_final);
+    if let Some(cut) = cut {
+        out.truncate(cut);
+    }
+}
+
 /// Append a trimmed token with single-space padding: a space before the token
 /// when the output so far is non-empty and does not already end with
 /// whitespace, and a space after when the next base char is not itself
 /// whitespace (mid-word insertion).
-fn insert_token_at(out: &mut String, base_chars: &[char], copied: usize, text: &str) {
+///
+/// Before padding, the gated pre-token strip may tidy a sentence-final run
+/// off the output tail (see [`strip_pre_token_punct`]).
+fn insert_token_at(
+    out: &mut String,
+    base_chars: &[char],
+    copied: usize,
+    text: &str,
+    base_run_start: usize,
+) {
+    // Parse the join continuation once, before mutating `out`; the same
+    // description gates the pre-token strip here and the post-token
+    // emission that follows the token.
+    let continues = parse_join_continuation(base_chars, copied)
+        .is_some_and(|join| sentence_continues(&join, text));
+
+    strip_pre_token_punct(out, base_run_start, continues);
+
     if !out.is_empty() && !out.ends_with(char::is_whitespace) {
         out.push(' ');
     }
@@ -115,8 +276,9 @@ pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals
         let raw_index = ((fraction * base_len as f64).round() as usize).min(base_len);
         let index = snap_to_word_boundary(base, raw_index, 5).min(base_len);
 
+        let base_run_start = out.len();
         copy_base_chars_up_to(&base_chars, &mut out, &mut copied, index);
-        insert_token_at(&mut out, &base_chars, copied, &token.text);
+        insert_token_at(&mut out, &base_chars, copied, &token.text, base_run_start);
     }
 
     // Copy the remainder of the base.
@@ -142,8 +304,9 @@ pub fn splice_display(live_text: &str, tokens: &[InjectedToken]) -> String {
 
     for token in tokens {
         let index = token.chars_anchor.min(live_len);
+        let base_run_start = out.len();
         copy_base_chars_up_to(&live_chars, &mut out, &mut copied, index);
-        insert_token_at(&mut out, &live_chars, copied, &token.text);
+        insert_token_at(&mut out, &live_chars, copied, &token.text, base_run_start);
     }
 
     copy_base_chars_up_to(&live_chars, &mut out, &mut copied, live_len);
@@ -315,5 +478,135 @@ mod tests {
             },
         );
         assert_eq!(out, "wo padded rd");
+    }
+
+    // --- Pre-token strip (gated sentence-final runs before the token) ---
+
+    /// splice_tokens helper: total_chars = base char count so `chars_anchor`
+    /// is the raw target index.
+    fn at_base_chars(base: &str, anchor: usize, text: &str) -> String {
+        splice_tokens(
+            base,
+            &[token(text, anchor, 0)],
+            &AnchorTotals {
+                total_chars: base.chars().count(),
+                total_ms: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn pre_strip_removes_sentence_final_before_token() {
+        // Anchor 12 (the '.') snaps forward to the space at 13, so the
+        // dictation's "in." tail sits in `out` when the token lands. The
+        // sentence continues ("and" lowercase), so the dot is stripped and
+        // the pad re-adds exactly one space.
+        let out = at_base_chars("as I said in. and later", 12, "[[Novel Draft]]");
+        assert_eq!(out, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn pre_strip_handles_multibyte_ellipsis_byte_safely() {
+        // Same join with '…' (3 bytes): the truncate must use the char's
+        // byte offset, not a char count, or it panics mid-character.
+        let out = at_base_chars("as I said in… and later", 12, "[[Novel Draft]]");
+        assert_eq!(out, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn pre_strip_removes_mixed_punct_run_whole() {
+        // ".," is one run: the whole run goes, not just the sentence mark.
+        let out = at_base_chars("as I said in., and later", 12, "[[Novel Draft]]");
+        assert_eq!(out, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn pre_strip_gated_off_by_capital_continuation() {
+        // "Then" is capitalized: a genuine sentence boundary — the dot and
+        // the capital both survive untouched.
+        let out = splice_display("I was done. Then we", &[token("[[X]]", 11, 0)]);
+        assert_eq!(out, "I was done. [[X]] Then we");
+    }
+
+    #[test]
+    fn pre_strip_never_touches_comma_only_run() {
+        // The gate is true ("see" lowercase) but the out-tail run is a lone
+        // comma with no sentence-final mark: never stripped.
+        let out = splice_display("as I said, see more", &[token("[[X]]", 10, 0)]);
+        assert_eq!(out, "as I said, [[X]] see more");
+    }
+
+    #[test]
+    fn token_at_text_start_has_no_pre_strip_effect() {
+        // Nothing has been copied yet, so there is no out tail to tidy.
+        let out = splice_display("and later", &[token("[[Novel Draft]]", 0, 0)]);
+        assert_eq!(out, "[[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn no_tokens_leaves_punctuation_rich_base_byte_identical() {
+        // Invariant: without tokens the tidy never runs at all.
+        let base = "Wait... what? Really: yes!";
+        assert_eq!(
+            splice_tokens(
+                base,
+                &[],
+                &AnchorTotals {
+                    total_chars: base.chars().count(),
+                    total_ms: 0,
+                }
+            ),
+            base
+        );
+    }
+
+    #[test]
+    fn newline_in_join_bails_all_rules() {
+        // The join lead contains a newline: every rule bails and the
+        // pre-tidy byte shape is preserved (line formatting wins).
+        let out = splice_display("done.\nmore", &[token("[[X]]", 5, 0)]);
+        assert_eq!(out, "done. [[X]]\nmore");
+    }
+
+    #[test]
+    fn pre_strip_removes_whitespace_run_with_punct() {
+        // Anchor past the tail, so `out` ends in "in.  " (dot plus
+        // double space): run and whitespace go together, exactly one space
+        // comes back between token and continuation.
+        let out = splice_display("in.  more", &[token("[[x]]", 5, 0)]);
+        assert_eq!(out, "in [[x]] more");
+    }
+
+    #[test]
+    fn token_lowercase_alnum_drives_gate_at_end_of_base() {
+        // No base word follows (end of text), but the token itself starts
+        // lowercase: the gate is still true, so the dictation's tail dot is
+        // stripped.
+        let out = splice_display("I was done.", &[token("[[and then]]", 11, 0)]);
+        assert_eq!(out, "I was done [[and then]]");
+    }
+
+    #[test]
+    fn alias_token_passes_through_untouched() {
+        // Alias syntax is opaque token text — the tidy never rewrites it.
+        let out = splice_display("see note here", &[token("[[Note|alias]]", 4, 0)]);
+        assert_eq!(out, "see [[Note|alias]] note here");
+    }
+
+    #[test]
+    fn cjk_fullwidth_punct_join_is_noop() {
+        // '。' is not join punctuation (ASCII + '…' only): the join is a
+        // structural no-op and the output is byte-identical to pre-tidy
+        // behavior (pad, token, pad, remainder copy).
+        let out = splice_display("你好。再见", &[token("注", 2, 0)]);
+        assert_eq!(out, "你好 注 。再见");
+    }
+
+    #[test]
+    fn token_text_with_punctuation_not_mutated() {
+        // Token text carries its own trailing period: it passes through
+        // byte-identical; only join punctuation around it is considered.
+        let out = splice_display("see also and more", &[token("[[X]].", 8, 0)]);
+        assert_eq!(out, "see also [[X]]. and more");
     }
 }
