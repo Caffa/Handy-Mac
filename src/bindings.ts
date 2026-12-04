@@ -1900,7 +1900,12 @@ export type GeneratedVariant = { model_id: string; parameters: string; transcrip
  */
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
 export type HealthReport = { app_version: string; platform: string; uptime_secs: number; total_sessions: number; successful_sessions: number; failed_sessions: number; avg_transcription_ms: number; p95_transcription_ms: number; model_load_times: ModelLoadStat[]; recent_errors: ErrorRecord[]; usb_watchdog_cycles: number; device_changes: number; current_mic: string; current_model: string; log_level: string }
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; model_id: string | null; routed: boolean; 
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; 
+/**
+ * Final text as actually pasted, including spliced voice-insert tokens;
+ * set only when tokens were spliced.
+ */
+delivered_text: string | null; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; model_id: string | null; routed: boolean; 
 /**
  * JSON string of routing handler results, e.g.
  * `[{"status":"✅","handler":"Daily","classification":"diary_entry","file_path":null}]`.

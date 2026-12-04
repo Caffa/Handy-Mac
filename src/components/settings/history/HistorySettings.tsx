@@ -177,7 +177,8 @@ export const HistorySettings: React.FC = () => {
     if (!searchQuery.trim()) return entries;
     const query = searchQuery.toLowerCase();
     return entries.filter((entry) =>
-      entry.transcription_text.toLowerCase().includes(query),
+      entry.transcription_text.toLowerCase().includes(query) ||
+      (entry.delivered_text ?? "").toLowerCase().includes(query),
     );
   }, [entries, searchQuery]);
 
@@ -369,7 +370,9 @@ export const HistorySettings: React.FC = () => {
               key={entry.id}
               entry={entry}
               onToggleSaved={() => toggleSaved(entry.id)}
-              onCopyText={() => copyToClipboard(entry.transcription_text)}
+              onCopyText={() =>
+                copyToClipboard(entry.delivered_text ?? entry.transcription_text)
+              }
               deleteAudio={deleteAudioEntry}
               retryTranscription={retryHistoryEntry}
               onUpdateMetadata={(gt, q, ss) =>
@@ -455,7 +458,11 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   const [audioLoading, setAudioLoading] = useState(false);
 
-  const hasTranscription = entry.transcription_text.trim().length > 0;
+  // Delivered text = what was actually pasted (includes voice-insert tokens);
+  // falls back to the raw transcription when no tokens were spliced.
+  const displayText = entry.delivered_text ?? entry.transcription_text;
+
+  const hasTranscription = displayText.trim().length > 0;
 
   // Load audio source when audioMode changes
   useEffect(() => {
@@ -633,7 +640,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
         {retrying
           ? t("settings.history.transcribing")
           : hasTranscription
-            ? entry.transcription_text
+            ? displayText
             : t("settings.history.transcriptionFailed")}
       </p>
 
