@@ -86,7 +86,8 @@ A conservative, token-aware, punctuation-aware tidy lives in `splice.rs`'s share
 | Sentence continues (following word lowercase, or token's first alphanumeric lowercase) | Sentence-final run + its trailing whitespace stripped from the output tail; pad re-adds exactly one space (`in.` → `in `) | Whole punctuation run demoted to exactly `, ` (`]] . and` → `]], and`) |
 | Sentence-final run, NOT continuing (capital/digit/punct-first word, or end of text) | Untouched | Run attached verbatim to the token, zero space before, one space after if content follows (`[[X]] . It` → `[[X]]. It`) |
 | Lone `,` `;` `:` run (no sentence-final mark) | Never stripped (comma-only runs stay even when the gate is true) | Attached ungated: `,` + one space (`[[Map]] , which` → `[[Map]], which`) |
-| Whitespace-only lead, newline in lead, or unparseable | Pre-existing pad rules, verbatim | Pre-existing pad rules, verbatim; cursor not advanced |
+| Whitespace-only lead | Strip still applies when the gate is satisfied by lowercase token text, even though the lead carries no punctuation (base `It is. And then` + lowercase token strips the period); otherwise untouched | Pre-existing pad rules, verbatim; cursor not advanced |
+| Newline (or U+2028/U+2029) in lead, or unparseable | Bail: untouched | Bail: pre-existing pad rules, verbatim; cursor not advanced |
 
 Char sets mirror the `opens_sentence` precedent in `audio_toolkit::text` (sentence-final = `.` `!` `?` `…`; join punctuation adds `,` `;` `:`), as local helpers — the precedent is word-scoped and private.
 
@@ -104,6 +105,7 @@ Out of scope, kept verbatim by design: fullwidth/CJK punctuation (`。，！…`
 ### Reconsider when
 
 - Users report the demotion eating meaningful punctuation (e.g. genuine ellipsis before a lowercase continuation) — add a connective-word list to the gate or narrow the demoted set.
+- Users report the pre-token strip eating abbreviation periods (`Dr.`, `Mr.`, `e.g.`, `i.e.` followed by a lowercase word lose their final period when the gate is satisfied) — add an abbreviation whitelist to the strip.
 - Tokens start arriving with prose-style content (not wikilinks) where a lowercase first letter does not imply continuation — gate on token shape.
 - Phase 2 split-transcription lands (exact time placement) — the tidy stays valid (it is join-local) but its trigger points move.
 

@@ -23,10 +23,12 @@
 //! marks are stripped before the token and demoted to a single comma after
 //! it; otherwise sentence-final marks attach verbatim to the token and lone
 //! commas/semicolons/colons attach with one space. The tidy is join-local
-//! and conservative: token text is never mutated, joins without join
-//! punctuation (CJK marks, whitespace-only leads) and newline-adjacent
-//! joins are byte-level no-ops, and dictations without tokens are
-//! untouched.
+//! and conservative: token text is never mutated, CJK-mark joins and
+//! newline-adjacent joins are byte-level no-ops, and dictations without
+//! tokens are untouched. On a whitespace-only lead the post-token side
+//! falls back to the pre-existing pad rules verbatim, but the pre-token
+//! strip still applies when the gate is satisfied by the token's own
+//! lowercase text.
 
 /// A single externally inserted token with both anchor coordinate systems.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +90,14 @@ fn is_sentence_final(c: char) -> bool {
     matches!(c, '.' | '!' | '?' | '…')
 }
 
+/// Line/paragraph breaks whose formatting is preserved at a join: the
+/// classic newline/carriage return plus Unicode U+2028 (LINE SEPARATOR)
+/// and U+2029 (PARAGRAPH SEPARATOR) — both are `char::is_whitespace`, so
+/// without this check the tidy would consume across them.
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 /// Punctuation that participates in a splice join: sentence-final marks plus
 /// mid-sentence separators. Deliberately ASCII + `…` only — fullwidth/CJK
 /// marks (。，！…) are not join punctuation, so CJK joins are structural
@@ -115,7 +125,7 @@ struct JoinContinuation {
 /// Parse the continuation that follows `from` in the base text.
 ///
 /// Returns `None` to bail out of every tidy rule and keep the verbatim
-/// pre-tidy behavior: when a newline would be consumed (line/paragraph
+/// pre-tidy behavior: when a line break would be consumed (line/paragraph
 /// formatting is preserved), or when the punctuation run is multi-char with
 /// no sentence-final mark (e.g. `,,` — unhandled, kept verbatim).
 fn parse_join_continuation(base_chars: &[char], from: usize) -> Option<JoinContinuation> {
@@ -133,7 +143,7 @@ fn parse_join_continuation(base_chars: &[char], from: usize) -> Option<JoinConti
     let mut idx = from;
     while idx < base_chars.len() {
         let ch = base_chars[idx];
-        if ch == '\n' || ch == '\r' {
+        if is_line_break(ch) {
             return None; // preserve line/paragraph formatting
         }
         if is_join_punct(ch) {
@@ -179,8 +189,8 @@ fn sentence_continues(join: &JoinContinuation, token_text: &str) -> bool {
 /// Gated pre-token strip: when the sentence continues after the token,
 /// remove a sentence-final punctuation run (plus the trailing whitespace in
 /// front of it) from the output tail, so the leading pad logic re-adds
-/// exactly one space. Comma-only runs are never stripped, and any newline in
-/// the scanned tail bails out entirely to preserve line/paragraph
+/// exactly one space. Comma-only runs are never stripped, and any line break
+/// in the scanned tail bails out entirely to preserve line/paragraph
 /// formatting.
 ///
 /// `base_run_start` is the output byte offset where this insertion's
@@ -202,7 +212,7 @@ fn strip_pre_token_punct(out: &mut String, base_run_start: usize, continues: boo
         if byte_idx < base_run_start {
             break; // never touch text emitted before this base segment
         }
-        if ch == '\n' || ch == '\r' {
+        if is_line_break(ch) {
             return; // keep line/paragraph formatting
         }
         if punct_seen == 0 && ch.is_whitespace() {
@@ -273,7 +283,9 @@ fn insert_token_at(
 /// never re-copied by the remainder pass.
 ///
 /// - Sentence-continuing join: the whole punctuation run is demoted to a
-///   single comma (`…[[X]]. and…` → `…[[X]], and…`).
+///   single comma (`…[[X]]. and…` → `…[[X]], and…`), skipped when the
+///   token's own text already ends sentence-final (`[[X]].` keeps
+///   `…[[X]]. and…` — no `]].,` double closure).
 /// - Otherwise (capital continuation, digit/punct-first word, or end of
 ///   text): the punctuation run is attached verbatim, zero space before it
 ///   (`…[[X]] . It…` → `…[[X]]. It…`).
@@ -289,7 +301,13 @@ fn emit_post_token_join(
 ) {
     let demote = continues && join.punct.iter().any(|&c| is_sentence_final(c));
     if demote {
-        out.push(',');
+        // A token carrying its own sentence-final mark (`[[X]].`) must not
+        // gain a demoted comma on top (`]].,`): its own mark already closes
+        // the join, so the comma is skipped. The pad and cursor advance
+        // below happen either way.
+        if !out.chars().next_back().is_some_and(is_sentence_final) {
+            out.push(',');
+        }
     } else {
         for &ch in &join.punct {
             out.push(ch);
@@ -645,6 +663,15 @@ mod tests {
     }
 
     #[test]
+    fn unicode_line_separator_in_join_bails_all_rules() {
+        // U+2028 (LINE SEPARATOR) is `char::is_whitespace`, but it is a
+        // line break: like `\n`, a lead containing it must bail every rule
+        // and the output must be byte-identical to the no-tidy shape.
+        let out = splice_display("done.\u{2028}more", &[token("[[X]]", 5, 0)]);
+        assert_eq!(out, "done. [[X]]\u{2028}more");
+    }
+
+    #[test]
     fn pre_strip_removes_whitespace_run_with_punct() {
         // Anchor past the tail, so `out` ends in "in.  " (dot plus
         // double space): run and whitespace go together, exactly one space
@@ -704,6 +731,16 @@ mod tests {
         // comma because the sentence continues.
         let out = splice_display("see also. and later", &[token("[[Research Notes]]", 8, 0)]);
         assert_eq!(out, "see also [[Research Notes]], and later");
+    }
+
+    #[test]
+    fn demote_skips_comma_after_token_with_own_sentence_final() {
+        // Same join, but the token carries its own sentence-final mark
+        // (`[[X]].`): demoting the base's dot to a comma would render
+        // `]].,` — the comma is skipped and the token's own mark closes
+        // the join. The pad and cursor advance still happen.
+        let out = splice_display("see also. and later", &[token("[[X]].", 8, 0)]);
+        assert_eq!(out, "see also [[X]]. and later");
     }
 
     #[test]
