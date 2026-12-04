@@ -1,5 +1,19 @@
 # Handy-Fork Learning Log
 
+## Sentence-break artifacts at voice-insert splice joins (2026-12-04)
+
+### Problem
+
+- During a dictation with an inserted token, the transcription showed sentence-break artifacts at every join where the dictation had its own punctuation: `…as I said in.[[Novel Draft]] and later…`, `…see also [[Research Notes]]. and later…`, `…the [[Map]] , which…`. Final text and live captions were both affected (they share the splice code).
+
+### Root Cause
+
+- `voice_insert/splice.rs`'s `insert_token_at` only applied fixed pad rules: one space before the token (when the output so far doesn't end in whitespace) and one space after (when the next base char is non-whitespace). The dictated sentence-final stop before the anchor was already copied into the output (the word-boundary snap lands past it), and the base's punctuation run after the token was treated like ordinary text — so the pad pushed a space and the remainder copy re-emitted the run detached (`]] . and`, `]] , which`). Nothing in the splice understood that a lowercase continuation after a period means the period was an artifact of dictation at the join, while a capital continuation means a genuine boundary.
+
+### Fix
+
+- Deterministic join tidy in `splice.rs` (`voice_insert`), detailed in `DECISIONS.md` under "2026-12-04: Deterministic splice-point tidying": parse the join continuation once per insertion; when the sentence provably continues (lowercase following word or lowercase token start), strip the sentence-final run before the token and demote the post-token run to exactly `, `; otherwise attach sentence-final runs verbatim (boundary preserved) and attach lone commas/semicolons/colons ungated. Two implementation traps worth remembering: the pad-or-emission decision must be atomic (pushing the pad before deciding re-creates the `]] ,` artifact), and the pre-token backward strip needs a base-run boundary or it will eat a previous token's own trailing punctuation when two tokens anchor at the same spot. Both sides proven by 25 new tests in `splice.rs` (token immutability, no-token byte identity, boundary preservation, cursor desync, multibyte `…` truncation, CJK no-ops).
+
 ## Cmd+Escape cancel leaves a visible-but-empty NSPanel that blocks clicks (2026-12-01)
 
 ### Problem

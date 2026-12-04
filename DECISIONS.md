@@ -67,6 +67,46 @@ Known pre-existing quirk (not fixed here): mid-session default-device flips duri
 - Apple ships a mic fast-wake/standby API (removing the need to choose between open-on-demand latency and holding BT in HFP).
 - Users report the on-demand BT open latency (~0.4–2 s HFP switch) as worse than the stem-control loss.
 
+## 2026-12-04: Deterministic splice-point tidying (voice-insert joins)
+
+### Status
+
+**Accepted**
+
+### Context
+
+The voice insert API splices tokens into transcription text via `voice_insert::splice` (`splice_tokens` for final text, `splice_display` for live captions). Dictated audio carries sentence-break artifacts around the insertion points: the dictation's own full stop survives on one or both sides of the token, producing `…as I said in.[[Novel Draft]] and later…`, `…see also [[Research Notes]]. and later…`, `…the [[Map]] , which…`. The pre-tidy pad rules always emit a space before the token and one after when the next base char is non-whitespace, so a punctuation run in the base lead renders detached (`]] . and`, `]] , which`). LLM post-processing must never see token text (it would rewrite it), and a settings surface or LLM pass for cosmetic joins is disproportionate — so the fix must be deterministic, join-local, and computed inside the splice itself.
+
+### Decision
+
+A conservative, token-aware, punctuation-aware tidy lives in `splice.rs`'s shared `insert_token_at`, applied identically by both splice targets. The join continuation (the base's leading whitespace/punctuation run and the word after it) is parsed once per insertion into a `JoinContinuation` and drives both rules; everything operates in base-space char indices via the copy cursor, so anchor math (`snap_to_word_boundary`, fraction computation) is untouched.
+
+| Join situation | Pre-token side | Post-token side |
+|---|---|---|
+| Sentence continues (following word lowercase, or token's first alphanumeric lowercase) | Sentence-final run + its trailing whitespace stripped from the output tail; pad re-adds exactly one space (`in.` → `in `) | Whole punctuation run demoted to exactly `, ` (`]] . and` → `]], and`) |
+| Sentence-final run, NOT continuing (capital/digit/punct-first word, or end of text) | Untouched | Run attached verbatim to the token, zero space before, one space after if content follows (`[[X]] . It` → `[[X]]. It`) |
+| Lone `,` `;` `:` run (no sentence-final mark) | Never stripped (comma-only runs stay even when the gate is true) | Attached ungated: `,` + one space (`[[Map]] , which` → `[[Map]], which`) |
+| Whitespace-only lead, newline in lead, or unparseable | Pre-existing pad rules, verbatim | Pre-existing pad rules, verbatim; cursor not advanced |
+
+Char sets mirror the `opens_sentence` precedent in `audio_toolkit::text` (sentence-final = `.` `!` `?` `…`; join punctuation adds `,` `;` `:`), as local helpers — the precedent is word-scoped and private.
+
+Invariants (each pinned by tests):
+
+- **Token text is never mutated.** The strip's backward scan carries a base-run boundary (the output offset where this insertion's freshly copied base segment begins) and never crosses it, so a token ending in its own punctuation (`[[X1]].`) survives a later same-anchor insertion untouched. Case is read for the gate, never written — capitalization is explicitly out of scope.
+- **Byte identity without tokens.** Empty token lists return the base unchanged; every pre-existing splice test traces byte-identical because the tidy only activates on a parsed punctuation run.
+- **Genuine sentence boundaries are preserved.** `…back to [[Zettelkasten]]. It anchors…` keeps its period and capital; both tidy rules are gated off by a capital continuation.
+- **Cursor discipline.** The post-rule advances the copy cursor exactly to `lead_end` (advancing less re-copies the run; more eats text), and the pre-strip touches only output already accounted for by the cursor, so the remainder pass never duplicates stripped text. Pad-or-emission is one atomic decision — never push a pad and then decide, which is how the `]] ,` artifact was born.
+
+Out of scope, kept verbatim by design: fullwidth/CJK punctuation (`。，！…` — not in the char sets, so CJK joins are structural no-ops), capitalization of continuations, multi-char runs with no sentence-final mark (e.g. `,,` — parse bails entirely), and any whole-string normalization pass (join-local only, never a regex over the result).
+
+`splice_display` inherits the tidy automatically via the shared `insert_token_at`. Accepted cosmetic nuance: during live captions the overlay may briefly show an untidied join that flips to tidied as the continuation text arrives — final output is what matters and it is deterministic.
+
+### Reconsider when
+
+- Users report the demotion eating meaningful punctuation (e.g. genuine ellipsis before a lowercase continuation) — add a connective-word list to the gate or narrow the demoted set.
+- Tokens start arriving with prose-style content (not wikilinks) where a lowercase first letter does not imply continuation — gate on token shape.
+- Phase 2 split-transcription lands (exact time placement) — the tidy stays valid (it is join-local) but its trigger points move.
+
 ## 2026-11-16: Voice insert API (localhost HTTP → live-token splice into transcription)
 
 ### Status
