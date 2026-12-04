@@ -767,6 +767,7 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 Some(model_id_for_history),
                                 true, // routed
                                 Some(vad_file_name),
+                                None, // delivered_text: router-configured mode delivers token-free text (Phase-1 limitation)
                             ) {
                                 Ok(entry) => Some(entry.id),
                                 Err(err) => {
@@ -1111,11 +1112,27 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 {
                                     if let Some(ref s) = sid {
                                         if let Some((tokens, totals)) = registry.take_final(s) {
-                                            pasted_text = crate::voice_insert::splice_tokens(
-                                                &pasted_text,
-                                                &tokens,
-                                                &totals,
-                                            );
+                                            if !tokens.is_empty() {
+                                                pasted_text = crate::voice_insert::splice_tokens(
+                                                    &pasted_text,
+                                                    &tokens,
+                                                    &totals,
+                                                );
+                                                // Persist what will actually be pasted,
+                                                // BEFORE `pasted_text` is moved into the
+                                                // paste closure below.
+                                                if let Some(id) = history_entry_id {
+                                                    if let Err(e) = hm.update_delivered_text(
+                                                        id,
+                                                        Some(pasted_text.clone()),
+                                                    ) {
+                                                        error!(
+                                                            "Failed to update delivered text in history: {}",
+                                                            e
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1171,6 +1188,7 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 None,
                                 None,
                                 true, // routed
+                                None, // delivered_text: nothing was pasted
                             ) {
                                 Ok(entry) => {
                                     info!(

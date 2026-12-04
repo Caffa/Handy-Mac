@@ -620,16 +620,23 @@ impl super::ShortcutAction for TranscribeAction {
                             // LLM never rewrites token content. Also intentional:
                             // a recording with tokens but no speech still pastes —
                             // the dead-mic skip below is bypassed when tokens exist.
+                            let mut delivered_text: Option<String> = None;
                             if let Some(ref s) = sid {
                                 if let Some(registry) =
                                     ah.try_state::<Arc<crate::voice_insert::VoiceInsertRegistry>>()
                                 {
                                     if let Some((tokens, totals)) = registry.take_final(s) {
-                                        processed.final_text = crate::voice_insert::splice_tokens(
-                                            &processed.final_text,
-                                            &tokens,
-                                            &totals,
-                                        );
+                                        if !tokens.is_empty() {
+                                            processed.final_text =
+                                                crate::voice_insert::splice_tokens(
+                                                    &processed.final_text,
+                                                    &tokens,
+                                                    &totals,
+                                                );
+                                            // Clone before `final_text` is moved into
+                                            // the paste closure below.
+                                            delivered_text = Some(processed.final_text.clone());
+                                        }
                                     }
                                 }
                             }
@@ -645,6 +652,7 @@ impl super::ShortcutAction for TranscribeAction {
                                     Some(transcription.model_id.clone()),
                                     false, // routed: not sent to router
                                     Some(vad_file_name),
+                                    delivered_text,
                                 ) {
                                     error!("Failed to save history entry: {}", err);
                                 }
@@ -771,6 +779,7 @@ impl super::ShortcutAction for TranscribeAction {
                                     None,
                                     None,
                                     false, // routed: not sent to router
+                                    None,  // delivered_text: nothing was pasted
                                 );
 
                                 match entry_result {
