@@ -2,19 +2,27 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-12-01
+updated: 2026-12-04
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
 ## Where it stands
 
-- On branch `feature/voice-insert-api` (tip 3c41d46f): the "invisible overlay blocks clicks after Cmd+Escape cancel" bug is fixed — the transcription coordinator now force-hides the overlay panel on every route back to Idle (Command::Cancel, Command::ProcessingFinished, and the start() rollback path), the hide path re-arms panel click-through before concealing, force_hide resets OVERLAY_CAN_BECOME_KEY, and cancelling also aborts pending delayed pastes; 719 lib tests pass, build green, pushed to origin.
+- On branch `feature/voice-insert-api` (tip 727af644): deterministic, token-aware punctuation tidying at voice-insert splice joins landed in src-tauri/src/voice_insert/splice.rs (cd2cc4af, 68271222, 727af644) — gated pre-token strip of sentence-final punctuation runs, gated post-token demote to ",", ungated attach of kept punctuation, all through the shared splice_display choke point; token text never mutated, no-token output byte-identical; 39 splice tests (25+ new), voice_insert suite 59 green, pushed to origin.
 - Fuzzy fallback tier in `apply_word_replacements` (audio_toolkit/text.rs, 18849f69): Exact Replacements mode fuzzy-corrects 1–3-word n-grams against replacement strings ≥8 chars (normalized Levenshtein + Soundex ×0.3, threshold from settings.word_correction_threshold, default 0.18); one table entry now fixes Parakeet's "Zattell Casten" mishearings of "Zettelkasten"; 18 apply_word_replacements tests + 303 text::tests pass.
 - Reaction-time timing fixes for the recording hotkey coordinator (transcription_coordinator.rs, f900ae50): 450ms minimum tap window at both release sites, a 500ms grace that swallows same-binding keyboard stop presses right after recording starts (external triggers, cancels, and other bindings exempt), grace measured from the immutable recording start rather than the VAD-slid timestamp; coordinator tests 65→80.
 - Mic retention across fallback (a636ba86) landed: the selected mic survives default-fallback, and MicrophoneSelector shows the retained-but-absent mic as a disabled option.
-- Awaiting Pamela's runtime checks: the Cmd+Escape overlay fix, fuzzy word replacements, AirPods Pro mute-gesture fix, delayed-paste web-field detection, voice insert API Phase 1, live-captions pre-buffer fix. Planned next: two VAD-slide timing bugs from the timing review (300s silence timeout / 30s warning unreachable in the live loop, and live hold-release detection measuring held from the slid `since`); then Phase 2 — exact token placement via split transcription; Phase 3 — Obsidian "Link Dictate Co" plugin.
+- Awaiting Pamela's runtime checks: the Cmd+Escape overlay fix, fuzzy word replacements, AirPods Pro mute-gesture fix, delayed-paste web-field detection, voice insert API Phase 1, live-captions pre-buffer fix, splice-point punctuation tidying. Planned next: two VAD-slide timing bugs from the timing review (300s silence timeout / 30s warning unreachable in the live loop, and live hold-release detection measuring held from the slid `since`); then Phase 2 — exact token placement via split transcription; Phase 3 — Obsidian "Link Dictate Co" plugin.
 
 ## Log
+
+### 2026-12-04 — Deterministic punctuation tidying at voice-insert splice joins
+
+Spliced voice-insert tokens now get the surrounding punctuation tidied deterministically (src-tauri/src/voice_insert/splice.rs, commits cd2cc4af, 68271222, 727af644, pushed to origin): a gated pre-token strip and post-token demote of sentence-final punctuation runs, ungated attach of kept punctuation to the token, with the gate checking whether the following base word or the token's first alnum char is lowercase, a line-break bail, and byte-safe truncation via char_indices. Token text is never mutated and no-token output stays byte-identical; follow-up review commits skipped the demote comma when the token carries its own sentence-final punctuation and added a U+2028/U+2029 bail. Verified: 39 splice tests (25+ new), full voice_insert suite 59 green, cargo fmt/clippy clean for the file, bun run build green; ADR "2026-12-04: Deterministic splice-point tidying" added to DECISIONS.md plus a learning-log entry.
+
+Next: Phase 2 — exact token placement via split transcription.
+
+https://discord.com/channels/1486966847810043924/1578348277961588849
 
 ### 2026-12-01 — Invisible overlay blocks clicks after Cmd+Escape cancel, fixed
 
