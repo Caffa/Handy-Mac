@@ -832,9 +832,10 @@ impl ModelManager {
                 source: ModelSource::HuggingFace {
                     repo_id: "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
                         .to_string(),
-                    // TODO(pin): track a fixed revision before this leaves
-                    // experimental status — 'main' moves under us.
-                    revision: "main".to_string(),
+                    // Pinned to the repo commit the verified files
+                    // (research doc §3.1 sizes + spike transcript) came
+                    // from, so 'main' can't move the weights under us.
+                    revision: "572aaf4e2e0c603c3fc2a574d096e755a178faa1".to_string(),
                 },
                 // fp32 encoder 70,092,599 B + decoder/joiner/tokens ~0.9 MB.
                 size_mb: 71,
