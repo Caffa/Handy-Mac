@@ -1,5 +1,7 @@
 # Handy
 
+> **License notice (fork):** This is Pamela's personal fork of [Handy](https://github.com/cjpais/Handy) (MIT). As of 2026-12-05 this fork may incorporate GPL-3.0-or-later components (e.g. Telegram's tinyasr ASR engine and model weights). The combined work is therefore distributed under **GPL-3.0-or-later** — permitted by the original MIT license's sublicense grant, whose copyright notice is preserved in [LICENSE](LICENSE). Upstream Handy remains MIT. This fork is maintained for private use and makes no compatibility promises.
+
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/invite/WVBeWsNXK4)
 
 **A free, open source, and extensible speech-to-text application that works completely offline.**
