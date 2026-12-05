@@ -19,6 +19,15 @@
 //! appends to the current word. Word `end_ms` is the next word's start; the
 //! last open word keeps `None`.
 
+// Window-scoped revision machinery for the re-decode pass (committed-word
+// revision with hysteresis, replacing `replace_tentative`). Child module so
+// it can access the protocol's private fields; see `revise_window`.
+#[path = "revise.rs"]
+pub(crate) mod revise;
+
+// The revision surface is part of the protocol's public API surface.
+pub use revise::{ReviseOutcome, REVISION_LIVE_EDGE_GUARD_MS, REVISION_STABLE_PASSES};
+
 /// One timed word in a streaming snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordTiming {
@@ -29,8 +38,9 @@ pub struct WordTiming {
     pub end_ms: Option<u64>,
 }
 
-/// A display snapshot of the streaming state: append-only committed prefix
-/// plus the volatile open segment, with word timings for each.
+/// A display snapshot of the streaming state: the committed prefix (frozen
+/// beyond the re-decode window, revisable within it) plus the volatile open
+/// segment, with word timings for each.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamSnapshot {
     pub committed: String,
@@ -106,6 +116,10 @@ pub struct StreamProtocol {
     tokens_consumed: usize,
     /// Start (ms) of the most recent word known — the monotonicity floor.
     last_word_ms: u64,
+    /// The previous re-decode pass's proposal, for the revision hysteresis:
+    /// a committed rewrite applies only when two consecutive passes propose
+    /// the same reading. Cleared on apply and at harvest (see `revise`).
+    pending_candidates: Option<revise::PendingProposal>,
 }
 
 impl StreamProtocol {
@@ -210,7 +224,9 @@ impl StreamProtocol {
 
     /// Commit the open segment: endpoint fired, the source is about to
     /// reset. Rebases the segment clock onto the audio timeline so the next
-    /// segment's token times stay absolute and monotonic.
+    /// segment's token times stay absolute and monotonic. A committed-word
+    /// revision pending from the re-decode passes is dropped with the
+    /// sentence.
     pub fn harvest(&mut self) {
         let fed_ms = self.fed_samples * 1000 / 16_000;
         self.segment_offset_ms = fed_ms
@@ -218,88 +234,13 @@ impl StreamProtocol {
             .max(self.last_word_ms);
         self.committed_words.append(&mut self.open_words);
         self.tokens_consumed = 0;
+        self.pending_candidates = None;
     }
 
-    /// Replace the open segment's tentative words wholesale with a re-decode
-    /// pass result (M3: the periodic full-context re-decode is AUTHORITATIVE
-    /// — its words win over the incrementally decoded live tokens).
-    ///
-    /// `window_start_ms` is the absolute-ms timestamp of the buffered
-    /// window's first sample (buffer samples → ms: ×1000/16000, window
-    /// tracked drop-oldest by the engine), so the pass's segment-local
-    /// seconds map back onto the recording timeline. Committed words are
-    /// never touched.
-    ///
-    /// After a replace, the live stream's ingest cursor is retired for this
-    /// segment: further live-segment readings contribute nothing until the
-    /// next harvest, so live tokens can never fold on top of the
-    /// authoritative words. Returns true when replacement happened.
-    pub fn replace_tentative(&mut self, segment: &SegmentResult, window_start_ms: u64) -> bool {
-        let Some(timestamps) = &segment.timestamps else {
-            return false;
-        };
-        if segment.tokens.len() > timestamps.len() {
-            return false;
-        }
-        // The window starts at or after the sentence's beginning, so its
-        // first word cannot precede committed text; clamp against the last
-        // COMMITTED word only — the live tentative being replaced is not a
-        // floor, or a correction that revises timings backwards could never
-        // land. Within-window monotonicity comes from ascending timestamps.
-        let committed_floor = self
-            .committed_words
-            .last()
-            .map(|word| word.start_ms)
-            .unwrap_or(0);
-        let base = window_start_ms.max(committed_floor);
-
-        let mut words: Vec<WordTiming> = Vec::with_capacity(segment.tokens.len());
-        for (token, ts) in segment.tokens.iter().zip(timestamps.iter()) {
-            let start_ms = base.saturating_add((*ts * 1000.0).round().max(0.0) as u64);
-            match token.strip_prefix('▁').or_else(|| token.strip_prefix(' ')) {
-                Some(rest) => {
-                    if rest.is_empty() {
-                        continue;
-                    }
-                    if let Some(previous) = words.last_mut() {
-                        if previous.end_ms.is_none() {
-                            previous.end_ms = Some(start_ms);
-                        }
-                    }
-                    words.push(WordTiming {
-                        text: rest.to_string(),
-                        start_ms,
-                        end_ms: None,
-                    });
-                }
-                // Continuation piece: append to the word being built (or
-                // open one if the pass somehow starts mid-word).
-                None => {
-                    if let Some(word) = words.last_mut() {
-                        word.text.push_str(token);
-                    } else {
-                        words.push(WordTiming {
-                            text: token.clone(),
-                            start_ms,
-                            end_ms: None,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(last) = words.last() {
-            self.last_word_ms = self.last_word_ms.max(last.start_ms);
-        }
-        self.open_words = words;
-        // Retire the live ingest cursor for this segment.
-        self.tokens_consumed = usize::MAX;
-        true
-    }
-
-    /// Current display state. `committed` is the append-only prefix;
-    /// `tentative` is the open segment's volatile text (words joined with
-    /// spaces — the same rule that built them, so text and timings can
-    /// never drift apart).
+    /// Current display state. `committed` holds the frozen prefix plus the
+    /// committed part of the revisable window; `tentative` is the open
+    /// segment's volatile text (words joined with spaces — the same rule
+    /// that built them, so text and timings can never drift apart).
     pub fn snapshot(&self) -> StreamSnapshot {
         let join = |words: &[WordTiming]| -> String {
             words

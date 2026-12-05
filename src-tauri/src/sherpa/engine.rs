@@ -13,12 +13,12 @@
 //! transducer path; endpoints come from the rule engine only.
 //!
 //! M3 re-decode pass (implemented in [`SherpaEngine::feed`]/[`SherpaEngine::
-//! run_redecode_pass`]): every 300 ms of fed audio the open sentence's
-//! scratch buffer (≤15 s, drop-oldest) is re-decoded on a fresh stream with
-//! 0.5 s tail padding, and its words AUTHORITATIVELY replace the tentative
-//! (text + timings) via `protocol::replace_tentative`; committed is never
-//! touched by re-decodes. A pass slower than its 300 ms budget skips the
-//! next slot; passes never overlap (single worker thread).
+//! run_redecode_pass`]): every 300 ms of fed audio the ≤15 s scratch buffer
+//! (drop-oldest) is re-decoded on a fresh stream with 0.5 s tail padding,
+//! and its words AUTHORITATIVELY replace the tentative (text + timings) via
+//! `protocol::revise_window`; committed is never touched by re-decodes. A
+//! pass slower than its 300 ms budget skips the next slot; passes never
+//! overlap (single worker thread).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use sherpa_onnx::{
 };
 
 use super::protocol::{
-    poll, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot,
+    poll, ReviseOutcome, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot,
     ENDPOINT_RULE1_MIN_TRAILING_SILENCE, ENDPOINT_RULE2_MIN_TRAILING_SILENCE,
     ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
 };
@@ -271,8 +271,10 @@ impl SherpaEngine {
     /// ≥0.3 s of tail padding the final words are lost (spike-verified;
     /// same reason finalize pads). Never overlaps the live stream: the
     /// single worker thread runs passes strictly sequentially, and the
-    /// scratch stream is dropped before any protocol mutation. Returns
-    /// true when the tentative was actually replaced.
+    /// scratch stream is dropped before any protocol mutation. Returns true
+    /// when `revise_window` changed anything (outcome != [`ReviseOutcome::
+    /// NoChange`]) — the snapshot synthesis must fire for out-of-band
+    /// protocol mutations.
     fn run_redecode_pass(&mut self) -> bool {
         if self.scratch.is_empty() {
             return false;
@@ -300,7 +302,8 @@ impl SherpaEngine {
             // Window samples → ms: ×1000/16000 (scratch is on the 16 kHz
             // router timeline; scratch_start_sample makes it absolute).
             let window_start_ms = self.scratch_start_sample * 1000 / SAMPLE_RATE as u64;
-            replaced = self.protocol.replace_tentative(&segment, window_start_ms);
+            replaced =
+                self.protocol.revise_window(&segment, window_start_ms) != ReviseOutcome::NoChange;
         }
         self.skip_next_redecode = started.elapsed() >= Duration::from_millis(REDECODE_INTERVAL_MS);
         replaced

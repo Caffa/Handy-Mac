@@ -141,7 +141,10 @@ fn absolute_times_stay_monotonic_across_reset_boundary() {
 
     // The endpoint poll: harvest + reset.
     let harvest_outcome = poll(&mut protocol, &mut source);
-    assert!(harvest_outcome.harvested, "endpoint poll must report harvest");
+    assert!(
+        harvest_outcome.harvested,
+        "endpoint poll must report harvest"
+    );
     let harvested = harvest_outcome.snapshot.expect("harvest snapshot");
     assert_eq!(harvested.committed_words.len(), 3);
     assert!(harvested.tentative_words.is_empty());
@@ -227,120 +230,6 @@ fn leading_continuation_token_starts_a_word() {
     assert_eq!(snapshot.tentative_words[0].text, ".");
 }
 
-#[test]
-fn redecode_replaces_tentative_wholesale() {
-    // The re-decode pass is authoritative: its words replace the live
-    // tentative (text AND timings), committed stays empty.
-    let mut protocol = StreamProtocol::new();
-    protocol.on_audio(4_800); // 300 ms fed
-    protocol.ingest(Some(&seg(&["▁stedy", "▁groth"], &[0.1, 0.5])));
-    assert_eq!(protocol.snapshot().tentative, "stedy groth");
-
-    let replaced = protocol.replace_tentative(
-        &seg(&["▁steady", "▁growth"], &[0.2, 0.6]),
-        0, // window starts at the sentence's first sample
-    );
-    assert!(replaced);
-    let snapshot = protocol.snapshot();
-    assert_eq!(snapshot.committed, "");
-    assert_eq!(snapshot.tentative, "steady growth");
-    assert_eq!(
-        snapshot.tentative_words,
-        vec![word("steady", 200, Some(600)), word("growth", 600, None)]
-    );
-    assert_monotonic(&snapshot);
-}
-
-#[test]
-fn redecode_leaves_committed_untouched() {
-    let mut protocol = StreamProtocol::new();
-    protocol.on_audio(16_000 * 3);
-    protocol.ingest(Some(&seg(&["▁first", "▁sentence"], &[0.1, 0.5])));
-    protocol.harvest();
-    let committed_before = protocol.snapshot().committed_words.clone();
-    assert_eq!(committed_before.len(), 2);
-
-    protocol.replace_tentative(&seg(&["▁new", "▁words"], &[0.3, 0.7]), 3_000);
-    let snapshot = protocol.snapshot();
-    assert_eq!(snapshot.committed_words, committed_before);
-    assert_eq!(snapshot.committed, "first sentence");
-    assert_eq!(snapshot.tentative, "new words");
-    assert_monotonic(&snapshot);
-}
-
-#[test]
-fn redecode_then_harvest_commits_redecoded_words() {
-    let mut protocol = StreamProtocol::new();
-    protocol.ingest(Some(&seg(&["▁stedy"], &[0.1])));
-    // The re-decode corrects the live hypothesis, then the endpoint
-    // harvests: committed must receive the CORRECTED words.
-    protocol.replace_tentative(&seg(&["▁steady", "▁hand"], &[0.1, 0.5]), 0);
-    protocol.harvest();
-    let snapshot = protocol.snapshot();
-    assert_eq!(snapshot.committed, "steady hand");
-    assert_eq!(
-        snapshot
-            .committed_words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>(),
-        vec!["steady", "hand"]
-    );
-}
-
-#[test]
-fn redecode_retires_live_ingest_for_the_segment() {
-    // After a replace, the live stream's cumulative hypothesis must not
-    // fold on top of the authoritative words (it would duplicate them).
-    let mut protocol = StreamProtocol::new();
-    let live = seg(&["▁stedy", "▁groth"], &[0.1, 0.5]);
-    protocol.ingest(Some(&live));
-    protocol.replace_tentative(&seg(&["▁steady", "▁growth"], &[0.2, 0.6]), 0);
-    assert!(
-        !protocol.ingest(Some(&live)),
-        "stale live reading must be ignored"
-    );
-    // A longer live reading is retired too, until the next harvest.
-    let longer_live = seg(&["▁stedy", "▁groth", "▁more"], &[0.1, 0.5, 0.9]);
-    assert!(!protocol.ingest(Some(&longer_live)));
-    let snapshot = protocol.snapshot();
-    assert_eq!(snapshot.tentative, "steady growth");
-    assert_eq!(snapshot.tentative_words.len(), 2);
-}
-
-#[test]
-fn redecode_window_start_is_clamped_monotonic() {
-    // Defensive: a window anchor below the newest committed word (bad
-    // math, cap-trim off-by-one) must clamp, never move time backwards.
-    let mut protocol = StreamProtocol::new();
-    protocol.on_audio(16_000 * 3);
-    protocol.ingest(Some(&seg(&["▁earlier"], &[0.2])));
-    protocol.harvest();
-    let last_committed_start = protocol.snapshot().committed_words[0].start_ms;
-
-    protocol.replace_tentative(
-        &seg(&["▁later"], &[0.1]),
-        last_committed_start.saturating_sub(1_000),
-    );
-    let snapshot = protocol.snapshot();
-    assert!(
-        snapshot.tentative_words[0].start_ms >= last_committed_start,
-        "replaced word {} precedes committed word at {}",
-        snapshot.tentative_words[0].start_ms,
-        last_committed_start
-    );
-    assert_monotonic(&snapshot);
-}
-
-#[test]
-fn redecode_without_timestamps_is_ignored() {
-    let mut protocol = StreamProtocol::new();
-    protocol.ingest(Some(&seg(&["▁live"], &[0.1])));
-    let before = protocol.snapshot();
-    let no_times = SegmentResult {
-        tokens: vec!["▁redecoded".to_string()],
-        timestamps: None,
-    };
-    assert!(!protocol.replace_tentative(&no_times, 0));
-    assert_eq!(protocol.snapshot(), before);
-}
+// The re-decode/revision protocol tests live in revise_tests.rs (included
+// from revise.rs): they exercise `revise_window`, which subsumed the old
+// `replace_tentative`.
