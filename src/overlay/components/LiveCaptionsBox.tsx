@@ -46,16 +46,22 @@ function renderCaptionText(text: string): React.ReactNode[] {
 }
 
 /**
- * Render per-word caption segments. Keys are positional with a class prefix
- * (c{i} committed / t{i} tentative): committed words keep their key across
- * events so their mount-time cooling animation never restarts, while a word
- * landing in the committed prefix remounts and cools exactly once. Tokens
- * get only .voice-insert-token — cooling and token styles never blend.
+ * Render per-word caption segments. Keys are content-based when precomputed
+ * (assignCaptionKeys, the sherpa word path): `c|t:<normalized text>#<i>` —
+ * a committed word the backend revised gets a new key, so React remounts
+ * exactly that word and its run-once cooling animation plays once (the
+ * Telegram effect); unchanged words keep their keys across events and never
+ * re-animate. The tentative→committed prefix flip also changes the key
+ * (t→c prefix), preserving the once-cool remount on commit. Segments
+ * without precomputed keys (legacy string paths) fall back to positional
+ * keys with a class prefix (c{i} committed / t{i} tentative), whose
+ * behavior is unchanged. Tokens get only .voice-insert-token — cooling and
+ * token styles never blend.
  */
 function renderCaptionSegments(segments: CaptionSegment[]): React.ReactNode[] {
   return segments.map((seg, index) => (
     <span
-      key={seg.isTentative ? `t${index}` : `c${index}`}
+      key={seg.key ?? (seg.isTentative ? `t${index}` : `c${index}`)}
       className={
         seg.isToken
           ? "voice-insert-token"

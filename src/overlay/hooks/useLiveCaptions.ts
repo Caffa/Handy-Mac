@@ -18,6 +18,7 @@ import {
   TranscriptionSegment,
 } from "@/lib/types/events";
 import {
+  assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
   captionSegmentsFromText,
@@ -209,15 +210,16 @@ export function useLiveCaptions(
             const filtered = filterStreamingText(displayText);
 
             // Always update streamingText with the filtered display text.
-            // The filter no longer drops single filler words, and multi-word
-            // filler continuations now keep the remainder, so the box should
-            // not blank mid-stream unless the backend genuinely returns empty.
+            // Single filler words ARE dropped at the head by the filter,
+            // and multi-word filler continuations keep the remainder, so
+            // the box should not blank mid-stream unless the backend
+            // genuinely returns empty.
             console.log(
               "[Live Captions] streamingText set to:",
               JSON.stringify(filtered),
             );
             setStreamingText(filtered);
-            setCaptionSegments(captionSegmentsFromText(displayText));
+            setCaptionSegments(assignCaptionKeys(captionSegmentsFromText(displayText)));
 
             segmentsRef.current = merged;
             setStreamingSegments([...merged]);
@@ -326,9 +328,14 @@ export function useLiveCaptions(
         // `words` in that case) are the authoritative segmentation;
         // otherwise diff-segment the strings as before.
         if (words && words.length > 0) {
-          setCaptionSegments(buildCaptionSegmentsFromWords(words));
+          // Content keys: a backend revision of committed words re-cools
+          // exactly the changed words (per-word remount), unchanged words
+          // keep their keys.
+          setCaptionSegments(assignCaptionKeys(buildCaptionSegmentsFromWords(words)));
         } else {
-          setCaptionSegments(buildCaptionSegments(committed, tentative));
+          setCaptionSegments(
+            assignCaptionKeys(buildCaptionSegments(committed, tentative)),
+          );
         }
         setStreaming(true);
       });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
   captionSegmentsFromText,
@@ -337,6 +338,149 @@ import {
     },
     { text: "one", spaceAfter: "", isTentative: true, endMs: undefined },
   );
+}
+
+// ── assignCaptionKeys (content keys for revised captions) ──
+
+/** Words-path segments straight from the sherpa payload shape. */
+const fromWords = (words: Array<[string, boolean]>) =>
+  assignCaptionKeys(buildCaptionSegmentsFromWords(
+    words.map(([text, tentative]) => ({
+      text,
+      start_ms: 0,
+      end_ms: null,
+      tentative,
+    })),
+  ));
+
+// Keys are content-based: `t|c:<normalized text>#<occurrence>`.
+{
+  const segments = fromWords([
+    ["hello", false],
+    ["world", false],
+    ["how", true],
+  ]);
+  assert.deepEqual(
+    segments.map((s) => s.key),
+    ["c:hello#0", "c:world#0", "t:how#0"],
+  );
+}
+
+// Stable across committed append: the new committed word gains its key,
+// the remaining words' keys do not change.
+{
+  const before = fromWords([
+    ["hello", false],
+    ["world", false],
+    ["how", true],
+  ]);
+  const after = fromWords([
+    ["hello", false],
+    ["world", false],
+    ["how", false],
+    ["are", true],
+  ]);
+  assert.equal(after.length, 4);
+  assert.deepEqual(after.slice(0, 2).map((s) => s.key), before.slice(0, 2).map((s) => s.key));
+  assert.equal(after[2].key, "c:how#0", "tentative→committed flip changes the prefix (remount, cool once)");
+  assert.equal(before[2].key, "t:how#0");
+}
+
+// A backend revision of a committed word's text changes exactly that
+// word's key (remount → cool once); neighbours keep theirs.
+{
+  const before = fromWords([
+    ["steady", false],
+    ["growth", true],
+  ]);
+  const after = fromWords([
+    ["stedy", false],
+    ["growth", true],
+  ]);
+  assert.deepEqual(
+    after.map((s) => s.key),
+    ["c:stedy#0", before[1].key],
+  );
+}
+
+// Mid-sequence delete/insert with distinct texts: survivors keep keys.
+{
+  const unchanged = fromWords([
+    ["alpha", false],
+    ["beta", true],
+    ["gamma", true],
+  ]);
+  const less = fromWords([
+    ["alpha", false],
+    ["gamma", true],
+  ]);
+  const more = fromWords([
+    ["alpha", false],
+    ["delta", true],
+    ["beta", true],
+    ["gamma", true],
+  ]);
+  assert.deepEqual(
+    less.map((s) => s.key),
+    ["c:alpha#0", unchanged[2].key],
+    "deleting beta leaves gamma's key untouched",
+  );
+  assert.deepEqual(
+    more.map((s) => s.key),
+    ["c:alpha#0", "t:delta#0", "t:beta#0", "t:gamma#0"],
+    "inserting delta leaves the later words' keys untouched",
+  );
+}
+
+// Duplicates get distinct keys via the occurrence counter.
+{
+  const segments = fromWords([
+    ["the", false],
+    ["the", true],
+  ]);
+  assert.deepEqual(
+    segments.map((s) => s.key),
+    ["c:the#0", "t:the#1"],
+  );
+}
+
+// spaceAfter is not part of the key: a word gaining a following word (its
+// spaceAfter "" → " ") keeps its key.
+{
+  const before = fromWords([["hello", true]]);
+  const after = fromWords([
+    ["hello", true],
+    ["world", true],
+  ]);
+  assert.equal(before[0].key, "t:hello#0");
+  assert.equal(after[0].key, before[0].key);
+  assert.equal(before[0].spaceAfter, "");
+  assert.equal(after[0].spaceAfter, " ");
+}
+
+// Join invariant over a simulated revised payload: keys never alter the
+// rendered text.
+{
+  const words = [
+    { text: "Steady,", start_ms: 0, end_ms: 320, tentative: false },
+    { text: "hand", start_ms: 320, end_ms: 700, tentative: false },
+    { text: "growth", start_ms: 700, end_ms: null, tentative: true },
+  ];
+  const segments = assignCaptionKeys(buildCaptionSegmentsFromWords(words));
+  assert.equal(
+    segments.map((s) => s.text + s.spaceAfter).join(""),
+    "Steady, hand growth",
+  );
+  // Punctuation/case jitter does not re-animate: "Steady," vs "steady,".
+  const revised = assignCaptionKeys(
+    buildCaptionSegmentsFromWords([
+      { text: "steady,", start_ms: 0, end_ms: 320, tentative: false },
+      { text: "hand", start_ms: 320, end_ms: 700, tentative: false },
+      { text: "growth", start_ms: 700, end_ms: null, tentative: true },
+    ]),
+  );
+  assert.equal(revised[0].key, segments[0].key);
+  assert.equal(revised[1].key, segments[1].key);
 }
 
 console.log("captionSegments: all assertions passed");

@@ -107,6 +107,11 @@ export interface CaptionSegment {
   isTentative: boolean;
   /** Whitespace that followed this word in the source text. */
   spaceAfter: string;
+  /** React key derived from the word's content (see assignCaptionKeys);
+   * present only when precomputed for the sherpa word path, so a backend
+   * revision re-mounts exactly the changed words; undefined keeps the
+   * legacy positional keying in LiveCaptionsBox. */
+  key?: string;
   /** Word timing from the sherpa streaming engine (ms on the recording
    * timeline); present only on the word-timing path, absent for the legacy
    * string paths. Display-ready for a future glide animation — no visual
@@ -114,6 +119,45 @@ export interface CaptionSegment {
   startMs?: number;
   /** Next word's start; undefined when unknown (last open word). */
   endMs?: number;
+}
+
+/** Key normalization: case-insensitive, trailing sentence punctuation
+ * stripped — the same identity rule the Rust revision protocol uses, so a
+ * re-decode's punctuation/case jitter never re-animates a word. */
+function normalizeKey(text: string): string {
+  const lowered = text.toLowerCase();
+  return lowered.replace(/[.,!?:;]+$/, "");
+}
+
+/**
+ * Assign content-based React keys to caption segments:
+ * `${isTentative ? "t" : "c"}:${normalizeKey(text)}#${occurrence}` where
+ * occurrence counts repeats of the same normalized text in sequence order.
+ *
+ * Consequences only revised captions need:
+ * - a committed word rewritten by a re-decode changes its text → new key →
+ *   React remounts that one word → the run-once cool animation plays for it
+ *   alone (no whole-line flash);
+ * - a deleted word simply disappears; later words with distinct texts keep
+ *   their keys (repeats of the same text shift their occurrence index and
+ *   remount — accepted, rare);
+ * - spaceAfter is excluded from the key: trailing-space growth (a word
+ *   gaining a suffix) does not re-animate.
+ *
+ * Pure: returns a new array, segments are copied with `key` set; the build
+ * functions stay untouched.
+ */
+export function assignCaptionKeys(
+  segments: CaptionSegment[],
+): CaptionSegment[] {
+  const occurrences = new Map<string, number>();
+  const key = (segment: CaptionSegment): string => {
+    const normalized = normalizeKey(segment.text);
+    const occurrence = occurrences.get(normalized) ?? 0;
+    occurrences.set(normalized, occurrence + 1);
+    return `${segment.isTentative ? "t" : "c"}:${normalized}#${occurrence}`;
+  };
+  return segments.map((segment) => ({ ...segment, key: key(segment) }));
 }
 
 /**
