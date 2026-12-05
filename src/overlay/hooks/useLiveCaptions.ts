@@ -2,9 +2,9 @@
  * useLiveCaptions — Streaming transcription display logic.
  *
  * Manages the partial-transcription event listener and segment merging.
- * The streamingText and streamingSegments state are owned by the parent
- * (useOverlaySharedState) and updated via setters — this ensures that resets
- * propagate correctly.
+ * The streamingText, captionSegments and streamingSegments state are owned
+ * by the parent (useOverlaySharedState) and updated via setters — this
+ * ensures that resets propagate correctly.
  *
  * Scope: Live caption display during recording.
  * Dependencies: React hooks, PartialTranscriptionEvent and StreamTextEvent types.
@@ -17,88 +17,13 @@ import {
   StreamTextEvent,
   TranscriptionSegment,
 } from "@/lib/types/events";
-import { maskTokenSpans, restoreTokenSpans } from "../lib/tokenText";
+import {
+  buildCaptionSegments,
+  captionSegmentsFromText,
+  filterStreamingText,
+  type CaptionSegment,
+} from "../lib/captionSegments";
 import type { OverlayState } from "./useOverlayState";
-
-/// Filter filler words from the start of streaming transcription text.
-///
-/// Voice-insert tokens ([[...]] wikilinks) are masked into sentinels first
-/// and restored after, so the word-by-word filler stripping can never remove
-/// or split token content (e.g. a token as the first word, or a multi-word
-/// alias like [[Char - Alice|Alice]]).
-function filterStreamingText(text: string): string {
-  const { masked, tokens } = maskTokenSpans(text);
-  if (tokens.length === 0) return filterFillerWords(text);
-  return restoreTokenSpans(filterFillerWords(masked), tokens);
-}
-
-function filterFillerWords(text: string): string {
-  const fillerWords = [
-    "okay",
-    "yeah",
-    "um",
-    "uh",
-    "so",
-    "like",
-    "you know",
-    "right",
-    "well",
-  ];
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-
-  const words = trimmed.split(/\s+/);
-  if (words.length < 2) {
-    const lowerText = trimmed.toLowerCase();
-    const isFiller = fillerWords.some(
-      (fw) =>
-        lowerText === fw || lowerText === `${fw}.` || lowerText === `${fw},`,
-    );
-    if (isFiller) {
-      console.log("[Live Captions] Filler filter removed ALL text:", {
-        original: text.substring(0, 100),
-        filtered: "",
-        reason: "single-filler-word",
-      });
-      return "";
-    }
-    return trimmed;
-  }
-
-  const firstWord = words[0].toLowerCase().replace(/[.,!?]/, "");
-  const isFillerStart = fillerWords.includes(firstWord);
-
-  if (isFillerStart && words.length >= 2) {
-    const secondWord = words[1].toLowerCase().replace(/[.,!?]/, "");
-    const isContinuation =
-      fillerWords.includes(secondWord) ||
-      secondWord === "and" ||
-      secondWord === "but";
-
-    const filteredText = (() => {
-      if (isContinuation && words.length === 2) return "";
-      if (isContinuation) return words.slice(2).join(" ");
-      return words.slice(1).join(" ");
-    })();
-
-    if (!filteredText) {
-      console.log("[Live Captions] Filler filter removed ALL text:", {
-        original: text.substring(0, 100),
-        filtered: "",
-        reason: "filler-continuation-pair",
-      });
-    } else {
-      console.log("[Live Captions] Text after filter:", {
-        originalText: text.substring(0, 100),
-        filteredText: filteredText.substring(0, 100),
-        wasFiltered: text !== filteredText,
-      });
-    }
-    return filteredText;
-  }
-
-  return trimmed;
-}
 
 interface UseLiveCaptionsOptions {
   state: OverlayState;
@@ -113,6 +38,7 @@ interface UseLiveCaptionsOptions {
   setStreamingSegments: React.Dispatch<
     React.SetStateAction<TranscriptionSegment[]>
   >;
+  setCaptionSegments: React.Dispatch<React.SetStateAction<CaptionSegment[]>>;
 }
 
 interface UseLiveCaptionsReturn {
@@ -134,6 +60,7 @@ export function useLiveCaptions(
     streamingText,
     setStreamingText,
     setStreamingSegments,
+    setCaptionSegments,
   } = options;
 
   // During migration: prefer backend-derived isRecording when provided,
@@ -142,6 +69,14 @@ export function useLiveCaptions(
 
   // Use ref for segments since we need the accumulated value in the event handler
   const segmentsRef = useRef<TranscriptionSegment[]>([]);
+
+  // Last raw stream-text payload seen, for a skip-guard: identical payloads
+  // arrive at the parent's re-render cadence and rebuilding state for them
+  // is useless churn.
+  const prevRawRef = useRef<{ committed: string; tentative: string }>({
+    committed: "",
+    tentative: "",
+  });
 
   // True while we are receiving stream-text events from the backend. Resets
   // when recording stops or the overlay is hidden so the next recording
@@ -172,6 +107,7 @@ export function useLiveCaptions(
   useEffect(() => {
     if (!effectivelyRecording || !isVisible) {
       segmentsRef.current = [];
+      prevRawRef.current = { committed: "", tentative: "" };
       setStreaming(false);
     }
   }, [effectivelyRecording, isVisible]);
@@ -279,12 +215,16 @@ export function useLiveCaptions(
               JSON.stringify(filtered),
             );
             setStreamingText(filtered);
+            setCaptionSegments(captionSegmentsFromText(filtered));
 
             segmentsRef.current = merged;
             setStreamingSegments([...merged]);
           } else {
             // Fallback for models without timestamps
             if (text) {
+              // Compute filtered once here (pure) so both state updates share
+              // it; the updater below still guards against stale text.
+              const filtered = filterStreamingText(text);
               setStreamingText((prev) => {
                 if (prev === text) {
                   console.log(
@@ -292,13 +232,15 @@ export function useLiveCaptions(
                   );
                   return prev;
                 }
-                const filtered = filterStreamingText(text);
                 console.log(
                   "[Live Captions] streamingText set to (fallback):",
                   JSON.stringify(filtered),
                 );
                 return filtered;
               });
+              // Rebuilding segments for unchanged text is content-identical
+              // (new array identity only), so this is safe on the skip path.
+              setCaptionSegments(captionSegmentsFromText(filtered));
             }
           }
         },
@@ -329,6 +271,16 @@ export function useLiveCaptions(
       unlisten = await listen<StreamTextEvent>("stream-text-event", (event) => {
         const { committed, tentative } = event.payload;
 
+        // Skip-guard: identical payloads (e.g. re-delivered at the parent's
+        // ~30 Hz re-render cadence) need no state churn.
+        if (
+          prevRawRef.current.committed === committed &&
+          prevRawRef.current.tentative === tentative
+        ) {
+          return;
+        }
+        prevRawRef.current = { committed, tentative };
+
         // Read current values from refs to avoid stale closure
         const currentLiveCaptionsEnabled = liveCaptionsEnabledRef.current;
         const currentIsVisible = isVisibleRef.current;
@@ -358,6 +310,7 @@ export function useLiveCaptions(
         );
 
         setStreamingText(filtered);
+        setCaptionSegments(buildCaptionSegments(committed, tentative));
         setStreaming(true);
       });
     };

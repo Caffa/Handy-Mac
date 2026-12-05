@@ -14,10 +14,15 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { splitTokenSpans } from "../lib/tokenText";
+import type { CaptionSegment } from "../lib/captionSegments";
 
 interface LiveCaptionsBoxProps {
   /** Transcribed text; omitted when the box shows a loading notice. */
   text?: string;
+  /** Per-word segments for word-cooling captions (tentative words render
+   *  hot, committed words cool via a run-once CSS animation). When present
+   *  they take precedence over the legacy string rendering. */
+  segments?: CaptionSegment[];
   direction: "ltr" | "rtl";
   overlayScale: number;
   isRouter: boolean;
@@ -40,39 +45,69 @@ function renderCaptionText(text: string): React.ReactNode[] {
   );
 }
 
-export function LiveCaptionsBox({
-  text,
-  direction,
-  overlayScale,
-  isRouter,
-  streaming = false,
-  notice,
-}: LiveCaptionsBoxProps) {
-  const { t } = useTranslation();
-
-  return (
-    <div
-      dir={direction}
-      className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}`}
-      style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
-      role="status"
-      aria-live="polite"
-      aria-label="Live transcription"
+/**
+ * Render per-word caption segments. Keys are positional with a class prefix
+ * (c{i} committed / t{i} tentative): committed words keep their key across
+ * events so their mount-time cooling animation never restarts, while a word
+ * landing in the committed prefix remounts and cools exactly once. Tokens
+ * get only .voice-insert-token — cooling and token styles never blend.
+ */
+function renderCaptionSegments(segments: CaptionSegment[]): React.ReactNode[] {
+  return segments.map((seg, index) => (
+    <span
+      key={seg.isTentative ? `t${index}` : `c${index}`}
+      className={
+        seg.isToken
+          ? "voice-insert-token"
+          : seg.isTentative
+            ? "caption-tentative"
+            : "caption-final"
+      }
     >
-      {streaming && (
-        <span
-          className="live-captions-indicator"
-          aria-label={t("overlay.liveIndicator")}
-        >
-          <span className="live-captions-dot" aria-hidden="true" />
-          <span className="live-captions-label">{t("overlay.live")}</span>
-        </span>
-      )}
-      {notice ? (
-        <span className="live-captions-loading">{notice}</span>
-      ) : text ? (
-        renderCaptionText(text)
-      ) : null}
-    </div>
-  );
+      {seg.text}
+      {seg.spaceAfter}
+    </span>
+  ));
 }
+
+export const LiveCaptionsBox: React.FC<LiveCaptionsBoxProps> = React.memo(
+  function LiveCaptionsBox({
+    text,
+    segments,
+    direction,
+    overlayScale,
+    isRouter,
+    streaming = false,
+    notice,
+  }: LiveCaptionsBoxProps) {
+    const { t } = useTranslation();
+
+    return (
+      <div
+        dir={direction}
+        className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}`}
+        style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
+        role="status"
+        aria-live="polite"
+        aria-label="Live transcription"
+      >
+        {streaming && (
+          <span
+            className="live-captions-indicator"
+            aria-label={t("overlay.liveIndicator")}
+          >
+            <span className="live-captions-dot" aria-hidden="true" />
+            <span className="live-captions-label">{t("overlay.live")}</span>
+          </span>
+        )}
+        {notice ? (
+          <span className="live-captions-loading">{notice}</span>
+        ) : segments?.length ? (
+          renderCaptionSegments(segments)
+        ) : text ? (
+          renderCaptionText(text)
+        ) : null}
+      </div>
+    );
+  },
+);

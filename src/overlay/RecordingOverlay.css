@@ -161,6 +161,47 @@
   font-weight: 600;
 }
 
+/* Word-cooling live captions (Telegram-style): tentative words render hot
+   (accent blue with a faint glow); when a word lands in the committed prefix
+   its span remounts with .caption-final and a run-once animation cools it to
+   the resting ink color. Stable per-word React keys keep already-cooled words
+   from re-animating — never add per-word animation-delay cascades here (a
+   changing delay across re-renders would restart completed animations). */
+.live-captions-box .caption-tentative {
+  color: #3b82f6;
+  text-shadow: 0 0 6px rgba(59, 130, 246, 0.35);
+}
+
+.live-captions-box .caption-final {
+  color: #1a1a1a;
+  animation: caption-word-cool 700ms ease-out both;
+}
+
+@keyframes caption-word-cool {
+  from {
+    color: #3b82f6;
+    text-shadow: 0 0 6px rgba(59, 130, 246, 0.35);
+  }
+  to {
+    color: #1a1a1a;
+    text-shadow: none;
+  }
+}
+
+/* Router mode recolors the box (white-on-blue): inherit instead of cooling. */
+.live-captions-box.routing-mode .caption-tentative,
+.live-captions-box.routing-mode .caption-final {
+  color: inherit;
+  text-shadow: none;
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-captions-box .caption-final {
+    animation: none;
+  }
+}
+
 .live-captions-box.routing-mode {
   background: rgba(59, 130, 246, 0.15);
   color: white;

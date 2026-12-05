@@ -1,0 +1,225 @@
+/**
+ * Caption segment building for word-cooling live captions.
+ *
+ * Splits streaming transcription text (committed prefix + tentative suffix)
+ * into per-word segments so LiveCaptionsBox can give each word a stable
+ * React key: tentative words render "hot" (accent blue) and, when a word
+ * lands in the committed prefix, its span carries .caption-final whose
+ * run-once CSS animation cools it to the resting ink color.
+ *
+ * Also hosts the shared filler-word filter (moved verbatim from
+ * useLiveCaptions) so the segment builder and the legacy string path stay in
+ * lockstep: the joined segment text is byte-identical to
+ * filterStreamingText's output by construction.
+ *
+ * Scope: Pure text processing — no React, no side effects.
+ * Dependencies: ./tokenText (voice-insert token masking).
+ */
+import { maskTokenSpans, restoreTokenSpans } from "./tokenText";
+
+/// Filter filler words from the start of streaming transcription text.
+///
+/// Voice-insert tokens ([[...]] wikilinks) are masked into sentinels first
+/// and restored after, so the word-by-word filler stripping can never remove
+/// or split token content (e.g. a token as the first word, or a multi-word
+/// alias like [[Char - Alice|Alice]]).
+export function filterStreamingText(text: string): string {
+  const { masked, tokens } = maskTokenSpans(text);
+  if (tokens.length === 0) return filterFillerWords(text);
+  return restoreTokenSpans(filterFillerWords(masked), tokens);
+}
+
+export function filterFillerWords(text: string): string {
+  const fillerWords = [
+    "okay",
+    "yeah",
+    "um",
+    "uh",
+    "so",
+    "like",
+    "you know",
+    "right",
+    "well",
+  ];
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+
+  const words = trimmed.split(/\s+/);
+  if (words.length < 2) {
+    const lowerText = trimmed.toLowerCase();
+    const isFiller = fillerWords.some(
+      (fw) =>
+        lowerText === fw || lowerText === `${fw}.` || lowerText === `${fw},`,
+    );
+    if (isFiller) {
+      console.log("[Live Captions] Filler filter removed ALL text:", {
+        original: text.substring(0, 100),
+        filtered: "",
+        reason: "single-filler-word",
+      });
+      return "";
+    }
+    return trimmed;
+  }
+
+  const firstWord = words[0].toLowerCase().replace(/[.,!?]/, "");
+  const isFillerStart = fillerWords.includes(firstWord);
+
+  if (isFillerStart && words.length >= 2) {
+    const secondWord = words[1].toLowerCase().replace(/[.,!?]/, "");
+    const isContinuation =
+      fillerWords.includes(secondWord) ||
+      secondWord === "and" ||
+      secondWord === "but";
+
+    const filteredText = (() => {
+      if (isContinuation && words.length === 2) return "";
+      if (isContinuation) return words.slice(2).join(" ");
+      return words.slice(1).join(" ");
+    })();
+
+    if (!filteredText) {
+      console.log("[Live Captions] Filler filter removed ALL text:", {
+        original: text.substring(0, 100),
+        filtered: "",
+        reason: "filler-continuation-pair",
+      });
+    } else {
+      console.log("[Live Captions] Text after filter:", {
+        originalText: text.substring(0, 100),
+        filteredText: filteredText.substring(0, 100),
+        wasFiltered: text !== filteredText,
+      });
+    }
+    return filteredText;
+  }
+
+  return trimmed;
+}
+
+export interface CaptionSegment {
+  /** Display text of the word (alias-resolved token text when isToken). */
+  text: string;
+  /** Whether this word came from a [[...]] voice-insert token. */
+  isToken: boolean;
+  /** Whether this word belongs to the volatile tentative suffix. */
+  isTentative: boolean;
+  /** Whitespace that followed this word in the source text. */
+  spaceAfter: string;
+}
+
+/** CJK ranges split per character: Han + kana. Hangul is deliberately
+ * excluded — Korean uses spaces between word units. */
+const CJK_RANGES = "\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uff66-\uff9f";
+
+/** One alternation, tried in order: whitespace run | token sentinel |
+ * single CJK character | run of everything else. */
+const WORD_PATTERN = new RegExp(
+  `(\\s+)|(\\u0000\\d+\\u0000)|([${CJK_RANGES}])|([^\\s\\u0000${CJK_RANGES}]+)`,
+  "g",
+);
+
+/** A masked word that is exactly one token sentinel. */
+const SENTINEL_WORD_PATTERN = /^\u0000(\d+)\u0000$/;
+
+interface MaskedWord {
+  text: string;
+  spaceAfter: string;
+}
+
+/**
+ * Split masked text into words. Whitespace never becomes a word of its own —
+ * it attaches to the previous word's spaceAfter (a leading run, impossible
+ * for pre-trimmed caption text, has no word to attach to and is dropped).
+ * Token sentinels always end up standalone words; CJK text splits per
+ * character; everything else splits on whitespace.
+ */
+function splitMaskedWords(masked: string): MaskedWord[] {
+  const words: MaskedWord[] = [];
+  for (const match of masked.matchAll(WORD_PATTERN)) {
+    const whitespace = match[1];
+    if (whitespace) {
+      if (words.length > 0) {
+        words[words.length - 1].spaceAfter += whitespace;
+      }
+      continue;
+    }
+    const sentinel = match[2];
+    const cjk = match[3];
+    const plain = match[4];
+    words.push({ text: sentinel ?? cjk ?? plain ?? "", spaceAfter: "" });
+  }
+  return words;
+}
+
+/** Restore sentinels to token display text and assign tentative flags by
+ * index against the committed word count. */
+function segmentsFromWords(
+  words: MaskedWord[],
+  tokens: string[],
+  committedCount: number,
+): CaptionSegment[] {
+  return words.map((word, index) => {
+    const isTentative = index >= committedCount;
+    const sentinel = SENTINEL_WORD_PATTERN.exec(word.text);
+    if (sentinel) {
+      return {
+        text: tokens[Number(sentinel[1])] ?? "",
+        isToken: true,
+        isTentative,
+        spaceAfter: word.spaceAfter,
+      };
+    }
+    return {
+      text: word.text,
+      isToken: false,
+      isTentative,
+      spaceAfter: word.spaceAfter,
+    };
+  });
+}
+
+/**
+ * Build caption segments from the backend's committed prefix and tentative
+ * suffix. Filler words can only be dropped at the head (filterFillerWords
+ * strips leading words), so the committed word count is decremented by the
+ * number of dropped words and every word after it stays tentative-aligned.
+ * The joined segment text equals filterStreamingText's output exactly.
+ */
+export function buildCaptionSegments(
+  committed: string,
+  tentative: string,
+): CaptionSegment[] {
+  const trimmedCommitted = committed.trim();
+  const trimmedTentative = tentative.trim();
+  if (!trimmedCommitted && !trimmedTentative) return [];
+
+  const combined = [trimmedCommitted, trimmedTentative]
+    .filter(Boolean)
+    .join(" ");
+  // Single sentinel namespace: mask once for the filter, then mask each part
+  // again for word counting (sentinel numbers are namespace-independent).
+  const { masked, tokens } = maskTokenSpans(combined);
+  const filtered = filterFillerWords(masked);
+
+  const nc = splitMaskedWords(maskTokenSpans(trimmedCommitted).masked).length;
+  const nt = splitMaskedWords(maskTokenSpans(trimmedTentative).masked).length;
+  const words = splitMaskedWords(filtered);
+  const dropped = Math.max(0, Math.min(nc + nt - words.length, nc + nt));
+  const committedCount = Math.max(0, nc - dropped);
+
+  return segmentsFromWords(words, tokens, committedCount);
+}
+
+/**
+ * Build segments from a single pre-filtered display string (the
+ * partial-transcription fallback path). Every word is committed.
+ */
+export function captionSegmentsFromText(text: string): CaptionSegment[] {
+  const { masked, tokens } = maskTokenSpans(text);
+  return segmentsFromWords(
+    splitMaskedWords(masked),
+    tokens,
+    Number.MAX_SAFE_INTEGER,
+  );
+}

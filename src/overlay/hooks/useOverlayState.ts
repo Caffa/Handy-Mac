@@ -21,6 +21,7 @@
 import { useEffect, useRef, useState } from "react";
 import { commands } from "@/bindings";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import type { CaptionSegment } from "../lib/captionSegments";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
 /// Module-level cache for liveCaptionsEnabled so that subsequent recordings
@@ -78,6 +79,7 @@ interface UseOverlaySharedStateReturn {
   // State values shared with sub-hooks and components
   transcriptionPreview: string;
   streamingText: string;
+  captionSegments: CaptionSegment[];
   routerResult: RouterResultEvent | null;
   isEditing: boolean;
   editedText: string;
@@ -93,6 +95,7 @@ interface UseOverlaySharedStateReturn {
   // State setters needed by other hooks
   setTranscriptionPreview: React.Dispatch<React.SetStateAction<string>>;
   setStreamingText: React.Dispatch<React.SetStateAction<string>>;
+  setCaptionSegments: React.Dispatch<React.SetStateAction<CaptionSegment[]>>;
   setStreamingSegments: React.Dispatch<
     React.SetStateAction<import("@/lib/types/events").TranscriptionSegment[]>
   >;
@@ -165,6 +168,7 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
   // State setters needed by the reset logic
   const [transcriptionPreview, setTranscriptionPreview] = useState<string>("");
   const [streamingText, setStreamingText] = useState<string>("");
+  const [captionSegments, setCaptionSegments] = useState<CaptionSegment[]>([]);
   const [streamingSegments, setStreamingSegments] = useState<
     import("@/lib/types/events").TranscriptionSegment[]
   >([]);
@@ -209,6 +213,7 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
     usbCyclingActiveRef.current = false;
     setTranscriptionPreview("");
     setStreamingText("");
+    setCaptionSegments([]);
     setStreamingSegments([]);
     setRouterResult(null);
     setIsEditing(false);
@@ -334,6 +339,7 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
     // State values shared with sub-hooks and components
     transcriptionPreview,
     streamingText,
+    captionSegments,
     routerResult,
     isEditing,
     editedText,
@@ -349,6 +355,7 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
     // State setters needed by other hooks
     setTranscriptionPreview,
     setStreamingText,
+    setCaptionSegments,
     setStreamingSegments,
     setRouterResult,
     setIsEditing,

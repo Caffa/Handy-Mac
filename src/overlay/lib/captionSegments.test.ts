@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import {
+  buildCaptionSegments,
+  captionSegmentsFromText,
+  filterStreamingText,
+} from "./captionSegments";
+
+// Basic split: committed words final, tentative words hot, spaces attach to
+// the preceding word.
+{
+  const segments = buildCaptionSegments("hello world", "how are");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isTentative, s.spaceAfter, s.isToken]),
+    [
+      ["hello", false, " ", false],
+      ["world", false, " ", false],
+      ["how", true, " ", false],
+      ["are", true, "", false],
+    ],
+  );
+}
+
+// Display invariant: the joined segment text is byte-identical to the legacy
+// string path's output for the same combined text.
+{
+  const inputs: [string, string][] = [
+    ["hello world", "how are"],
+    ["", "um hello there"],
+    ["so", "like this"],
+    ["okay hello", "world"],
+    ["okay", "yeah"],
+    ["hello [[Char - Alice|Alice]]", "wave"],
+    ["okay [[Note A]] and", "[[Char - Bob|Bob]]"],
+    ["你好", "世界"],
+    ["今日は", "いい天気"],
+    ["안녕하세요", "반갑습니다"],
+    ["hello", ""],
+    ["", "hello"],
+  ];
+  for (const [committed, tentative] of inputs) {
+    const segments = buildCaptionSegments(committed, tentative);
+    const combined = [committed.trim(), tentative.trim()]
+      .filter(Boolean)
+      .join(" ");
+    assert.equal(
+      segments.map((s) => s.text + s.spaceAfter).join(""),
+      filterStreamingText(combined),
+      `invariant failed for committed=${JSON.stringify(committed)}, tentative=${JSON.stringify(tentative)}`,
+    );
+  }
+}
+
+// Append-only growth: extending committed keeps the old committed segments
+// deep-identical (stable keys — no re-animation), keeps the word sequence,
+// and flips words that land from tentative to final. The final segment's
+// spaceAfter legitimately grows from "" to " " once more words follow it,
+// exactly as in the legacy string path.
+{
+  const before = buildCaptionSegments("hello world", "how are");
+  const after = buildCaptionSegments("hello world how", "are you");
+  assert.equal(after.length, 5);
+  assert.deepEqual(after.slice(0, 2), before.slice(0, 2));
+  assert.deepEqual(
+    after.slice(0, before.length).map((s) => s.text),
+    before.map((s) => s.text),
+  );
+  assert.deepEqual(
+    after.map((s) => [s.text, s.isTentative]),
+    [
+      ["hello", false],
+      ["world", false],
+      ["how", false],
+      ["are", true],
+      ["you", true],
+    ],
+  );
+}
+
+// A multi-word alias token ([[Char - Alice|Alice]]) is one isToken segment,
+// never split by the word splitter.
+{
+  const segments = buildCaptionSegments("hello [[Char - Alice|Alice]]", "wave");
+  const tokenSegments = segments.filter((s) => s.isToken);
+  assert.equal(tokenSegments.length, 1);
+  assert.equal(tokenSegments[0].text, "Alice");
+  assert.equal(tokenSegments[0].isTentative, false);
+  assert.deepEqual(
+    segments.map((s) => s.text),
+    ["hello", "Alice", "wave"],
+  );
+}
+
+// A token in the tentative suffix is also one segment, still tentative.
+{
+  const segments = buildCaptionSegments(
+    "okay [[Note A]] and",
+    "[[Char - Bob|Bob]]",
+  );
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isToken, s.isTentative]),
+    [
+      ["Note A", true, false],
+      ["and", false, false],
+      ["Bob", true, true],
+    ],
+  );
+}
+
+// Chinese: Han characters split per character with zero injected spaces —
+// only the committed/tentative joining space remains.
+{
+  const segments = buildCaptionSegments("你好", "世界");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isTentative, s.spaceAfter]),
+    [
+      ["你", false, ""],
+      ["好", false, " "],
+      ["世", true, ""],
+      ["界", true, ""],
+    ],
+  );
+}
+
+// Japanese: kana and kanji both split per character.
+{
+  const segments = buildCaptionSegments("今日は", "いい天気");
+  assert.equal(segments.length, 7);
+  assert.deepEqual(
+    segments.map((s) => s.isTentative),
+    [false, false, false, true, true, true, true],
+  );
+  assert.equal(segments[2].text, "は");
+  assert.equal(segments[6].text, "気");
+}
+
+// Korean: Hangul is not in the per-character ranges, so space-separated
+// word units are kept whole.
+{
+  const segments = buildCaptionSegments("안녕하세요", "반갑습니다");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isTentative, s.spaceAfter]),
+    [
+      ["안녕하세요", false, " "],
+      ["반갑습니다", true, ""],
+    ],
+  );
+}
+
+// Leading filler word dropped from the committed prefix: the boundary count
+// shifts so the word after the filler is committed, the rest tentative.
+{
+  const segments = buildCaptionSegments("okay hello", "world");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isTentative]),
+    [
+      ["hello", false],
+      ["world", true],
+    ],
+  );
+}
+
+// Filler continuation pair ("so like ...") drops two head words: everything
+// that survives stays tentative because the committed count bottoms out.
+{
+  const segments = buildCaptionSegments("so", "like this");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isTentative]),
+    [["this", true]],
+  );
+}
+
+// Single filler word input yields no segments.
+{
+  assert.deepEqual(buildCaptionSegments("okay", ""), []);
+  assert.deepEqual(buildCaptionSegments("", "um"), []);
+  assert.deepEqual(buildCaptionSegments("okay", "yeah"), []);
+}
+
+// Empty inputs: both empty → []; one side empty → all segments from the
+// other side with the right tentative flag.
+{
+  assert.deepEqual(buildCaptionSegments("", ""), []);
+  assert.deepEqual(
+    buildCaptionSegments("hello", "").map((s) => [s.text, s.isTentative]),
+    [["hello", false]],
+  );
+  assert.deepEqual(
+    buildCaptionSegments("", "hello").map((s) => [s.text, s.isTentative]),
+    [["hello", true]],
+  );
+}
+
+// Tentative shrink: the function is stateless, so a shorter tentative than
+// the previous event still splits correctly.
+{
+  const longer = buildCaptionSegments("hello", "how are you");
+  assert.equal(longer.length, 4);
+  const shorter = buildCaptionSegments("hello", "how");
+  assert.equal(shorter.length, 2);
+  assert.deepEqual(
+    shorter.map((s) => [s.text, s.isTentative]),
+    [
+      ["hello", false],
+      ["how", true],
+    ],
+  );
+}
+
+// ── captionSegmentsFromText (partial-transcription fallback path) ──
+
+// Pre-filtered text: every word committed, tokens restored as single spans.
+{
+  const segments = captionSegmentsFromText("hello [[Bob]] there");
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isToken, s.isTentative, s.spaceAfter]),
+    [
+      ["hello", false, false, " "],
+      ["Bob", true, false, " "],
+      ["there", false, false, ""],
+    ],
+  );
+  assert.equal(
+    segments.map((s) => s.text + s.spaceAfter).join(""),
+    "hello Bob there",
+  );
+}
+
+// Plain text passes through with attached spaces (whole runs preserved);
+// empty text yields nothing.
+{
+  const segments = captionSegmentsFromText("one  two");
+  assert.deepEqual(
+    segments.map((s) => s.text + s.spaceAfter),
+    ["one  ", "two"],
+  );
+  assert.deepEqual(captionSegmentsFromText(""), []);
+}
+
+console.log("captionSegments: all assertions passed");

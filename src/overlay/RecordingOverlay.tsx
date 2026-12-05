@@ -66,6 +66,7 @@ const RecordingOverlay: React.FC = () => {
     // State owned by useOverlaySharedState, shared with sub-hooks
     transcriptionPreview,
     streamingText,
+    captionSegments,
     routerResult,
     isEditing,
     editedText,
@@ -81,6 +82,7 @@ const RecordingOverlay: React.FC = () => {
     // State setters needed by sub-hooks
     setTranscriptionPreview,
     setStreamingText,
+    setCaptionSegments,
     setStreamingSegments,
     setRouterResult,
     setIsEditing,
@@ -246,6 +248,7 @@ const RecordingOverlay: React.FC = () => {
     lowAudioWarning,
     streamingText,
     setStreamingText,
+    setCaptionSegments,
     setStreamingSegments,
   });
 
@@ -465,6 +468,7 @@ const RecordingOverlay: React.FC = () => {
         (streamingText?.trim() ? (
           <LiveCaptionsBox
             text={streamingText}
+            segments={captionSegments}
             direction={direction}
             overlayScale={overlayScale}
             isRouter={isRouter}
