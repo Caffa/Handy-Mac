@@ -13,12 +13,14 @@
 //! transducer path; endpoints come from the rule engine only.
 //!
 //! M3 re-decode pass (implemented in [`SherpaEngine::feed`]/[`SherpaEngine::
-//! run_redecode_pass`]): every 300 ms of fed audio the ≤15 s scratch buffer
-//! (drop-oldest) is re-decoded on a fresh stream with 0.5 s tail padding,
-//! and its words AUTHORITATIVELY replace the tentative (text + timings) via
-//! `protocol::revise_window`; committed is never touched by re-decodes. A
-//! pass slower than its 300 ms budget skips the next slot; passes never
-//! overlap (single worker thread).
+//! run_redecode_pass`]): every 300 ms of fed audio the ROLLING ≤15 s scratch
+//! window (drop-oldest, spanning sentence boundaries) is re-decoded on a
+//! fresh stream with 0.5 s tail padding and fed to
+//! `protocol::revise_window`: the tentative is replaced authoritatively and
+//! committed words INSIDE the window (the revision horizon — the last ~15 s
+//! of fed audio, frozen beyond) may be rewritten under the hysteresis policy
+//! (see `sherpa::revise`). A pass slower than its 300 ms budget skips the
+//! next slot; passes never overlap (single worker thread).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,10 +57,11 @@ const REDECODE_INTERVAL_SAMPLES: usize = 4_800;
 /// the next scheduled slot (backoff — passes never overlap, the single
 /// worker thread serializes them).
 const REDECODE_INTERVAL_MS: u64 = 300;
-/// Open-sentence scratch buffer cap (samples @ 16 kHz): keep at most 15 s of
-/// the current sentence for re-decode, dropping the oldest audio beyond the
-/// cap. Matches ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH so a rule3-cut sentence
-/// always fits.
+/// Rolling re-decode window cap (samples @ 16 kHz): keep at most 15 s of
+/// fed audio for re-decode, dropping the oldest beyond the cap. This is the
+/// revision horizon: the protocol may revise committed words whose audio
+/// still sits inside the window and freezes everything older. Matches
+/// ENDPOINT_RULE3_MIN_UTTERTANCE_LENGTH so a rule3-cut sentence always fits.
 const SCRATCH_CAP_SAMPLES: usize = 15 * SAMPLE_RATE;
 
 /// Model files a sherpa bundle directory must contain.
@@ -105,8 +108,11 @@ pub struct SherpaEngine {
     /// Audio fed since the last emitted snapshot, for the emit throttle.
     samples_since_emit: usize,
     last_emitted: Option<(String, String)>,
-    /// Raw samples of the open sentence (re-decode source), drop-oldest at
-    /// [`SCRATCH_CAP_SAMPLES`]. Cleared at every harvest (new sentence).
+    /// Raw samples of the ROLLING re-decode window, drop-oldest at
+    /// [`SCRATCH_CAP_SAMPLES`]. NOT cleared at harvest: it keeps the last
+    /// ~15 s of audio across sentence boundaries, so previously committed
+    /// words stay inside the re-decode's revision horizon while they remain
+    /// in the window and freeze once the front trims past them.
     scratch: Vec<f32>,
     /// Absolute sample index (16 kHz timeline) of `scratch[0]` — advances
     /// when the cap trims the oldest audio, so re-decoded token times map
@@ -197,9 +203,10 @@ impl SherpaEngine {
         self.protocol.on_audio(pcm.len());
         self.fed_samples += pcm.len() as u64;
 
-        // Open-sentence scratch buffer (re-decode source), drop-oldest at
-        // the cap. scratch_start_sample tracks the trim so re-decoded
-        // times stay absolute.
+        // Rolling scratch window (re-decode source), drop-oldest at the
+        // cap. scratch_start_sample tracks the trim so re-decoded times
+        // stay absolute; the window is never cleared at harvest — it holds
+        // the last ~15 s of audio, the revision horizon.
         self.scratch.extend_from_slice(pcm);
         if self.scratch.len() > SCRATCH_CAP_SAMPLES {
             let dropped = self.scratch.len() - SCRATCH_CAP_SAMPLES;
@@ -211,11 +218,11 @@ impl SherpaEngine {
             self.recognizer.decode(&self.stream);
         }
 
-        // Periodic authoritative re-decode of the open sentence (M3): a
-        // full-context pass rewrites the tentative with better text and
-        // timings. Backoff: a pass that overran its budget skips the next
-        // slot (passes never overlap — this single-worker thread runs them
-        // strictly sequentially).
+        // Periodic authoritative re-decode of the rolling window (M3): a
+        // full-context pass replaces the tentative and may revise the
+        // committed tail under the hysteresis policy. Backoff: a pass that
+        // overran its budget skips the next slot (passes never overlap —
+        // this single-worker thread runs them strictly sequentially).
         self.samples_since_redecode += pcm.len();
         let mut replaced = false;
         if self.samples_since_redecode >= REDECODE_INTERVAL_SAMPLES {
@@ -233,17 +240,14 @@ impl SherpaEngine {
         };
         let outcome = poll(&mut self.protocol, &mut source);
         if outcome.harvested {
-            // New sentence: the scratch buffer starts fresh. Anchor it at
-            // the samples fed so far — the sentence's first re-decode
-            // window begins there.
-            self.scratch.clear();
-            self.scratch_start_sample = self.fed_samples;
+            // New sentence: the rolling window is NOT cleared (the committed
+            // tail must stay revisable); only the re-decode cadence resets.
             self.samples_since_redecode = 0;
             self.skip_next_redecode = false;
         }
-        // A re-decode replacement mutates the protocol OUTSIDE poll's
-        // live-ingest path (it also retires the ingest cursor), so poll
-        // alone can miss it — synthesize the snapshot in that case.
+        // A re-decode pass mutates the protocol OUTSIDE poll's live-ingest
+        // path (it also retires the ingest cursor), so poll alone can miss
+        // it — synthesize the snapshot in that case.
         let mut snapshot_opt = outcome.snapshot;
         if replaced && snapshot_opt.is_none() {
             snapshot_opt = Some(self.protocol.snapshot());
@@ -264,8 +268,8 @@ impl SherpaEngine {
         Some(snapshot)
     }
 
-    /// One authoritative re-decode pass over the open sentence's scratch
-    /// buffer, on a fresh `OnlineStream` from the same recognizer (official
+    /// One authoritative re-decode pass over the rolling scratch window,
+    /// on a fresh `OnlineStream` from the same recognizer (official
     /// `streaming_zipformer.rs` pattern). The pass feeds the window plus
     /// [`TAIL_PAD_SECONDS`] of silence before `input_finished()` — without
     /// ≥0.3 s of tail padding the final words are lost (spike-verified;
