@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   buildCaptionSegments,
+  buildCaptionSegmentsFromWords,
   captionSegmentsFromText,
   filterStreamingText,
 } from "./captionSegments";
@@ -275,6 +276,67 @@ import {
     ["one  ", "two"],
   );
   assert.deepEqual(captionSegmentsFromText(""), []);
+}
+
+// Word-timing path (sherpa engine): one word per segment, tentative flags
+// preserved from the payload, single spaces between words, startMs/endMs
+// carried through.
+{
+  const segments = buildCaptionSegmentsFromWords([
+    { text: "hello", start_ms: 100, end_ms: 300, tentative: false },
+    { text: "world", start_ms: 300, end_ms: 700, tentative: false },
+    { text: "how", start_ms: 700, end_ms: 900, tentative: true },
+    { text: "are", start_ms: 900, end_ms: null, tentative: true },
+  ]);
+  assert.deepEqual(
+    segments.map((s) => [
+      s.text,
+      s.isTentative,
+      s.spaceAfter,
+      s.isToken,
+      s.startMs,
+      s.endMs,
+    ]),
+    [
+      ["hello", false, " ", false, 100, 300],
+      ["world", false, " ", false, 300, 700],
+      ["how", true, " ", false, 700, 900],
+      ["are", true, "", false, 900, undefined],
+    ],
+  );
+}
+
+// Word-path join invariant: concatenation reproduces the backend's
+// committed + " " + tentative single-spaced string.
+{
+  const words = [
+    { text: "Ask", start_ms: 0, end_ms: 320, tentative: false },
+    { text: "not.", start_ms: 320, end_ms: 500, tentative: false },
+    { text: "what", start_ms: 500, end_ms: null, tentative: true },
+  ];
+  const segments = buildCaptionSegmentsFromWords(words);
+  assert.equal(
+    segments.map((s) => s.text + s.spaceAfter).join(""),
+    "Ask not. what",
+  );
+}
+
+// Word-path edge cases: empty array yields no segments; a single word gets
+// no trailing space and an undefined end.
+{
+  assert.deepEqual(buildCaptionSegmentsFromWords([]), []);
+  const [single] = buildCaptionSegmentsFromWords([
+    { text: "one", start_ms: 40, end_ms: null, tentative: true },
+  ]);
+  assert.deepEqual(
+    {
+      text: single.text,
+      spaceAfter: single.spaceAfter,
+      isTentative: single.isTentative,
+      endMs: single.endMs,
+    },
+    { text: "one", spaceAfter: "", isTentative: true, endMs: undefined },
+  );
 }
 
 console.log("captionSegments: all assertions passed");

@@ -19,6 +19,7 @@ import {
 } from "@/lib/types/events";
 import {
   buildCaptionSegments,
+  buildCaptionSegmentsFromWords,
   captionSegmentsFromText,
   filterStreamingText,
   type CaptionSegment,
@@ -73,10 +74,11 @@ export function useLiveCaptions(
   // Last raw stream-text payload seen, for a skip-guard: identical payloads
   // arrive at the parent's re-render cadence and rebuilding state for them
   // is useless churn.
-  const prevRawRef = useRef<{ committed: string; tentative: string }>({
-    committed: "",
-    tentative: "",
-  });
+  const prevRawRef = useRef<{
+    committed: string;
+    tentative: string;
+    wordsCount: number;
+  }>({ committed: "", tentative: "", wordsCount: 0 });
 
   // True while we are receiving stream-text events from the backend. Resets
   // when recording stops or the overlay is hidden so the next recording
@@ -107,7 +109,7 @@ export function useLiveCaptions(
   useEffect(() => {
     if (!effectivelyRecording || !isVisible) {
       segmentsRef.current = [];
-      prevRawRef.current = { committed: "", tentative: "" };
+      prevRawRef.current = { committed: "", tentative: "", wordsCount: 0 };
       setStreaming(false);
     }
   }, [effectivelyRecording, isVisible]);
@@ -270,17 +272,25 @@ export function useLiveCaptions(
 
     const setup = async () => {
       unlisten = await listen<StreamTextEvent>("stream-text-event", (event) => {
-        const { committed, tentative } = event.payload;
+        const { committed, tentative, words } = event.payload;
 
         // Skip-guard: identical payloads (e.g. re-delivered at the parent's
-        // ~30 Hz re-render cadence) need no state churn.
+        // ~30 Hz re-render cadence) need no state churn. The word-count
+        // comparison guards the word-timing path: committed/tentative are
+        // derived from the same snapshot, so equal strings + equal word
+        // count means an identical payload.
         if (
           prevRawRef.current.committed === committed &&
-          prevRawRef.current.tentative === tentative
+          prevRawRef.current.tentative === tentative &&
+          prevRawRef.current.wordsCount === (words?.length ?? 0)
         ) {
           return;
         }
-        prevRawRef.current = { committed, tentative };
+        prevRawRef.current = {
+          committed,
+          tentative,
+          wordsCount: words?.length ?? 0,
+        };
 
         // Read current values from refs to avoid stale closure
         const currentLiveCaptionsEnabled = liveCaptionsEnabledRef.current;
@@ -311,7 +321,15 @@ export function useLiveCaptions(
         );
 
         setStreamingText(filtered);
-        setCaptionSegments(buildCaptionSegments(committed, tentative));
+        // Word timings from the sherpa engine (present only when
+        // voice-insert tokens are inactive — the Rust emit site omits
+        // `words` in that case) are the authoritative segmentation;
+        // otherwise diff-segment the strings as before.
+        if (words && words.length > 0) {
+          setCaptionSegments(buildCaptionSegmentsFromWords(words));
+        } else {
+          setCaptionSegments(buildCaptionSegments(committed, tentative));
+        }
         setStreaming(true);
       });
     };

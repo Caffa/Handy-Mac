@@ -39,6 +39,9 @@ export interface StreamWordTiming {
   start_ms: number;
   /** Next word's start; null for the still-open last word. */
   end_ms: number | null;
+  /** Whether this word belongs to the volatile tentative suffix (re-decode
+   * rewrites it wholesale) as opposed to the append-only committed prefix. */
+  tentative: boolean;
 }
 
 /** Live streaming snapshot from the backend's streaming pipeline. */

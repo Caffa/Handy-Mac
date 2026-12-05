@@ -16,6 +16,7 @@
  * Dependencies: ./tokenText (voice-insert token masking).
  */
 import { maskTokenSpans, restoreTokenSpans } from "./tokenText";
+import type { StreamWordTiming } from "@/lib/types/events";
 
 /// Filter filler words from the start of streaming transcription text.
 ///
@@ -106,6 +107,42 @@ export interface CaptionSegment {
   isTentative: boolean;
   /** Whitespace that followed this word in the source text. */
   spaceAfter: string;
+  /** Word timing from the sherpa streaming engine (ms on the recording
+   * timeline); present only on the word-timing path, absent for the legacy
+   * string paths. Display-ready for a future glide animation — no visual
+   * use today. */
+  startMs?: number;
+  /** Next word's start; undefined when unknown (last open word). */
+  endMs?: number;
+}
+
+/**
+ * Build caption segments directly from the backend's word timings
+ * (StreamTextEvent.words, sherpa engine only). One word per segment:
+ * `isTentative` comes from the word's own flag, every word carries a
+ * single trailing space except the last, and startMs/endMs pass through.
+ *
+ * Join invariant: `segments.map(s => s.text + s.spaceAfter).join("")`
+ * reproduces the backend's `committed + " " + tentative` (single-spaced,
+ * no trailing whitespace) — the same readable string the legacy
+ * `buildCaptionSegments` path derives by diffing.
+ *
+ * Voice-insert tokens cannot appear on this path: the Rust emit site
+ * (emit_stream_text) omits `words` whenever voice-insert tokens are
+ * active, so there are no [[...]] spans to mask and no sentinels —
+ * `isToken` is always false here by construction.
+ */
+export function buildCaptionSegmentsFromWords(
+  words: StreamWordTiming[],
+): CaptionSegment[] {
+  return words.map((word, index) => ({
+    text: word.text,
+    isToken: false,
+    isTentative: word.tentative,
+    spaceAfter: index === words.length - 1 ? "" : " ",
+    startMs: word.start_ms,
+    endMs: word.end_ms ?? undefined,
+  }));
 }
 
 /** CJK ranges split per character: Han + kana. Hangul is deliberately

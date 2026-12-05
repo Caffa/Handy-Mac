@@ -85,7 +85,20 @@ export const useModelStore = create<ModelsStore>()(
       try {
         const result = await commands.getAvailableModels();
         if (result.status === "ok") {
-          set({ models: result.data, error: null });
+          // Sherpa bundle models (Kroko) are live-captions-only: they run
+          // through the in-process streaming engine configured under Live
+          // Captions and have no batch transcription path, so the
+          // main-model surfaces (footer selector + models settings) never
+          // list them. LiveCaptions.tsx fetches the model list itself and
+          // still shows them. Progress bookkeeping below intentionally uses
+          // the unfiltered list so an in-flight download stays consistent.
+          // TODO(bindings): filter on `bundle_files` once the first
+          // `tauri dev` run regenerates bindings.ts with the M2 ModelInfo
+          // field (the id prefix is the temporary stand-in).
+          const mainModels = result.data.filter(
+            (m) => !m.id.startsWith("csukuangfj/"),
+          );
+          set({ models: mainModels, error: null });
 
           // Sync downloading state from backend
           set(

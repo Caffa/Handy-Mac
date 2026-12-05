@@ -120,6 +120,34 @@ pub struct StreamWordTiming {
     pub start_ms: u64,
     /// Next word's start; `None` for the still-open last word.
     pub end_ms: Option<u64>,
+    /// Whether this word belongs to the volatile tentative suffix (re-decode
+    /// rewrites it wholesale) as opposed to the append-only committed prefix.
+    pub tentative: bool,
+}
+
+/// Flatten a snapshot's committed + tentative protocol words into the
+/// frontend-facing timing list (committed words first, flag per word).
+/// The single producer of `StreamTextEvent::words` — keeps the Rust type
+/// and `events.ts` in lockstep.
+fn stream_word_timings(
+    committed: &[crate::sherpa::protocol::WordTiming],
+    tentative: &[crate::sherpa::protocol::WordTiming],
+) -> Vec<StreamWordTiming> {
+    committed
+        .iter()
+        .map(|word| StreamWordTiming {
+            text: word.text.clone(),
+            start_ms: word.start_ms,
+            end_ms: word.end_ms,
+            tentative: false,
+        })
+        .chain(tentative.iter().map(|word| StreamWordTiming {
+            text: word.text.clone(),
+            start_ms: word.start_ms,
+            end_ms: word.end_ms,
+            tentative: true,
+        }))
+        .collect()
 }
 
 /// Live transcription snapshot emitted to the overlay during a streaming run.
@@ -1487,23 +1515,19 @@ impl TranscriptionManager {
                             &snapshot.tentative,
                             &languages,
                         );
-                        // Flatten committed + tentative into one ordered
-                        // word list; `emit_stream_text` drops it whenever
-                        // voice-insert tokens are active (splicing shifts
-                        // display coordinates).
-                        let words = Some(
-                            snapshot
-                                .committed_words
-                                .iter()
-                                .chain(snapshot.tentative_words.iter())
-                                .map(|word| StreamWordTiming {
-                                    text: word.text.clone(),
-                                    start_ms: word.start_ms,
-                                    end_ms: word.end_ms,
-                                })
-                                .collect(),
+                        // Word timings are display-only; `emit_stream_text`
+                        // drops them whenever voice-insert tokens are
+                        // active (splicing shifts display coordinates).
+                        let words = stream_word_timings(
+                            &snapshot.committed_words,
+                            &snapshot.tentative_words,
                         );
-                        emit_stream_text(&self.app_handle, &committed, &tentative, words);
+                        emit_stream_text(
+                            &self.app_handle,
+                            &committed,
+                            &tentative,
+                            (!words.is_empty()).then_some(words),
+                        );
                     }
                 }
                 StreamCmd::Finalize(reply) => {
@@ -1914,6 +1938,24 @@ impl TranscriptionManager {
         let active_model = self
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
+
+        // Sherpa bundle models (Kroko) are live-captions-only: they load
+        // into the in-process streaming engine and have no batch
+        // transcription path. The main-model surfaces hide them (store
+        // filter + this guard), so reaching here means a stale selection or
+        // a tray pick — fail with a clear message instead of the misleading
+        // ModelNotLoaded that `engine.loaded()` would produce below.
+        if self.model_manager.is_sherpa_model(&active_model) {
+            return Err(AppError::Transcription {
+                message: format!(
+                    "'{}' is a live-captions-only model and cannot be used \
+                     as the main transcription model",
+                    active_model
+                ),
+                source: anyhow::anyhow!("sherpa streaming models have no batch transcription path"),
+            });
+        }
+
         // Resolve the persisted language *intent* into the language this model
         // will actually use. The coercion is capability-aware (a must-pick model
         // never receives "auto") and computed fresh here — it is never written
@@ -2944,6 +2986,40 @@ mod tests {
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
+    }
+
+    #[test]
+    fn stream_word_timings_flags_committed_then_tentative() {
+        let word = |text: &str, start: u64| crate::sherpa::protocol::WordTiming {
+            text: text.to_string(),
+            start_ms: start,
+            end_ms: None,
+        };
+        let timings = stream_word_timings(
+            &[word("hello", 100), word("world", 300)],
+            &[word("how", 700)],
+        );
+        assert_eq!(
+            timings
+                .iter()
+                .map(|w| (w.text.as_str(), w.start_ms, w.tentative))
+                .collect::<Vec<_>>(),
+            [
+                ("hello", 100, false),
+                ("world", 300, false),
+                ("how", 700, true),
+            ]
+        );
+        // Committed words come first — the flag flips exactly once.
+        let flip_positions = timings
+            .windows(2)
+            .position(|pair| pair[0].tentative != pair[1].tentative);
+        assert_eq!(flip_positions, Some(1));
+    }
+
+    #[test]
+    fn stream_word_timings_empty_is_empty() {
+        assert!(stream_word_timings(&[], &[]).is_empty());
     }
 
     #[test]
