@@ -12,8 +12,11 @@
 //!   endpoint-harvest-reset bookkeeping is unit-testable without a model.
 //!
 //! Live captions finalize text stays display-only (the batch path is unchanged
-//! by design; see `actions/transcribe.rs`). M3 will add the periodic
-//! full-context re-decode pass that upgrades the tentative tail.
+//! by design; see `actions/transcribe.rs`). The periodic full-context
+//! re-decode pass (also in `engine`, see `sherpa::revise`) upgrades the
+//! tentative tail every 300 ms and may rewrite committed words inside the
+//! last ~15 s revision horizon: committed text is final once it leaves that
+//! window, and while it is inside, a re-decode pass may still correct it.
 
 #[cfg(target_os = "macos")]
 pub mod engine;

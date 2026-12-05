@@ -16,13 +16,15 @@ Kroko EN streams through a second engine slot inside `TranscriptionManager` (mac
 
 - **Seam reuse**: the existing `StreamRouter`/`StreamCmd` channel feeds 16 kHz PCM to the in-process `SherpaEngine`; live-captions selection and finalize/cancel handshakes are unchanged.
 - **Protocol**: app-owned committed/tentative state machine (`sherpa::protocol`, unit-tested via a mocked `SegmentSource` — no ONNX). Endpoint rules 2.4/1.0/15 s; harvest-then-`recognizer.reset`; absolute word times from an app-side sample clock rebased at every reset (the crate's `start_time` restarts per segment — verified empirically).
-- **Re-decode**: every 300 ms the open sentence's ≤15 s scratch buffer is re-decoded on a fresh stream (0.5 s tail padding mandatory) and its words AUTHORITATIVELY replace the tentative; committed is append-only and never rewritten by re-decodes.
+- **Re-decode**: every 300 ms the open sentence's ≤15 s scratch buffer is re-decoded on a fresh stream (0.5 s tail padding mandatory) and its words AUTHORITATIVELY replace the tentative. Committed is no longer append-only (amended 2026-12-05, commits d7a3d284 → b1434df1): each pass may rewrite committed words whose audio lies inside the last ~15 s of fed audio (`revise_window`), guarded by hysteresis — a rewrite applies only after `REVISION_STABLE_PASSES` (=2) consecutive passes propose the same reading, and only for words at least `REVISION_LIVE_EDGE_GUARD_MS` (=1500 ms) behind the live edge; word identity is keyed on a normalized form (lowercase + trailing punctuation stripped) so agreeing words keep their original timings (minimal churn). Words beyond the horizon are frozen. An empty or malformed pass reading is NoChange: it neither wipes the tentative nor deletes committed words.
 - **Scope**: Kroko is live-captions-only — main-model surfaces filter it (store-level id-prefix filter until bindings regenerate) and the batch path fails fast with a clear error; the tray menu filter is known follow-up work. Stream text stays display-only; the final paste remains the Moonshine batch path.
 - **Events**: `StreamTextEvent` gained an additive `words` payload (omitted for transcribe-cpp streams and whenever voice-insert tokens are active — splicing shifts the coordinates timings refer to).
 
 ### Reconsider when
 
-- The engine shows instability in real dictation (crashes, runaway re-decode cost on long sentences, endpoint misfires) — the Moonshine live path is untouched and the entry can be pulled by removing the model registration.
+- The engine shows instability in real dictation (crashes, endpoint misfires) — the Moonshine live path is untouched and the entry can be pulled by removing the model registration.
+- Real-dictation churn complaints: committed captions visibly rewriting during the ~15 s window (raise `REVISION_STABLE_PASSES`, or revert to append-only committed).
+- Re-decode cost overruns: the rolling window now carries previous sentences, so the average pass decodes more audio; an overrunning pass degrades revision cadence via the existing backoff (one skip per exceeded 300 ms slot). The ≤15 s cap is intentionally left unshrunk — reverting committed to append-only is the escape hatch.
 - Non-macOS demand appears (Windows/Linux builds would need the crate's shared-feature audit or an engine_supervisor port).
 - Kroko licensing resolves (or doesn't) — the Apache-2.0 `en-2023-06-26` fallback model family stays documented as the clean-license swap.
 - A settings toggle is wanted to hard-disable the sherpa code path (`sherpa_enabled()` placeholder already exists).

@@ -1,5 +1,29 @@
 # Handy-Fork Learning Log
 
+## Concurrent opencode sessions poison the shared target/ build cache (2026-12-05)
+
+### Problem
+
+- Every `cargo` run in stable-handy died in handy's build script with `failed to read plugin permissions: failed to read file '/private/var/folders/_f/…/opencode/verify-lc-head/src-tauri/vendor/tauri-plugin-updater/…/check.toml'` — an absolute path from ANOTHER session's worktree that no longer exists, on a reproducible loop.
+
+### Root Cause
+
+- Concurrent opencode sessions build different checkouts of this repo but share the same `target/` directory. Cargo 1.100's nested build-dir layout (`build/<pkg>/<hash>/`) keys the hash on stable properties that do NOT include the dependency's source path, so the sibling checkout's completed `tauri-plugin-updater` build script output (`run/stdout` → `DEP_*_PERMISSION_FILES_PATH` pointing at ITS vendored plugin) was judged fresh and reused; handy's `tauri_build::build()` then read that JSON and hit the dead absolute path.
+
+### Fix
+
+- `cargo clean -p tauri-plugin-updater` right before the run: the plugin's build script re-runs and rewrites the output with the local path (the app's build script runs while holding the target-dir lock, so no mid-run race). No source files touched. Lesson: after a concurrent session finishes in another worktree, a stale-absolute-path build failure here is cache corruption, not code damage — clean the implicated `tauri-plugin-*` build dirs.
+
+## Empty re-decode reading is NoChange, not a wipe (2026-12-05)
+
+### Problem
+
+- The committed-word revision (`revise_window`) had to decide what a pass returning zero candidates means with committed words now revisable: an empty reading could have deleted the entire revisable tail.
+
+### Root Cause / Fix
+
+- A window of silence or a clipped window front can legitimately produce an empty hypothesis; treating it as authoritative would erase live words. Decision: empty (or malformed) readings are `ReviseOutcome::NoChange` — nothing is wiped, the ingest cursor is not retired, and the next pass tries again. Tested in `revise_tests.rs`. Lesson: an authoritative re-decode pass needs an explicit empty-input contract, or silence will "delete" text.
+
 ## sherpa re-decode replacements were invisible to the caption UI (2026-12-05)
 
 ### Problem
