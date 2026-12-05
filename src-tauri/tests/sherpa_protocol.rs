@@ -83,10 +83,18 @@ fn resample_linear(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 /// The first word index where old and new committed word lists differ
 /// (pairwise; `old.len()` or `new.len()` for pure appends/reductions).
+///
+/// `end_ms` is excluded from the comparison: it is derived data, and a
+/// legal harvest append rebuilds the previous tail word's `end_ms`
+/// (None → Some) even when that word is frozen (outside the revision
+/// horizon on long recordings) — that is an append, not a revision.
+/// A real revision always changes `text` or `start_ms` (agreeing words
+/// keep old text+start by contract), so ignoring the derived end rebuild
+/// cannot mask one.
 fn first_diff_index(old: &[WordTiming], new: &[WordTiming]) -> usize {
     old.iter()
         .zip(new)
-        .position(|(a, b)| a != b)
+        .position(|(a, b)| a.text != b.text || a.start_ms != b.start_ms)
         .unwrap_or_else(|| old.len().min(new.len()))
 }
 

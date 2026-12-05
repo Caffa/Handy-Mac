@@ -224,12 +224,12 @@ impl SherpaEngine {
         // overran its budget skips the next slot (passes never overlap —
         // this single-worker thread runs them strictly sequentially).
         self.samples_since_redecode += pcm.len();
-        let mut replaced = false;
+        let mut changed = false;
         if self.samples_since_redecode >= REDECODE_INTERVAL_SAMPLES {
             if self.skip_next_redecode {
                 self.skip_next_redecode = false;
             } else {
-                replaced = self.run_redecode_pass();
+                changed = self.run_redecode_pass();
             }
             self.samples_since_redecode = 0;
         }
@@ -249,7 +249,7 @@ impl SherpaEngine {
         // path (it also retires the ingest cursor), so poll alone can miss
         // it — synthesize the snapshot in that case.
         let mut snapshot_opt = outcome.snapshot;
-        if replaced && snapshot_opt.is_none() {
+        if changed && snapshot_opt.is_none() {
             snapshot_opt = Some(self.protocol.snapshot());
         }
         let snapshot = snapshot_opt?;
@@ -301,16 +301,16 @@ impl SherpaEngine {
             });
         drop(scratch_stream);
 
-        let mut replaced = false;
+        let mut changed = false;
         if let Some(segment) = segment {
             // Window samples → ms: ×1000/16000 (scratch is on the 16 kHz
             // router timeline; scratch_start_sample makes it absolute).
             let window_start_ms = self.scratch_start_sample * 1000 / SAMPLE_RATE as u64;
-            replaced =
+            changed =
                 self.protocol.revise_window(&segment, window_start_ms) != ReviseOutcome::NoChange;
         }
         self.skip_next_redecode = started.elapsed() >= Duration::from_millis(REDECODE_INTERVAL_MS);
-        replaced
+        changed
     }
 
     /// Flush and finish the stream: pad trailing silence (without it the

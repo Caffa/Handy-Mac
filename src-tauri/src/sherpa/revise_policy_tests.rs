@@ -1,9 +1,9 @@
 // Unit tests for the window-scoped revision POLICY (hysteresis, guards,
 // straddler realignment, deletion, harvest clears). Included from revise.rs
 // together with revise_tests.rs; no ONNX model needed. The shared helpers
-// (seg/word/assertions, committed_misspelling) live in revise_tests.rs.
-
-use super::*;
+// (seg/word/assertions, committed_misspelling) live in revise_tests.rs,
+// spliced into the same module scope first — its `use super::*;` glob
+// covers this file too, so none is repeated here.
 
 #[test]
 fn wrong_committed_word_rewrites_on_second_agreeing_pass() {
