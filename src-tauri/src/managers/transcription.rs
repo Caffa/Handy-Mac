@@ -1530,15 +1530,53 @@ impl TranscriptionManager {
                     return;
                 }
                 // Cancel: the engine is still loaded — return it to the
-                // slot so the next stream reuses it without a reload.
+                // slot so the next stream reuses it without a reload, but
+                // never resurrect it over an unload/model switch that won
+                // the race.
                 StreamCmd::Cancel => {
-                    *self.sherpa_engine.lock().unwrap() = Some(engine);
+                    self.reinsert_sherpa_engine(engine, model_id);
                     return;
                 }
             }
         }
-        // Channel closed without finalize/cancel: return the engine.
-        *self.sherpa_engine.lock().unwrap() = Some(engine);
+        // Channel closed without finalize/cancel: return the engine (same
+        // guarded reinsert — an unload/switch that raced us wins).
+        self.reinsert_sherpa_engine(engine, model_id);
+    }
+
+    /// Return a still-loaded sherpa engine to its slot after a stream ends
+    /// without finalize (cancel / dropped channel), unless the slot state has
+    /// moved on:
+    /// - a model switch already loaded a different engine into the slot, or
+    /// - an explicit unload (or a switch's "drop previous engine first"
+    ///   step) emptied it deliberately.
+    ///
+    /// In either case the session's engine is stale — dropping it frees the
+    /// model, matching Moonshine cancel semantics (plain cancel keeps the
+    /// engine; explicit unload/switch wins).
+    ///
+    /// Lock order is current_model_id → sherpa_engine, taken sequentially
+    /// (the id guard drops before the slot guard is acquired); these two
+    /// locks are never nested anywhere else, so no cycle is possible.
+    ///
+    /// Residual race: the model id could flip between the id check and the
+    /// slot insert (the guards are not held simultaneously). That window
+    /// degrades to the old unconditional-overwrite behavior (a stale engine
+    /// may overwrite a just-inserted one, which the next stream's `take`
+    /// discards anyway); accepted rather than holding both locks.
+    #[cfg(target_os = "macos")]
+    fn reinsert_sherpa_engine(&self, engine: SherpaStreamEngine, model_id: &str) {
+        let model_still_current =
+            self.current_model_id.lock().unwrap().as_deref() == Some(model_id);
+        if model_still_current {
+            let mut slot = self.sherpa_engine.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(engine);
+                return;
+            }
+            // Slot occupied by a newer engine (a switch landed first).
+        }
+        drop(engine);
     }
 
     /// Non-macOS fallback: no sherpa bundle model is ever registered
