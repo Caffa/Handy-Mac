@@ -1,5 +1,47 @@
 # Handy-Fork Learning Log
 
+## sherpa re-decode replacements were invisible to the caption UI (2026-12-05)
+
+### Problem
+
+- The M3 protocol integration test reported 5 snapshots → 1 and 0 tentative rewrites on its first run: the sherpa engine's 300 ms re-decode passes ran, but the live-captions UI never saw a single re-decoded tentative — only the endpoint harvest emitted anything.
+
+### Root Cause
+
+- Snapshot emission flowed exclusively through `poll()`, whose `changed` flag tracks the LIVE stream's ingest path. The authoritative re-decode mutates the protocol outside that path (`protocol::replace_tentative`), and the replace deliberately retires the live-segment ingest cursor (so stale cumulative live readings can't fold on top of authoritative words). After the first replace, `poll` therefore returned `None` on every cycle until the endpoint fired — every re-decoded tentative was computed and then dropped.
+
+### Fix
+
+- `SherpaEngine::feed` tracks the replace's return value and synthesizes a snapshot from `protocol::snapshot()` when a replacement happened but `poll` saw nothing. Detected by the env-gated integration test's snapshot/rewrite counters, not by the unit tests (the mocked-source unit tests call `poll` directly and never exercise the engine's emission path). Lesson: when a protocol mutator bypasses the canonical cycle (`poll`), the emission decision has to account for it explicitly.
+
+## sherpa streaming decodes lose trailing words without tail padding (2026-12-05)
+
+### Problem
+
+- Re-decoding a buffered window on a fresh `OnlineStream` dropped the sentence's final words ("…for your country") both in the spike and in the M3 re-decode pass; `finalize` without padding would have lost them too.
+
+### Root Cause
+
+- The streaming Zipformer consumes right context per chunk; `input_finished()` flushes only what the feature extractor holds, and without trailing silence the last frames never form a complete chunk decision. The C++ CLI pads by default (`--right-padding 0.8`); the Rust examples pad manually — it is not engine-automatic.
+
+### Fix
+
+- Pad ~0.3–0.8 s of zeros (0.5 s chosen) before `input_finished()` on EVERY fresh-stream full decode: `SherpaEngine::finalize` and `run_redecode_pass` both do it. Verified empirically in `tests/sherpa_spike.rs` and documented in research/sherpa-onnx-api-and-models.md §2.5. Any future path that decodes a bounded buffer must pad the same way.
+
+## sherpa-onnx build script downloads unverified archives (2026-12-05)
+
+### Problem
+
+- `sherpa-onnx-sys` 2.0.3's build script downloads a ~21 MB prebuilt static-lib archive from GitHub releases and links it with NO checksum verification (upstream PR #4374 still open), a supply-chain hole in the build.
+
+### Root Cause
+
+- The crate's build.rs (§1.3 of research/sherpa-onnx-api-and-models.md) downloads via `ureq` straight into `target/sherpa-onnx-prebuilt/` and extracts; no integrity anchor exists.
+
+### Fix
+
+- Verified manually once: downloaded the exact archive (`sherpa-onnx-v2.0.3-osx-arm64-static-lib.tar.bz2`, 22,092,534 B) and checked sha256 `c86468ad8f79b679550f0865cc1a67747f58b8cc8780623ed7d8367fd4b541a3` against BOTH the research doc and the official v2.0.3 release `checksum.txt`. Documented `SHERPA_ONNX_ARCHIVE_DIR` (vendored archive for reproducible/CI builds) and `SHERPA_ONNX_LIB_DIR` (pre-extracted libs) overrides in Cargo.toml and BUILD.md. If the version pin ever moves, re-verify the new archive's sha256 the same way.
+
 ## Sentence-break artifacts at voice-insert splice joins (2026-12-04)
 
 ### Problem

@@ -288,6 +288,10 @@ We're actively working on several features and improvements. Contributions and f
 - Collect anonymous usage data to help improve Handy
 - Privacy-first approach with clear opt-in
 
+**Streaming Engine (experimental):**
+
+- An experimental English live-captions streaming engine (Kroko via sherpa-onnx, macOS) is available in Settings → Live Captions; it powers live captions only and does not replace the main transcription models
+
 **Settings Refactoring:**
 
 - Cleanup and refactor settings system which is becoming bloated and messy

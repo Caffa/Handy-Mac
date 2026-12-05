@@ -1,5 +1,32 @@
 # Architecture Decisions
 
+## 2026-12-05: In-process sherpa-onnx streaming engine behind the live-captions seam
+
+### Status
+
+**Accepted** (experimental)
+
+### Context
+
+The Telegram-style word-cooling live captions shipped in Phase 1 (word-level segmentation of committed/tentative strings) still drew text from the batch Moonshine engine's partial events, which carry no word timings and finalize only at stop. The research phase (research/sherpa-onnx-phase2-feasibility.md + sherpa-onnx-api-and-models.md) established that the official `sherpa-onnx` Rust crate (Apache-2.0, pinned `=2.0.3`) with the Kroko EN streaming Zipformer could run in-process — no `engine_supervisor` process family — replicating tinyasr's committed/tentative protocol including per-token timestamps and silence-rule endpoints. Open questions at decision time: binary size (static onnxruntime), the crate's youth (exact pin mandatory), Kroko weight licensing (CC-BY-SA prose, no license artifact — kept as a flagged caveat, not a blocker for an experimental entry), and macOS-only linkage.
+
+### Decision
+
+Kroko EN streams through a second engine slot inside `TranscriptionManager` (macOS-gated `sherpa` module), never touching `self.engine` (the transcribe-cpp supervisor) — every Moonshine path is byte-identical and branch points are bundle-gated (`ModelManager::is_sherpa_model`):
+
+- **Seam reuse**: the existing `StreamRouter`/`StreamCmd` channel feeds 16 kHz PCM to the in-process `SherpaEngine`; live-captions selection and finalize/cancel handshakes are unchanged.
+- **Protocol**: app-owned committed/tentative state machine (`sherpa::protocol`, unit-tested via a mocked `SegmentSource` — no ONNX). Endpoint rules 2.4/1.0/15 s; harvest-then-`recognizer.reset`; absolute word times from an app-side sample clock rebased at every reset (the crate's `start_time` restarts per segment — verified empirically).
+- **Re-decode**: every 300 ms the open sentence's ≤15 s scratch buffer is re-decoded on a fresh stream (0.5 s tail padding mandatory) and its words AUTHORITATIVELY replace the tentative; committed is append-only and never rewritten by re-decodes.
+- **Scope**: Kroko is live-captions-only — main-model surfaces filter it (store-level id-prefix filter until bindings regenerate) and the batch path fails fast with a clear error; the tray menu filter is known follow-up work. Stream text stays display-only; the final paste remains the Moonshine batch path.
+- **Events**: `StreamTextEvent` gained an additive `words` payload (omitted for transcribe-cpp streams and whenever voice-insert tokens are active — splicing shifts the coordinates timings refer to).
+
+### Reconsider when
+
+- The engine shows instability in real dictation (crashes, runaway re-decode cost on long sentences, endpoint misfires) — the Moonshine live path is untouched and the entry can be pulled by removing the model registration.
+- Non-macOS demand appears (Windows/Linux builds would need the crate's shared-feature audit or an engine_supervisor port).
+- Kroko licensing resolves (or doesn't) — the Apache-2.0 `en-2023-06-26` fallback model family stays documented as the clean-license swap.
+- A settings toggle is wanted to hard-disable the sherpa code path (`sherpa_enabled()` placeholder already exists).
+
 ## 2026-11-23: Reaction-time floor and stop-press grace in the hotkey state machine
 
 ### Status

@@ -101,6 +101,28 @@ This builds, bumps the patch version, and serves the update so the app's built-i
 
 Then open Handy and click "Check for Updates" to install.
 
+### sherpa-onnx streaming engine (macOS)
+
+The macOS build links the official `sherpa-onnx` crate (exact pin `=2.0.3` in
+`src-tauri/Cargo.toml`) for the in-process Kroko EN streaming engine. Notes:
+
+- The crate's build script auto-downloads
+  `sherpa-onnx-v2.0.3-osx-arm64-static-lib.tar.bz2` (22,092,534 B) from the
+  v2.0.3 GitHub release into `target/sherpa-onnx-prebuilt/` (one-time,
+  cached). The download is NOT checksum-verified by the build script — the
+  archive was verified manually:
+  sha256 `c86468ad8f79b679550f0865cc1a67747f58b8cc8780623ed7d8367fd4b541a3`
+  (matches the official v2.0.3 release `checksum.txt`). Re-verify if the pin
+  moves.
+- Offline / reproducible builds (CI): set `SHERPA_ONNX_ARCHIVE_DIR` to a
+  directory containing the archive under its exact expected filename, or
+  `SHERPA_ONNX_LIB_DIR` to a directory with the pre-extracted static libs.
+  Both overrides are honored by the build script.
+- Test assets for the env-gated integration tests (spike + protocol): run
+  `scripts/fetch-sherpa-test-assets.sh` from the repo root, then from
+  `src-tauri/`:
+  `HANDY_SHERPA_MODEL_DIR=../tmp/sherpa-kroko HANDY_SHERPA_TEST_WAV=../tmp/sherpa-kroko/test_wavs/0.wav cargo test --test sherpa_protocol`
+
 ## Linux Install (from source)
 
 The raw binary (`src-tauri/target/release/handy`) cannot run standalone — it needs Tauri resource files (tray icons, sounds, VAD model) to be co-located at the expected path.
