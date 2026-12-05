@@ -388,4 +388,5 @@ impl StreamProtocol {
 #[cfg(test)]
 mod tests {
     include!("revise_tests.rs");
+    include!("revise_policy_tests.rs");
 }
