@@ -1704,6 +1704,90 @@ impl ModelManager {
         Ok(())
     }
 
+    /// How long `ensure_auto_download_before_load` waits for an
+    /// already-running download of the same model before giving up. Only the
+    /// rare race with an externally-started `download_model` transfer enters
+    /// this branch, and users can cancel such a transfer far sooner than the
+    /// cap via the Models tab.
+    const AUTO_DOWNLOAD_INFLIGHT_WAIT: Duration = Duration::from_secs(15 * 60);
+
+    /// Auto-download gate for a pre-load check: only bundle-file (sherpa)
+    /// models that aren't on disk yet must be fetched before they can load
+    /// (see [`Self::ensure_auto_download_before_load`]). Everything else —
+    /// single-file HF/URL models, Moonshine GGUFs, custom entries — keeps the
+    /// pre-existing load behavior (`load_model` bails with "Model not
+    /// downloaded"). Bundle-based mirror of [`Self::is_sherpa_model`], kept
+    /// `ModelInfo`-based so it stays unit-testable without a manager.
+    pub fn needs_auto_download_before_load(model: &ModelInfo) -> bool {
+        !model.bundle_files.is_empty() && !model.is_downloaded
+    }
+
+    /// Ensures a sherpa (bundle-file) model is on disk before a load.
+    ///
+    /// Bundle models ship no bundled files, and every surface that offers a
+    /// download button (Models settings, footer, tray) filters sherpa ids out,
+    /// so selecting one for live captions used to end in the "Model not
+    /// downloaded" bail inside `load_model`. This runs exactly the download
+    /// the `download_model` command runs — same `model-download-progress`
+    /// events, same cancel token — and turns a cancelled/failed transfer into
+    /// a real error so the caller reports one coherent `loading_failed`
+    /// event. A no-op for non-bundle models and already-downloaded ones.
+    pub async fn ensure_auto_download_before_load(&self, model_id: &str) -> Result<()> {
+        let Some(info) = self.get_model_info(model_id) else {
+            anyhow::bail!("Model not found: {}", model_id);
+        };
+        if !Self::needs_auto_download_before_load(&info) {
+            return Ok(());
+        }
+
+        // Another transfer may already own this model (e.g. the
+        // `download_model` command from another window). Never stack a second
+        // download over the same files: the second cancel token would
+        // silently replace the first's in `cancel_flags`. Wait for the
+        // in-flight transfer and report its outcome instead.
+        if info.is_downloading {
+            info!(
+                "Model {} already has a download in flight; waiting for it",
+                model_id
+            );
+            let started = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(info) = self.get_model_info(model_id) else {
+                    anyhow::bail!("Model not found: {}", model_id);
+                };
+                if !info.is_downloading {
+                    if info.is_downloaded {
+                        return Ok(());
+                    }
+                    anyhow::bail!(
+                        "Download of {} finished without completing (cancelled or failed)",
+                        model_id
+                    );
+                }
+                if started.elapsed() >= Self::AUTO_DOWNLOAD_INFLIGHT_WAIT {
+                    anyhow::bail!(
+                        "Timed out waiting for the in-flight download of {}",
+                        model_id
+                    );
+                }
+            }
+        }
+
+        self.download_model(model_id).await?;
+        // The HF path returns Ok without completing when the user cancels
+        // (see `download_hf_model`'s cancelled branch), so re-check disk
+        // state and surface "still missing" as the failure the load path
+        // reports.
+        if !self
+            .get_model_info(model_id)
+            .is_some_and(|info| info.is_downloaded)
+        {
+            anyhow::bail!("Model download did not complete: {}", model_id);
+        }
+        Ok(())
+    }
+
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.lock().unwrap();
@@ -2604,6 +2688,63 @@ mod tests {
         let result = ModelManager::discover_custom_transcribe_models(&models_dir, &mut models);
         assert!(result.is_ok());
         assert_eq!(models.len(), count_before);
+    }
+
+    // ── Auto-download-before-load gate (sherpa live-captions models) ──────────
+
+    fn model_info_for_auto_download(is_downloaded: bool, bundle_files: Vec<String>) -> ModelInfo {
+        ModelInfo {
+            id: "test-model".to_string(),
+            name: "Test Model".to_string(),
+            description: "Test".to_string(),
+            filename: "encoder.onnx".to_string(),
+            source: ModelSource::HuggingFace {
+                repo_id: "test/repo".to_string(),
+                revision: "abc".to_string(),
+            },
+            size_mb: 71,
+            is_downloaded,
+            is_downloading: false,
+            partial_size: 0,
+            accuracy_score: 0.5,
+            speed_score: 0.5,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: vec!["en".to_string()],
+            supports_language_selection: false,
+            is_custom: false,
+            supports_streaming: true,
+            supports_language_detection: false,
+            dynamic_score: None,
+            bundle_files,
+        }
+    }
+
+    #[test]
+    fn test_needs_auto_download_before_load_matches_undownloaded_bundles_only() {
+        // Kroko-shaped bundle model missing from disk: must auto-download.
+        assert!(ModelManager::needs_auto_download_before_load(
+            &model_info_for_auto_download(
+                false,
+                vec![
+                    "decoder.onnx".to_string(),
+                    "joiner.onnx".to_string(),
+                    "tokens.txt".to_string(),
+                ]
+            )
+        ));
+
+        // Same bundle already on disk (e.g. fetched by another tool): no
+        // download, load straight away.
+        assert!(!ModelManager::needs_auto_download_before_load(
+            &model_info_for_auto_download(true, vec!["decoder.onnx".to_string()])
+        ));
+
+        // Moonshine-style single-file streaming GGUF: classic load behavior,
+        // never auto-download.
+        assert!(!ModelManager::needs_auto_download_before_load(
+            &model_info_for_auto_download(false, Vec::new())
+        ));
     }
 
     // ── SHA256 verification tests ─────────────────────────────────────────────

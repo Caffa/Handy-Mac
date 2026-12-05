@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { listen } from "@tauri-apps/api/event";
 import { ToggleSwitch } from "../ui/ToggleSwitch";
 import { SettingContainer } from "../ui/SettingContainer";
 import { Dropdown } from "../ui/Dropdown";
 import type { DropdownOption } from "../ui/Dropdown";
 import { useSettings } from "../../hooks/useSettings";
+import { useModelStore } from "../../stores/modelStore";
 import { commands } from "@/bindings";
 import type { ModelInfo } from "@/bindings";
 
@@ -59,8 +61,20 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
         }
       };
       fetchModels();
+      // A model selected here can be auto-downloaded (see the sherpa
+      // live-captions load path), so re-fetch when any download completes to
+      // drop its stale "(not downloaded)" label.
+      const unlistenDownloadComplete = listen<string>(
+        "model-download-complete",
+        () => {
+          if (mounted) {
+            void fetchModels();
+          }
+        },
+      );
       return () => {
         mounted = false;
+        unlistenDownloadComplete.then((unlisten) => unlisten());
       };
     }, []);
 
@@ -127,6 +141,12 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
 
     const isModelUpdating = isUpdating("live_captions_model");
 
+    // The backend auto-downloads bundle (sherpa) models on selection; the
+    // download-progress events surface in the model store per model id.
+    const selectedModelDownloading = useModelStore((state) =>
+      currentModelId ? Boolean(state.downloadProgress[currentModelId]) : false,
+    );
+
     return (
       <div className="space-y-2">
         <ToggleSwitch
@@ -164,6 +184,11 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
               />
             )}
           </SettingContainer>
+        )}
+        {enabled && selectedModelDownloading && (
+          <span className="text-xs text-mid-gray">
+            {t("settings.advanced.liveCaptions.downloadingModel")}
+          </span>
         )}
       </div>
     );

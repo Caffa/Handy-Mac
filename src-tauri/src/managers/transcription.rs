@@ -1143,6 +1143,45 @@ impl TranscriptionManager {
                     .store(false, Ordering::Release);
             }
 
+            // A sherpa (bundle) model selected as the live-captions model may
+            // not be on disk: every surface that offers a download button
+            // filters those ids out, so selecting one used to end in the
+            // "Model not downloaded" bail inside `load_model`. Fetch the
+            // bundle here with the same path, progress events and cancel
+            // token the Models tab uses, then load as usual. This is the
+            // detached load thread, so the manager mutex is never held across
+            // the network transfer; `is_loading` stays set while it runs,
+            // making a re-selection a no-op instead of a second download.
+            let model_info = self_clone.model_manager.get_model_info(&model_id);
+            let needs_auto_download = match &model_info {
+                Some(info) => ModelManager::needs_auto_download_before_load(info),
+                None => false,
+            };
+            if needs_auto_download {
+                info!(
+                    "Streaming model '{}' not downloaded; auto-downloading before load",
+                    model_id
+                );
+                if let Err(e) = tauri::async_runtime::block_on(
+                    self_clone
+                        .model_manager
+                        .ensure_auto_download_before_load(&model_id),
+                ) {
+                    error!("Auto-download failed for model '{}': {}", model_id, e);
+                    let _ = self_clone.app_handle.emit(
+                        "model-state-changed",
+                        ModelStateEvent {
+                            event_type: "loading_failed".to_string(),
+                            model_id: Some(model_id.clone()),
+                            model_name: model_info.map(|info| info.name),
+                            error: Some(e.to_string()),
+                        },
+                    );
+                    return;
+                }
+                info!("Streaming model '{}' downloaded; continuing load", model_id);
+            }
+
             let load_result = catch_unwind(AssertUnwindSafe(|| self_clone.load_model(&model_id)));
             match load_result {
                 Ok(Ok(())) => {

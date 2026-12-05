@@ -543,6 +543,7 @@
         "modelPlaceholder": "Select a streaming model...",
         "notDownloaded": "(not downloaded)",
         "downloading": "(downloading...)",
+        "downloadingModel": "Downloading model…",
         "noStreamingModels": "No streaming-capable models found. Download a streaming model from the Models tab.",
         "modelUseMainModel": "Same as main transcription model",
         "modelUseMainModelDescription": "Uses the main transcription model with the 2.5s batch fallback (not true streaming).",
