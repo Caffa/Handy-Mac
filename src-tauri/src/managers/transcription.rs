@@ -1,6 +1,6 @@
 use crate::audio_toolkit::{
     chunking::{join_transcripts_with_spans, Chunker},
-    detect_output_language, process_transcription_text, OutputLanguageEvidence,
+    constants, detect_output_language, process_transcription_text, OutputLanguageEvidence,
 };
 use crate::chinese_script::{convert_chinese_script, ChineseVariety};
 use crate::engine_supervisor::{
@@ -102,9 +102,9 @@ pub struct TranscriptionOutput {
     pub text: String,
     /// The model ID that produced this transcription (e.g. "turbo", "parakeet-tdt-0.6b-v2").
     pub model_id: String,
-    /// Chunk audio↔char spans of the run that produced `text` (voice-insert
-    /// audio anchors map presses through them). Display-only: never part of
-    /// the event payload.
+    /// Chunk audio↔char spans of the run that produced `text`: the splice
+    /// anchor map voice-insert presses map through. `#[serde(skip)]`, so it
+    /// never enters event payloads.
     #[serde(skip)]
     pub chunk_timeline: Option<ChunkTimeline>,
 }
@@ -2154,13 +2154,14 @@ impl TranscriptionManager {
             )
             .map_err(engine_cancel_error)?,
             BatchDecode::Whole => {
-                // The whole-run path is one pseudo-range over the padded
-                // clip audio, so a single-chunk clip still maps linearly.
-                let whole_samples = audio.len();
+                // Whole-run relies on the audio-fraction fallback: a single
+                // chunk is equivalent to a linear map. The zero range is
+                // discarded by join_chunks_with_spans' single-transcript
+                // fast path; the pair only satisfies the shared signature.
                 let transcript = self
                     .run_batch(mark, audio, &run_options, active_model)
                     .map_err(engine_cancel_error)?;
-                vec![(transcript, (0, whole_samples))]
+                vec![(transcript, (0, 0))]
             }
         };
         let (text, model_detected_language, chunk_spans) = join_chunks_with_spans(transcripts);
@@ -2422,7 +2423,7 @@ fn join_chunks_with_spans(
 
 /// 16 kHz sample offsets of the padded clip → clip-relative milliseconds.
 fn chunk_samples_to_ms(samples: usize) -> u64 {
-    samples as u64 * 1000 / 16_000
+    samples as u64 * 1000 / constants::WHISPER_SAMPLE_RATE as u64
 }
 
 /// A batch run's error mapped for the caller: a cancel stays recognisable as

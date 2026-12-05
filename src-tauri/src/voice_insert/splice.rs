@@ -450,8 +450,9 @@ fn token_fraction(
 
 /// Splice finalized tokens into the final transcription text.
 ///
-/// Thin [`splice_tokens_with_timeline`] delegate: the legacy fraction
-/// paths, as before this gained chunk timelines.
+/// Thin [`splice_tokens_with_timeline`] delegate (legacy paths, used only
+/// when clip anchors are absent): the legacy fraction paths, as before this
+/// gained chunk timelines.
 pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals) -> String {
     splice_tokens_with_timeline(base, tokens, totals, None)
 }

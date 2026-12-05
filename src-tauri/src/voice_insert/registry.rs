@@ -14,6 +14,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 
 use crate::audio_toolkit::audio::CaptureControl;
+use crate::audio_toolkit::constants;
 use crate::logging::SessionId;
 
 use super::splice::{AnchorTotals, InjectedToken};
@@ -109,7 +110,11 @@ impl VoiceInsertRegistry {
                     .capture
                     .as_ref()
                     .filter(|capture| capture.armed.load(Ordering::Acquire))
-                    .map(|capture| (capture.processed.lock().len() * 1000 / 16_000) as u64);
+                    .map(|capture| {
+                        (capture.processed.lock().len() * 1000
+                            / constants::WHISPER_SAMPLE_RATE as usize)
+                            as u64
+                    });
                 active.tokens.push(InjectedToken {
                     text: text.to_string(),
                     chars_anchor: self.display_chars.load(Ordering::Relaxed),
@@ -278,7 +283,7 @@ mod tests {
         let tokens = reg.tokens_for_display();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].chars_anchor, 0);
-        assert_eq!(tokens[0].ms_anchor < 5_000, true);
+        assert!(tokens[0].ms_anchor < 5_000);
     }
 
     #[test]
@@ -340,7 +345,7 @@ mod tests {
         reg.finalize(&"s1".to_string());
         let (tokens, totals) = reg.take_final(&"s1".to_string()).unwrap();
         assert_eq!(tokens[0].clip_anchor_ms, Some(1_000));
-        assert_eq!(tokens[0].ms_anchor < 5_000, true);
+        assert!(tokens[0].ms_anchor < 5_000);
         // Nothing stamped yet: totals keep the clip fields empty.
         assert_eq!(totals.total_clip_ms, None);
         assert_eq!(totals.leading_pad_ms, 0);
