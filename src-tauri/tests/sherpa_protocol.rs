@@ -16,17 +16,17 @@
 //! resamples the asset (24 kHz) with linear interpolation — fine for ASR.
 //!
 //! Protocol invariants asserted:
-//! - committed prefix only grows (append-only across feeds and finalize);
-//! - every commit event coincides with an endpoint harvest or the final
-//!   finalize fold — by construction committed growth only happens in
-//!   [`StreamProtocol::harvest`]/`drain_open_into_committed`, both of which
-//!   run inside `poll`'s endpoint arm and finalize respectively (the engine
-//!   exposes no other commit path); the test verifies the observable side:
-//!   every commit is append-only and the last one lands by finalize;
+//! - committed words may only change by (i) APPENDING at a harvest or at
+//!   finalize, or (ii) a REVISION whose changed words all sit within the
+//!   last 15 s of fed audio (the re-decode's revision horizon — frozen
+//!   beyond); interior rewrites outside the window fail the test;
+//! - every commit event is non-empty and the last one lands by finalize;
 //! - tentative may shrink/regrow between re-decode passes (logged, not
 //!   asserted monotonic — re-decodes rewrite the tentative wholesale);
 //! - word start_ms values are non-decreasing across each snapshot's words;
 //! - per-feed wall time averages < 250 ms (RTF sanity incl. re-decodes);
+//!   individual feeds are logged so pass overruns are visible (backoff is
+//!   fine, the average carries the budget);
 //! - final committed text is non-empty and matches the spike's known
 //!   transcript prefix.
 
@@ -36,12 +36,16 @@ use std::path::Path;
 use std::time::Instant;
 
 use handy_app_lib::sherpa::engine::SherpaEngine;
-use handy_app_lib::sherpa::protocol::StreamSnapshot;
+use handy_app_lib::sherpa::protocol::{StreamSnapshot, WordTiming};
 
 /// 100 ms feed chunks @ 16 kHz (matches the spike's cadence).
 const CHUNK_SAMPLES: usize = 1_600;
 /// Per-feed wall-time budget (average), milliseconds.
 const FEED_BUDGET_MS: u128 = 250;
+/// The re-decode's revision horizon: committed words may only be rewritten
+/// while their audio is within the last 15 s of fed audio (the protocol's
+/// window; frozen beyond).
+const REVISION_HORIZON_MS: u64 = 15_000;
 /// Known transcript prefix (Kroko test wav; spike-verified).
 const EXPECTED_PREFIX: &str = "ask not what your country";
 
@@ -77,42 +81,93 @@ fn resample_linear(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
+/// The first word index where old and new committed word lists differ
+/// (pairwise; `old.len()` or `new.len()` for pure appends/reductions).
+fn first_diff_index(old: &[WordTiming], new: &[WordTiming]) -> usize {
+    old.iter()
+        .zip(new)
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| old.len().min(new.len()))
+}
+
+/// Whether a committed-word change is protocol-legal: pure append (i), or a
+/// revision (ii) whose every changed word sits within the revision horizon
+/// behind `fed_ms` (the last 15 s; frozen beyond). Returns log entries for
+/// the changed words when legal, or the offending word when not.
+fn committed_change_legality(
+    old: &[WordTiming],
+    new: &[WordTiming],
+    fed_ms: u64,
+) -> Result<Vec<String>, String> {
+    let diff = first_diff_index(old, new);
+    if diff >= old.len() {
+        // Nothing removed or rewritten before the first difference: an
+        // append (or unchanged) — legal by construction.
+        return Ok(new[diff..]
+            .iter()
+            .map(|word| format!("+{}@{}", word.text, word.start_ms))
+            .collect());
+    }
+    // Interior change: a revision. Every word the revision touched (both
+    // sides beyond the agreement point) must sit inside the horizon.
+    let horizon_start_ms = fed_ms.saturating_sub(REVISION_HORIZON_MS);
+    let changed = old[diff..].iter().chain(new[diff..].iter());
+    for word in changed.clone() {
+        if word.start_ms < horizon_start_ms {
+            return Err(format!(
+                "committed word {:?} at {} ms rewritten at fed {} ms — outside the {} ms revision horizon",
+                word.text, word.start_ms, fed_ms, REVISION_HORIZON_MS
+            ));
+        }
+    }
+    Ok(changed
+        .map(|word| format!("~{}@{}", word.text, word.start_ms))
+        .collect())
+}
+
 /// Protocol invariants over one snapshot against the running state.
 fn check_snapshot(snapshot: &StreamSnapshot, state: &mut TestState, context: &str) {
-    // 1. Committed is append-only: prefix property against the last seen
-    //    committed text.
-    assert!(
-        snapshot
-            .committed
-            .starts_with(state.last_committed.as_str()),
-        "{}: committed prefix rewrote: {:?} !starts_with {:?}",
-        context,
-        snapshot.committed,
-        state.last_committed
+    // 1. Committed changes only by window-legal paths.
+    let legality = committed_change_legality(
+        &state.last_committed_words,
+        &snapshot.committed_words,
+        state.fed_ms,
     );
-    if snapshot.committed.len() > state.last_committed.len() {
-        // A commit event (endpoint harvest or finalize fold).
-        state.commit_events += 1;
-        assert!(
-            !snapshot.committed.is_empty(),
-            "{}: empty commit event",
-            context
-        );
+    match legality {
+        Ok(changes) if !changes.is_empty() => {
+            let diff = first_diff_index(&state.last_committed_words, &snapshot.committed_words);
+            if diff >= state.last_committed_words.len() {
+                // (i) An append at a harvest or at finalize.
+                state.commit_events += 1;
+                assert!(
+                    !snapshot.committed.trim().is_empty(),
+                    "{}: empty commit event",
+                    context
+                );
+            } else {
+                // (ii) A revision within the revision horizon: record the
+                // words it rewrote (both sides) as the test's revision
+                // evidence.
+                state.revisions += 1;
+                state.revised_words += changes.len();
+                state.revision_words_log.extend(changes);
+            }
+        }
+        Ok(_) => {}
+        Err(message) => panic!("{}: {}", context, message),
     }
+    state.last_committed_words = snapshot.committed_words.clone();
     state.last_committed = snapshot.committed.clone();
 
-    // 2. Tentative shrink/regrow tracking (re-decode rewrites — allowed).
-    if !state.last_tentative.is_empty()
-        && snapshot.tentative.len() < state.last_tentative.len()
-        && !snapshot
-            .tentative
-            .starts_with(state.last_tentative.as_str())
-    {
-        state.tentative_rewrites += 1;
+    // Tentative may shrink/regrow between re-decode passes (re-decodes
+    // rewrite the open segment wholesale) — logged, not asserted monotonic.
+    if snapshot.tentative_words.len() < state.last_tentative_words {
+        state.tentative_shrinks += 1;
     }
-    state.last_tentative = snapshot.tentative.clone();
+    state.last_tentative_words = snapshot.tentative_words.len();
+    state.last_fed_ms = state.fed_ms;
 
-    // 3. Word start times non-decreasing across the snapshot's words.
+    // 2. Word start times non-decreasing across the snapshot's words.
     let starts = snapshot
         .committed_words
         .iter()
@@ -131,9 +186,15 @@ fn check_snapshot(snapshot: &StreamSnapshot, state: &mut TestState, context: &st
 
 struct TestState {
     last_committed: String,
-    last_tentative: String,
+    last_committed_words: Vec<WordTiming>,
+    last_tentative_words: usize,
+    tentative_shrinks: usize,
+    fed_ms: u64,
+    last_fed_ms: u64,
     commit_events: usize,
-    tentative_rewrites: usize,
+    revisions: usize,
+    revised_words: usize,
+    revision_words_log: Vec<String>,
 }
 
 #[test]
@@ -166,13 +227,21 @@ fn sherpa_redecode_protocol() {
 
     let mut state = TestState {
         last_committed: String::new(),
-        last_tentative: String::new(),
+        last_committed_words: Vec::new(),
+        last_tentative_words: 0,
+        tentative_shrinks: 0,
+        fed_ms: 0,
+        last_fed_ms: 0,
         commit_events: 0,
-        tentative_rewrites: 0,
+        revisions: 0,
+        revised_words: 0,
+        revision_words_log: Vec::new(),
     };
     let mut feed_wall_total_ms: u128 = 0;
     let mut feed_count = 0usize;
     let mut snapshots = 0usize;
+    let mut slow_feeds: Vec<(usize, u128)> = Vec::new();
+    let mut max_feed_ms: u128 = 0;
 
     // 3 s of trailing silence after the wav so the endpoint rules actually
     // fire mid-stream and a real harvest+reset cycle happens.
@@ -181,10 +250,16 @@ fn sherpa_redecode_protocol() {
 
     let feed_started = Instant::now();
     for chunk in samples.chunks(CHUNK_SAMPLES) {
+        state.fed_ms = (state.fed_ms + chunk.len() as u64 * 1000 / 16_000).min(u64::MAX - 1);
         let t = Instant::now();
         let result = engine.feed(chunk);
-        feed_wall_total_ms += t.elapsed().as_millis();
+        let feed_ms = t.elapsed().as_millis();
+        feed_wall_total_ms += feed_ms;
         feed_count += 1;
+        max_feed_ms = max_feed_ms.max(feed_ms);
+        if feed_ms > FEED_BUDGET_MS / 2 {
+            slow_feeds.push((feed_count, feed_ms));
+        }
         if let Some(snapshot) = result {
             snapshots += 1;
             check_snapshot(&snapshot, &mut state, "feed");
@@ -193,21 +268,38 @@ fn sherpa_redecode_protocol() {
     let feed_elapsed = feed_started.elapsed().as_secs_f64();
 
     // Finalize folds the open segment into committed — the last commit
-    // event may land here.
+    // event may land here (an append, not a revision). `fed_ms` already
+    // includes the trailing silence fed above; no further accounting.
     let final_snapshot = engine.finalize();
     check_snapshot(&final_snapshot, &mut state, "finalize");
 
     let avg_feed_ms = feed_wall_total_ms / feed_count.max(1) as u128;
     let rtf = feed_elapsed / duration_s;
     println!(
-        "protocol: {} feeds, {} snapshots, {} commit events, {} tentative rewrites",
-        feed_count, snapshots, state.commit_events, state.tentative_rewrites
+        "protocol: {} feeds, {} snapshots, {} commit events, {} revisions ({} words: {}), {} tentative shrinks",
+        feed_count,
+        snapshots,
+        state.commit_events,
+        state.revisions,
+        state.revised_words,
+        state.revision_words_log.join(", "),
+        state.tentative_shrinks
     );
     println!(
-        "protocol: avg feed wall {:.1} ms (budget {} ms), stream RTF {:.4}",
-        avg_feed_ms, FEED_BUDGET_MS, rtf
+        "protocol: fed audio {} → {} ms (last snapshot at last_fed {} ms)",
+        0, state.fed_ms, state.last_fed_ms
     );
-    println!("protocol: final committed: {:?}", final_snapshot.committed);
+    println!(
+        "protocol: avg feed wall {:.1} ms (budget {} ms), max feed {} ms, feeds > half-budget: {:?} (sample:millis)",
+        avg_feed_ms,
+        FEED_BUDGET_MS,
+        max_feed_ms,
+        &slow_feeds[..slow_feeds.len().min(8)]
+    );
+    println!(
+        "protocol: stream RTF {:.4} (final committed {:?})",
+        rtf, state.last_committed
+    );
 
     assert!(
         state.commit_events >= 1,
