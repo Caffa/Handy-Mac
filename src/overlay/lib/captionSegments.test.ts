@@ -279,6 +279,49 @@ import {
   assert.deepEqual(captionSegmentsFromText(""), []);
 }
 
+// Content-based keys: a re-emitted prefix keeps stable keys, so only new
+// words mount/animate (the fallback used to remount every span per
+// partial — all words re-cooled, the line flickered).
+{
+  const first = captionSegmentsFromText("hello there world");
+  const second = captionSegmentsFromText("hello there world again");
+  assert.deepEqual(
+    first.map((s) => s.key),
+    ["p:hello#0", "p:there#0", "p:world#0"],
+  );
+  assert.deepEqual(
+    second.map((s) => s.key),
+    ["p:hello#0", "p:there#0", "p:world#0", "p:again#0"],
+  );
+  // Repeated words get occurrence ordinals, so both instances stay
+  // distinct and stable.
+  const repeats = captionSegmentsFromText("copy copy copy");
+  assert.deepEqual(
+    repeats.map((s) => s.key),
+    ["p:copy#0", "p:copy#1", "p:copy#2"],
+  );
+}
+
+// Changed middle word: only the changed word re-keys; the unchanged prefix
+// AND tail keep their keys (occurrence ordinals only shift when the changed
+// word duplicates a later word's text).
+{
+  const before = captionSegmentsFromText("the quick brown fox");
+  const after = captionSegmentsFromText("the slow brown fox");
+  assert.deepEqual(
+    before.map((s) => s.key),
+    ["p:the#0", "p:quick#0", "p:brown#0", "p:fox#0"],
+  );
+  assert.deepEqual(
+    after.map((s) => s.key),
+    ["p:the#0", "p:slow#0", "p:brown#0", "p:fox#0"],
+  );
+  assert.equal(before[0].key, after[0].key);
+  assert.notEqual(before[1].key, after[1].key);
+  assert.equal(before[2].key, after[2].key);
+  assert.equal(before[3].key, after[3].key);
+}
+
 // Word-timing path (sherpa engine): one word per segment, tentative flags
 // preserved from the payload, single spaces between words, startMs/endMs
 // carried through.

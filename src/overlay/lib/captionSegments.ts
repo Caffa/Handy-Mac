@@ -298,13 +298,29 @@ export function buildCaptionSegments(
  * form, split, then restore tokens so token spans keep their styling even
  * when they survive a stripped leading filler. Every word is committed. The
  * joined segment text is byte-identical to filterStreamingText(text).
+ *
+ * Each segment gets a content-based key `p:<word>#<n>` (n = prior
+ * occurrences of that word). Partial-transcription events re-emit the
+ * whole line, so positional indexes remount every span on each partial —
+ * all words re-cool and the line flickers. Word text + occurrence ordinal
+ * keep an unchanged prefix's keys stable across partials; only new words
+ * mount/animate. Mirrors the stream path's assignCaptionKeys, with the
+ * `p:` prefix keeping the fallback namespace separate (a later
+ * assignCaptionKeys — the sherpa word path — overwrites these harmlessly).
  */
 export function captionSegmentsFromText(text: string): CaptionSegment[] {
   const { masked, tokens } = maskTokenSpans(text);
   const filtered = filterFillerWords(masked);
-  return segmentsFromWords(
+  const segments = segmentsFromWords(
     splitMaskedWords(filtered),
     tokens,
     Number.MAX_SAFE_INTEGER,
   );
+  const occurrences = new Map<string, number>();
+  return segments.map((segment) => {
+    const normalized = normalizeKey(segment.text);
+    const occurrence = occurrences.get(normalized) ?? 0;
+    occurrences.set(normalized, occurrence + 1);
+    return { ...segment, key: `p:${normalized}#${occurrence}` };
+  });
 }
