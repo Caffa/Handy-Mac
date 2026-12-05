@@ -61,6 +61,15 @@ pub struct ModelInfo {
     pub supports_streaming: bool, // Whether this model supports live streaming preview (transcribe-cpp)
     pub supports_language_detection: bool, // Whether the model can auto-detect language (gates the "Auto" option)
     pub dynamic_score: Option<BenchmarkScore>, // Measured speed score from benchmarking, None if not benchmarked
+    /// Extra files downloaded alongside `filename` for multi-file model
+    /// bundles. Empty for every single-file (transcribe-cpp) model —
+    /// download/status/path logic short-circuits to the old behavior when
+    /// empty. Non-empty marks a sherpa-onnx bundle (`filename` = primary
+    /// encoder; the bundle carries decoder/joiner/tokens), loaded by the
+    /// in-process engine in `src/sherpa/` (macOS only). See
+    /// [`ModelManager::is_sherpa_model`].
+    #[serde(default)]
+    pub bundle_files: Vec<String>,
 }
 /// Measured speed and accuracy from benchmarking a model against history audio clips.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -247,6 +256,7 @@ impl ModelDescriptor {
             supports_streaming: self.caps.supports_streaming.unwrap_or(false),
             supports_language_detection: self.caps.supports_language_detect.unwrap_or(false),
             dynamic_score: None,
+            bundle_files: Vec::new(),
         }
     }
 }
@@ -375,6 +385,11 @@ struct HfDownloadProgress {
     app_handle: AppHandle,
     model_id: String,
     state: Arc<Mutex<HfProgressState>>,
+    /// When true (multi-file bundle download), `init` ADDS each file's size
+    /// to the running total instead of resetting it, so `downloaded/total`
+    /// aggregates across all files. Single-file downloads keep the exact
+    /// old reset-per-download behavior.
+    aggregate: bool,
 }
 
 struct HfProgressState {
@@ -393,6 +408,7 @@ impl HfDownloadProgress {
                 downloaded: 0,
                 last_emit: Instant::now(),
             })),
+            aggregate: false,
         }
     }
 
@@ -416,13 +432,20 @@ impl HfDownloadProgress {
 
 impl Progress for HfDownloadProgress {
     async fn init(&mut self, size: usize, _filename: &str) {
-        {
+        let emitted_total = {
             let mut st = self.state.lock().unwrap();
-            st.total = size as u64;
-            st.downloaded = 0;
+            if self.aggregate {
+                // Bundle download: accumulate each file's size into the
+                // running total; `downloaded` keeps counting across files.
+                st.total = st.total.saturating_add(size as u64);
+            } else {
+                st.total = size as u64;
+                st.downloaded = 0;
+            }
             st.last_emit = Instant::now();
-        }
-        self.emit(0, size as u64);
+            st.total
+        };
+        self.emit(0, emitted_total);
     }
 
     async fn update(&mut self, size: usize) {
@@ -659,6 +682,7 @@ impl ModelManager {
                 supports_streaming: false,
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
             },
         );
 
@@ -691,6 +715,7 @@ impl ModelManager {
                 supports_streaming: false,
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
             },
         );
 
@@ -722,6 +747,7 @@ impl ModelManager {
                 supports_streaming: false,
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
             },
         );
 
@@ -753,6 +779,7 @@ impl ModelManager {
                 supports_streaming: false,
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
             },
         );
 
@@ -785,6 +812,55 @@ impl ModelManager {
                 supports_streaming: false,
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
+            },
+        );
+
+        // Experimental in-process streaming engine (macOS only — the sherpa
+        // module and its engine live behind `#[cfg(target_os = "macos")]`,
+        // so the entry is meaningless elsewhere). Bundle model: `filename`
+        // is the primary encoder, `bundle_files` carries the rest; see
+        // `is_sherpa_model` / the bundle-aware download+path logic below.
+        #[cfg(target_os = "macos")]
+        available_models.insert(
+            "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06".to_string(),
+            ModelInfo {
+                id: "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06".to_string(),
+                name: "Kroko English (Streaming)".to_string(),
+                description: "Experimental streaming engine (English)".to_string(),
+                filename: "encoder.onnx".to_string(),
+                source: ModelSource::HuggingFace {
+                    repo_id: "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
+                        .to_string(),
+                    // TODO(pin): track a fixed revision before this leaves
+                    // experimental status — 'main' moves under us.
+                    revision: "main".to_string(),
+                },
+                // fp32 encoder 70,092,599 B + decoder/joiner/tokens ~0.9 MB.
+                size_mb: 71,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                // Streaming WER is unpublished (research doc §3.3);
+                // provisional placement below Whisper Medium until measured
+                // on Handy's tagged data (EXPERIMENTS.md flow).
+                accuracy_score: 0.65,
+                // Measured RTF 0.025–0.03 on Apple Silicon (research doc
+                // §3.3 + spike) — comfortably real-time.
+                speed_score: 0.9,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: vec!["en".to_string()],
+                supports_language_selection: false,
+                is_custom: false,
+                supports_streaming: true,
+                supports_language_detection: false,
+                dynamic_score: None,
+                bundle_files: vec![
+                    "decoder.onnx".to_string(),
+                    "joiner.onnx".to_string(),
+                    "tokens.txt".to_string(),
+                ],
             },
         );
 
@@ -1058,13 +1134,40 @@ impl ModelManager {
         Ok(())
     }
 
+    /// Whether the model is a multi-file sherpa-onnx bundle (decoder/joiner/
+    /// tokens downloaded alongside the primary encoder). Such models load
+    /// into the in-process streaming engine (`src/sherpa/`, macOS) instead
+    /// of a transcribe-cpp worker. Every transcribe-cpp/whisper id returns
+    /// false, so existing call sites keep their exact old behavior.
+    pub fn is_sherpa_model(&self, model_id: &str) -> bool {
+        let models = self.available_models.lock().unwrap();
+        models
+            .get(model_id)
+            .is_some_and(|model| !model.bundle_files.is_empty())
+    }
+
+    /// All files that make up the model: the primary `filename` plus any
+    /// bundle files. Single-file models return a one-element vec, so callers
+    /// can treat everything uniformly.
+    fn model_files(model: &ModelInfo) -> Vec<String> {
+        let mut files = Vec::with_capacity(1 + model.bundle_files.len());
+        files.push(model.filename.clone());
+        files.extend(model.bundle_files.iter().cloned());
+        files
+    }
+
     fn update_download_status(&self) -> Result<()> {
         let mut models = self.available_models.lock().unwrap();
         let mut vanished_models: Vec<String> = Vec::new();
 
         for model in models.values_mut() {
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
-                model.is_downloaded = hf_cached_path(repo_id, revision, &model.filename).is_some();
+                // Bundle models are downloaded ⇔ every file is cached.
+                // Single-file models have exactly one entry here, matching
+                // the old single-file check byte for byte.
+                model.is_downloaded = Self::model_files(model)
+                    .iter()
+                    .all(|file| hf_cached_path(repo_id, revision, file).is_some());
                 model.is_downloading = false;
                 model.partial_size = 0;
                 continue;
@@ -1296,6 +1399,7 @@ impl ModelManager {
                     supports_streaming: caps.supports_streaming,
                     supports_language_detection: caps.supports_language_detection,
                     dynamic_score: None,
+                    bundle_files: Vec::new(),
                 },
             );
         }
@@ -1417,6 +1521,7 @@ impl ModelManager {
                         supports_streaming: caps.supports_streaming,
                         supports_language_detection: caps.supports_language_detection,
                         dynamic_score: None,
+                        bundle_files: Vec::new(),
                     },
                 );
             }
@@ -1499,9 +1604,16 @@ impl ModelManager {
     ) -> Result<()> {
         let model_id = model_info.id.clone();
         let filename = model_info.filename.clone();
+        // Bundle models fetch every file; single-file models have exactly
+        // one entry, so the loop below degenerates to the old behavior.
+        let files = Self::model_files(model_info);
 
         // Already in the shared cache (possibly from another tool)? Done.
-        if hf_cached_path(&repo_id, &revision, &filename).is_some() {
+        // Every file must be present, not just the primary.
+        if files
+            .iter()
+            .all(|file| hf_cached_path(&repo_id, &revision, file).is_some())
+        {
             self.update_download_status()?;
             let _ = self.app_handle.emit("model-download-complete", &model_id);
             return Ok(());
@@ -1548,24 +1660,38 @@ impl ModelManager {
             .with_max_files(8)
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to init Hugging Face API: {}", e))?;
-        let repo = api.repo(Repo::with_revision(repo_id, RepoType::Model, revision));
-        let progress = HfDownloadProgress::new(self.app_handle.clone(), model_id.clone());
-        match repo
-            .download_with_progress_cancellable(&filename, progress, cancel_token)
-            .await
-        {
-            Ok(_) => {}
-            Err(hf_hub::api::tokio::ApiError::Cancelled) => {
-                // User cancelled. hf-hub leaves the partially downloaded
-                // `.sync.part` in the shared cache, so a later attempt resumes
-                // instead of restarting. The guard resets is_downloading and
-                // drops the token; `cancel_download` already emitted
-                // `model-download-cancelled`.
-                info!("HF download cancelled for: {}", model_id);
-                return Ok(());
+        let repo = api.repo(Repo::with_revision(
+            repo_id.clone(),
+            RepoType::Model,
+            revision.clone(),
+        ));
+        // One progress object shared across the bundle's files: totals
+        // aggregate across files so the UI shows one continuous download.
+        // Single-file models download exactly one file → identical events.
+        let mut progress = HfDownloadProgress::new(self.app_handle.clone(), model_id.clone());
+        progress.aggregate = files.len() > 1;
+        for file in &files {
+            // Per-file skip: a resumed bundle only fetches what's missing.
+            if hf_cached_path(&repo_id, &revision, file).is_some() {
+                continue;
             }
-            Err(e) => {
-                return Err(anyhow::anyhow!("Hugging Face download failed: {}", e));
+            match repo
+                .download_with_progress_cancellable(file, progress.clone(), cancel_token.clone())
+                .await
+            {
+                Ok(_) => {}
+                Err(hf_hub::api::tokio::ApiError::Cancelled) => {
+                    // User cancelled. hf-hub leaves the partially downloaded
+                    // `.sync.part` in the shared cache, so a later attempt resumes
+                    // instead of restarting. The guard resets is_downloading and
+                    // drops the token; `cancel_download` already emitted
+                    // `model-download-cancelled`.
+                    info!("HF download cancelled for: {}", model_id);
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!("Hugging Face download failed: {}", e));
+                }
             }
         }
 
@@ -1939,8 +2065,19 @@ impl ModelManager {
         }
 
         if let ModelSource::HuggingFace { repo_id, revision } = &model_info.source {
-            return hf_cached_path(repo_id, revision, &model_info.filename).ok_or_else(|| {
-                anyhow::anyhow!("Complete model file not found in HF cache: {}", model_id)
+            let path =
+                hf_cached_path(repo_id, revision, &model_info.filename).ok_or_else(|| {
+                    anyhow::anyhow!("Complete model file not found in HF cache: {}", model_id)
+                })?;
+            if model_info.bundle_files.is_empty() {
+                return Ok(path);
+            }
+            // Bundle models resolve to the DIRECTORY containing the primary
+            // file — the sherpa engine resolves encoder/decoder/joiner/
+            // tokens inside it. (HF cache layout keeps a repo's files
+            // together, so the primary's parent is the bundle root.)
+            return path.parent().map(Path::to_path_buf).ok_or_else(|| {
+                anyhow::anyhow!("Bundle model file has no parent directory: {}", model_id)
             });
         }
 
@@ -2401,6 +2538,7 @@ mod tests {
                 // (Catalog GGUFs and on-disk probes derive this from metadata.)
                 supports_language_detection: true,
                 dynamic_score: None,
+                bundle_files: Vec::new(),
             },
         );
 

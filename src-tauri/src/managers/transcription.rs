@@ -111,6 +111,17 @@ pub struct ModelStateEvent {
     pub error: Option<String>,
 }
 
+/// One timed word in a streaming snapshot. Only the sherpa streaming engine
+/// produces these (transcribe-cpp streams omit `words` entirely).
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+pub struct StreamWordTiming {
+    pub text: String,
+    /// Absolute milliseconds on the recording timeline.
+    pub start_ms: u64,
+    /// Next word's start; `None` for the still-open last word.
+    pub end_ms: Option<u64>,
+}
+
 /// Live transcription snapshot emitted to the overlay during a streaming run.
 /// `committed` is the append-only, flicker-free prefix; `tentative` is the
 /// volatile suffix the model may still rewrite.
@@ -118,6 +129,13 @@ pub struct ModelStateEvent {
 pub struct StreamTextEvent {
     pub committed: String,
     pub tentative: String,
+    /// Word timings from the sherpa engine (committed words first, then the
+    /// open segment). Absent for transcribe-cpp streams, and omitted whenever
+    /// voice-insert tokens are active — splicing shifts display coordinates,
+    /// so the frontend falls back to diff segmentation. Timing display is
+    /// M3 scope; the field is additive and currently unconsumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<StreamWordTiming>>,
 }
 
 /// Phase of the streaming overlay card, emitted to drive its UI state.
@@ -320,6 +338,16 @@ impl Drop for StreamWorkerGuard {
     }
 }
 
+/// The in-process sherpa streaming engine, for sherpa bundle models only.
+/// macOS only (the `sherpa` module is cfg-gated); other platforms get a
+/// never-constructed stub so the manager struct stays uniform — no sherpa
+/// model exists there, so every branch on the slot is dead code off-macOS.
+#[cfg(target_os = "macos")]
+type SherpaStreamEngine = crate::sherpa::engine::SherpaEngine;
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct SherpaStreamEngine;
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     /// The transcribe-cpp engine: owns the worker process, its model, and
@@ -357,6 +385,12 @@ pub struct TranscriptionManager {
     active_stream_worker: Arc<AtomicU64>,
     /// Flag to prevent concurrent transcription calls (streaming vs final).
     is_transcribing: Arc<ParkingLotMutex<bool>>,
+    /// Loaded in-process sherpa streaming engine, present while a sherpa
+    /// bundle model is loaded (`ModelManager::is_sherpa_model`). Never holds
+    /// a transcribe-cpp engine — `self.engine` is untouched by the sherpa
+    /// paths, keeping every Moonshine behavior byte-identical. Empty slot at
+    /// stream start = the old failed-stream fallback (drain to `Ok(None)`).
+    sherpa_engine: Arc<Mutex<Option<SherpaStreamEngine>>>,
     /// Timestamp when the current owner acquired `is_transcribing`. Used by
     /// the slot watchdog to detect a flag stuck by a wedged/panicked worker.
     is_transcribing_since: Arc<ParkingLotMutex<Option<Instant>>>,
@@ -390,6 +424,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             is_transcribing: Arc::new(ParkingLotMutex::new(false)),
+            sherpa_engine: Arc::new(Mutex::new(None)),
             is_transcribing_since: Arc::new(ParkingLotMutex::new(None)),
             transcribing_condvar: Arc::new(ParkingLotCondvar::new()),
             cancel_streaming: Arc::new(AtomicBool::new(false)),
@@ -477,8 +512,14 @@ impl TranscriptionManager {
     pub fn is_model_loaded(&self) -> bool {
         // A transcribe-cpp model stays loaded (in its worker) while it is
         // busy, so a batch run or stream in progress never reads as
-        // "unloaded".
-        self.engine.loaded().is_some()
+        // "unloaded". The sherpa slot counts too: its engine sits in-process
+        // until finalize consumes it (see `run_sherpa_stream_worker`).
+        self.engine.loaded().is_some() || self.sherpa_loaded()
+    }
+
+    /// Whether the in-process sherpa engine slot holds a model.
+    fn sherpa_loaded(&self) -> bool {
+        self.sherpa_engine.lock().unwrap().is_some()
     }
 
     /// Best-effort variant of [`is_model_loaded`] that never blocks. Used by
@@ -596,6 +637,15 @@ impl TranscriptionManager {
     /// it. Only the worker's exit is left to wait for.
     fn begin_unload(&self) -> Unloading {
         let unloading = self.engine.unload();
+        // The sherpa slot unloads synchronously: dropping the engine frees
+        // the in-process model. (Batch transcription never runs against a
+        // sherpa model in M2, so no in-flight work can hold it here; a
+        // streaming session holds the engine OUT of the slot and unload
+        // during an active stream is the pre-existing cancel-path concern.)
+        {
+            let mut slot = self.sherpa_engine.lock().unwrap();
+            *slot = None;
+        }
         // Any explicit unload resets the engine-health failure counter so a
         // manual retry or model switch starts from a clean slate.
         {
@@ -779,6 +829,14 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!(error_msg));
         }
 
+        // Sherpa bundle models load into the in-process engine (their own
+        // slot) — never into the transcribe-cpp supervisor. Moonshine ids
+        // never take this branch (`is_sherpa_model` is bundle-gated), so
+        // every existing transcribe-cpp behavior is untouched.
+        if self.model_manager.is_sherpa_model(model_id) {
+            return self.load_sherpa_model(model_id, &model_info.name);
+        }
+
         let model_path = self
             .model_manager
             .get_model_path(model_id)
@@ -902,6 +960,94 @@ impl TranscriptionManager {
         );
 
         Ok(())
+    }
+
+    /// Load a sherpa bundle model into the in-process engine slot. Event
+    /// contract mirrors the transcribe-cpp load: `loading_started` was
+    /// already emitted by the shared prelude; this emits
+    /// `loading_completed`/`loading_failed` around the actual load and never
+    /// touches `self.engine` or `device_index` (the in-process engine runs
+    /// CPU-only; there is no worker process to select a device for).
+    fn load_sherpa_model(&self, model_id: &str, model_name: &str) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Unreachable off-macOS (no bundle model is ever registered), but
+            // fail cleanly rather than lying about success.
+            let error_msg = "Streaming engine is only available on macOS";
+            let _ = self.app_handle.emit(
+                "model-state-changed",
+                ModelStateEvent {
+                    event_type: "loading_failed".to_string(),
+                    model_id: Some(model_id.to_string()),
+                    model_name: Some(model_name.to_string()),
+                    error: Some(error_msg.to_string()),
+                },
+            );
+            anyhow::bail!(error_msg);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let emit_loading_failed = |error_msg: &str| {
+                let _ = self.app_handle.emit(
+                    "model-state-changed",
+                    ModelStateEvent {
+                        event_type: "loading_failed".to_string(),
+                        model_id: Some(model_id.to_string()),
+                        model_name: Some(model_name.to_string()),
+                        error: Some(error_msg.to_string()),
+                    },
+                );
+            };
+            let load_start = std::time::Instant::now();
+            // Bundle models resolve to the bundle directory (see
+            // `get_model_path`).
+            let model_dir = self
+                .model_manager
+                .get_model_path(model_id)
+                .map_err(|error| {
+                    let error_msg = format!("Failed to resolve sherpa model: {}", error);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+
+            // Drop the previous engine BEFORE building the new one so the
+            // previous model is freed first, and clear the id: if the new
+            // load fails, status should read "no loaded model".
+            {
+                *self.current_model_id.lock().unwrap() = None;
+                *self.sherpa_engine.lock().unwrap() = None;
+            }
+            let engine = crate::sherpa::engine::SherpaEngine::new(&model_dir).map_err(|error| {
+                let error_msg = format!("Failed to load sherpa model {}: {}", model_id, error);
+                emit_loading_failed(&error_msg);
+                anyhow::anyhow!(error_msg)
+            })?;
+            {
+                *self.sherpa_engine.lock().unwrap() = Some(engine);
+                *self.current_model_id.lock().unwrap() = Some(model_id.to_string());
+            }
+
+            // Reset idle timer so the watcher doesn't immediately unload a
+            // just-loaded model.
+            self.touch_activity();
+
+            let _ = self.app_handle.emit(
+                "model-state-changed",
+                ModelStateEvent {
+                    event_type: "loading_completed".to_string(),
+                    model_id: Some(model_id.to_string()),
+                    model_name: Some(model_name.to_string()),
+                    error: None,
+                },
+            );
+            info!(
+                "Loaded sherpa streaming model '{}' (took {}ms)",
+                model_id,
+                load_start.elapsed().as_millis()
+            );
+            Ok(())
+        }
     }
 
     /// Kicks off the model loading in a background thread if it's not already loaded
@@ -1114,6 +1260,13 @@ impl TranscriptionManager {
 
         let model_id = self.get_current_model().unwrap_or_default();
 
+        // Sherpa bundle models stream through the in-process engine instead
+        // of the transcribe-cpp supervisor. Moonshine ids never take this
+        // branch (`is_sherpa_model` is bundle-gated).
+        if self.model_manager.is_sherpa_model(&model_id) {
+            return self.run_sherpa_stream_worker(rx, &model_id);
+        }
+
         // Only a loaded transcribe-cpp model can stream. The loaded model (not
         // the ModelManager copy) is the source of truth for run-path
         // capabilities.
@@ -1189,7 +1342,8 @@ impl TranscriptionManager {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative, &languages);
-                    emit_stream_text(&app_handle, &committed, &tentative);
+                    // Transcribe-cpp streams carry no word timings.
+                    emit_stream_text(&app_handle, &committed, &tentative, None);
                 }
                 perf.maybe_log();
             }
@@ -1281,6 +1435,120 @@ impl TranscriptionManager {
         // The channel closed without finalize/cancel; dropping the stream
         // handle resets the worker's stream. `_worker` drops after, clearing
         // this worker's flags.
+    }
+
+    /// Stream a sherpa bundle model through the in-process engine. Takes the
+    /// engine out of the slot for the session so a concurrent unload can't
+    /// drop it mid-stream. Finalize consumes the engine (`SherpaEngine::
+    /// finalize`); cancel returns it to the slot so the model stays loaded.
+    /// Emissions reuse the Moonshine preview pipeline (Chinese-script
+    /// conversion + `emit_stream_text`), attaching word timings only when
+    /// voice-insert tokens are inactive. Text is display-only — the final
+    /// paste path is the caller's unchanged batch flow.
+    #[cfg(target_os = "macos")]
+    fn run_sherpa_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, model_id: &str) {
+        let mut engine = match self.sherpa_engine.lock().unwrap().take() {
+            Some(engine) => engine,
+            None => {
+                // Slot empty (unload raced the stream start): same fallback
+                // semantics as a failed transcribe-cpp stream.
+                info!(
+                    "Live preview: sherpa engine slot empty for '{}'; using batch transcription",
+                    model_id
+                );
+                self.router.clear();
+                drain_until_finalize(rx);
+                return;
+            }
+        };
+
+        let languages = vec!["en".to_string()];
+        let settings = get_settings(&self.app_handle);
+        // A single-language model has a known output language without a
+        // hint — the same evidence the Moonshine path derives for
+        // monolingual models.
+        let output_language = resolve_output_language_evidence(&settings, None, &languages, false);
+        let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+
+        self.stream_active.store(true, Ordering::Release);
+        self.touch_activity();
+        info!(
+            "Live streaming transcription started (model '{}', in-process sherpa engine)",
+            model_id
+        );
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                StreamCmd::Feed(pcm) => {
+                    self.touch_activity();
+                    if let Some(snapshot) = engine.feed(&pcm) {
+                        let (committed, tentative) = preview_script.convert(
+                            &snapshot.committed,
+                            &snapshot.tentative,
+                            &languages,
+                        );
+                        // Flatten committed + tentative into one ordered
+                        // word list; `emit_stream_text` drops it whenever
+                        // voice-insert tokens are active (splicing shifts
+                        // display coordinates).
+                        let words = Some(
+                            snapshot
+                                .committed_words
+                                .iter()
+                                .chain(snapshot.tentative_words.iter())
+                                .map(|word| StreamWordTiming {
+                                    text: word.text.clone(),
+                                    start_ms: word.start_ms,
+                                    end_ms: word.end_ms,
+                                })
+                                .collect(),
+                        );
+                        emit_stream_text(&self.app_handle, &committed, &tentative, words);
+                    }
+                }
+                StreamCmd::Finalize(reply) => {
+                    let snapshot = engine.finalize();
+                    // `finalize` folds the open segment into `committed`;
+                    // that prefix now holds the full text.
+                    let text = snapshot.committed;
+                    info!(
+                        "Live sherpa stream finalized ({} chars); next session loads fresh",
+                        text.chars().count()
+                    );
+                    let _ = reply.send(Ok(Some(FinalizedStreamText {
+                        text,
+                        output_language,
+                        supported_languages: languages,
+                        // M2 has no vocabulary hook in the sherpa engine;
+                        // fuzzy correction stays active, as for
+                        // non-vocabulary transcribe-cpp models.
+                        custom_words_prompted: false,
+                    })));
+                    // `finalize` consumed the engine — the slot stays empty
+                    // and the next sherpa session reloads in the background
+                    // (init ≈1 s, off the recording hot path).
+                    return;
+                }
+                // Cancel: the engine is still loaded — return it to the
+                // slot so the next stream reuses it without a reload.
+                StreamCmd::Cancel => {
+                    *self.sherpa_engine.lock().unwrap() = Some(engine);
+                    return;
+                }
+            }
+        }
+        // Channel closed without finalize/cancel: return the engine.
+        *self.sherpa_engine.lock().unwrap() = Some(engine);
+    }
+
+    /// Non-macOS fallback: no sherpa bundle model is ever registered
+    /// off-macOS, so this branch is unreachable. Degrade exactly like a
+    /// failed transcribe-cpp stream (drain to `Ok(None)` batch fallback).
+    #[cfg(not(target_os = "macos"))]
+    fn run_sherpa_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, model_id: &str) {
+        let _ = model_id;
+        self.router.clear();
+        drain_until_finalize(rx);
     }
 
     /// Flush the active stream and return its final, post-filtered text.
@@ -2354,7 +2622,12 @@ impl PreviewScript {
     }
 }
 
-fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
+fn emit_stream_text(
+    app_handle: &AppHandle,
+    committed: &str,
+    tentative: &str,
+    words: Option<Vec<StreamWordTiming>>,
+) {
     // Voice insert: feed the display meter and splice submitted tokens into
     // the committed prefix. Tentative text is untouched. Anchors are display
     // coordinates, and every emission re-derives from the same base, so the
@@ -2376,6 +2649,12 @@ fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
     let _ = StreamTextEvent {
         committed,
         tentative: tentative.to_string(),
+        // Word timings are display-only. When voice-insert tokens are
+        // active the committed prefix gets spliced, shifting the
+        // coordinates the timings refer to — omit them and let the
+        // frontend fall back to diff segmentation. Transcribe-cpp streams
+        // always pass `None` here (no timings from that engine).
+        words: if tokens.is_empty() { words } else { None },
     }
     .emit(app_handle);
 }

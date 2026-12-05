@@ -32,10 +32,26 @@ export interface PartialTranscriptionEvent {
   segments: TranscriptionSegment[] | null;
 }
 
+/** One timed word in a streaming snapshot (sherpa streaming engine only). */
+export interface StreamWordTiming {
+  text: string;
+  /** Absolute milliseconds on the recording timeline. */
+  start_ms: number;
+  /** Next word's start; null for the still-open last word. */
+  end_ms: number | null;
+}
+
 /** Live streaming snapshot from the backend's streaming pipeline. */
 export interface StreamTextEvent {
   committed: string;
   tentative: string;
+  /**
+   * Word timings from the sherpa engine (committed words first, then the
+   * open segment). Absent for transcribe-cpp streams, and omitted whenever
+   * voice-insert tokens are active (splicing shifts display coordinates) —
+   * the frontend then falls back to diff segmentation.
+   */
+  words?: StreamWordTiming[] | null;
 }
 
 /** Categories of recoverable errors that can show a retry dialog. */
