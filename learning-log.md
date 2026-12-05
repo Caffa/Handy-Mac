@@ -1,5 +1,45 @@
 # Handy-Fork Learning Log
 
+## Live captions dropped the first ~1.2s of words while the model cold-loaded (2026-12-05)
+
+### Problem
+
+- With the dedicated live-captions model idle-unloaded (`model_unload_timeout` = 5min), every session started cold: the stream worker's `is_loading` wait loop DROPPED every `StreamCmd::Feed` that arrived while the model loaded (log: "Live preview: dropping feed received before model loaded"). One real burst dropped 89 feeds — the first sentence vanished from captions.
+
+### Root Cause / Fix
+
+- The wait loop treated feeds as garbage instead of buffering them. Fix (`run_stream_worker`): feeds received during the load go into a `VecDeque` capped at `MAX_PENDING_STREAM_SAMPLES` (30s @ 16kHz, chunk-granular drop-oldest via `ring_push`), then replay in order into the engine before the live consume loop (sherpa gets the buffer as a `run_sherpa_stream_worker` parameter). Finalize/Cancel during the wait still abort and discard. Lesson: a startup race that drops inputs needs a bounded buffer, not a log line.
+
+## Live captions silently degraded to slow batch fallback after idle-unload (2026-12-05)
+
+### Problem
+
+- 15× in one day's logs: "Live preview: model '' is not a loaded transcribe-cpp model; streaming is unavailable, using batch transcription". Captions jumped in slow, unlabeled bursts.
+
+### Root Cause / Fix
+
+- `run_stream_worker` resolved the model as `get_current_model().unwrap_or_default()` — EMPTY after the idle-unload (`begin_unload()` clears `current_model_id`, verified) — then read `engine.loaded()` as None and silently drained to batch. Fix: resolution via pure `resolve_stream_model_id(current, configured, loaded)`; `RetryLoad` kicks `initiate_model_load_for` and waits on the `is_loading` condvar with a NEW bounded `wait_for_model_load` (10s), re-resolves ONCE, and only then falls back — with a `warn!` naming model and reason. Loaded check uses `is_model_loaded()` so the sherpa slot counts (cold sherpa sessions also reload now). [START-KICK]'s 2s try-lock timeout retries once before warning. Deadlock rule respected: bounded waits only; the pre-retry wait loop still polls rx so Finalize/Cancel stay answerable. Lesson: an empty-string sentinel id must be a resolution decision, not an `unwrap_or_default()` that hides the failure mode.
+
+## Batch-fallback captions re-decoded the whole buffer and remounted every word (2026-12-05)
+
+### Problem
+
+- Without a streaming model, the `[STREAM-CB]` path re-decoded the ENTIRE `batch_buffer` every 2.5s (O(n) per partial, O(n²) per session, big-jumpy updates), and the frontend's positional keys remounted every span per partial — all words re-cooled, the line flickered.
+
+### Root Cause / Fix
+
+- Two compounding halves. Backend: `window_tail` now caps each partial to the most recent 15s (with a 0.3s zero lead-in when truncated), the interval dropped to 900ms, and a `streaming_decode_in_flight` AtomicBool SKIPS (not queues) a fire landing during an in-flight decode (mandatory at 3× the fire rate; Drop guard clears it on every exit path). Frontend: `captionSegmentsFromText` now assigns content-based keys `p:<word>#<n>` (normalizeKey + occurrence ordinal, mirroring `assignCaptionKeys`), so unchanged prefixes keep stable keys and only new words mount/animate. Lesson: re-emitted-prefix updates need content identity, not positional identity; and any interval shorter than the work it triggers needs an in-flight guard.
+
+## D4 joined words: instrumented, clean repro, defect still at large (2026-12-05)
+
+### Problem
+
+- User reports words joining at clause boundaries in live captions. Root cause not pinned.
+
+### Root Cause / Status
+
+- Added `[D4-TRACE]` debug reprs at the three text-join seams (emit_stream_text, transcribe-cpp finalize full/committed/tentative, join_chunks_with_spans inputs vs joined). The two-clause repro (`tests/d4_joined_words_repro.rs`, Kroko clip + 1.2s gap, run offline) shows BOTH paths clean: sherpa final words = exactly 2× the clause with single spaces; batch transcribe-cpp (whisper small — NO Parakeet GGUF installed here, so the user's actual batch engine was untestable) also clean. Protocol joins (`join(" ")`, chunk-join) verified NOT the defect on this input. Open hypothesis: VAD silence stripping in the FINAL batch Parakeet path (only speech frames reach the model) — needs a real-session capture; the [D4-TRACE] logs are the instrument. No code fix in this pass.
+
 ## Concurrent opencode sessions poison the shared target/ build cache (2026-12-05)
 
 ### Problem
