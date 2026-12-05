@@ -212,13 +212,17 @@ export function buildCaptionSegments(
 }
 
 /**
- * Build segments from a single pre-filtered display string (the
- * partial-transcription fallback path). Every word is committed.
+ * Build segments from a single raw caption string (the partial-transcription
+ * fallback path): mask [[...]] tokens, run the filler filter on the masked
+ * form, split, then restore tokens so token spans keep their styling even
+ * when they survive a stripped leading filler. Every word is committed. The
+ * joined segment text is byte-identical to filterStreamingText(text).
  */
 export function captionSegmentsFromText(text: string): CaptionSegment[] {
   const { masked, tokens } = maskTokenSpans(text);
+  const filtered = filterFillerWords(masked);
   return segmentsFromWords(
-    splitMaskedWords(masked),
+    splitMaskedWords(filtered),
     tokens,
     Number.MAX_SAFE_INTEGER,
   );

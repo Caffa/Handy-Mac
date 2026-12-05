@@ -215,15 +215,16 @@ export function useLiveCaptions(
               JSON.stringify(filtered),
             );
             setStreamingText(filtered);
-            setCaptionSegments(captionSegmentsFromText(filtered));
+            setCaptionSegments(captionSegmentsFromText(displayText));
 
             segmentsRef.current = merged;
             setStreamingSegments([...merged]);
           } else {
             // Fallback for models without timestamps
             if (text) {
-              // Compute filtered once here (pure) so both state updates share
-              // it; the updater below still guards against stale text.
+              // Compute the filtered display here (the state updater below
+              // must stay pure); captionSegmentsFromText filters internally
+              // from the raw event text.
               const filtered = filterStreamingText(text);
               setStreamingText((prev) => {
                 if (prev === text) {
@@ -240,7 +241,7 @@ export function useLiveCaptions(
               });
               // Rebuilding segments for unchanged text is content-identical
               // (new array identity only), so this is safe on the skip path.
-              setCaptionSegments(captionSegmentsFromText(filtered));
+              setCaptionSegments(captionSegmentsFromText(text));
             }
           }
         },

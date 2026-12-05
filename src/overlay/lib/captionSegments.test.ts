@@ -208,21 +208,62 @@ import {
 
 // ── captionSegmentsFromText (partial-transcription fallback path) ──
 
-// Pre-filtered text: every word committed, tokens restored as single spans.
+// Raw text with a multi-word alias token: brackets stripped, one isToken
+// span, alias applied, every word committed.
 {
-  const segments = captionSegmentsFromText("hello [[Bob]] there");
+  const segments = captionSegmentsFromText(
+    "hello [[Char - Alice|Alice]] world",
+  );
   assert.deepEqual(
     segments.map((s) => [s.text, s.isToken, s.isTentative, s.spaceAfter]),
     [
       ["hello", false, false, " "],
-      ["Bob", true, false, " "],
-      ["there", false, false, ""],
+      ["Alice", true, false, " "],
+      ["world", false, false, ""],
     ],
   );
   assert.equal(
     segments.map((s) => s.text + s.spaceAfter).join(""),
-    "hello Bob there",
+    "hello Alice world",
   );
+}
+
+// Leading filler stripped from raw text: the surviving token keeps its
+// token styling (this is what the pre-filtered-text contract lost).
+{
+  const segments = captionSegmentsFromText(
+    "okay [[Note A]] and [[Char - Bob|Bob]]",
+  );
+  assert.deepEqual(
+    segments.map((s) => [s.text, s.isToken, s.isTentative]),
+    [
+      ["Note A", true, false],
+      ["and", false, false],
+      ["Bob", true, false],
+    ],
+  );
+}
+
+// Regression: the joined segment text stays byte-identical to the legacy
+// string path for the same raw input (true by construction now, but cheap
+// to guard).
+{
+  const inputs = [
+    "hello [[Char - Alice|Alice]] world",
+    "okay [[Note A]] and [[Char - Bob|Bob]]",
+    "um hello there",
+    "one  two",
+    "okay",
+    "",
+  ];
+  for (const text of inputs) {
+    const segments = captionSegmentsFromText(text);
+    assert.equal(
+      segments.map((s) => s.text + s.spaceAfter).join(""),
+      filterStreamingText(text),
+      `invariant failed for text=${JSON.stringify(text)}`,
+    );
+  }
 }
 
 // Plain text passes through with attached spaces (whole runs preserved);
