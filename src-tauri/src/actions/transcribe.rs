@@ -162,13 +162,23 @@ impl super::ShortcutAction for TranscribeAction {
             Some(live_captions_model.clone())
         };
         std::thread::spawn(move || {
-            if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
-                guard.clear_streaming_cancel();
-                guard.initiate_model_load();
-                debug!("[START-KICK] main model load kicked");
-            } else {
+            // The try-lock can lose to a transcription still winding down;
+            // retry once before giving up so a recording start is not left
+            // without a model-load kick. `initiate_model_load` is idempotent,
+            // so a double kick is harmless.
+            let mut kicked = false;
+            for attempt in 0..2 {
+                if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
+                    guard.clear_streaming_cancel();
+                    guard.initiate_model_load();
+                    debug!("[START-KICK] main model load kicked (attempt {})", attempt + 1);
+                    kicked = true;
+                    break;
+                }
+            }
+            if !kicked {
                 warn!(
-                    "[START-KICK] main TM lock NOT acquired within 2s on start — model-load kick skipped"
+                    "[START-KICK] main TM lock NOT acquired within 2s (retried once) on start — model-load kick skipped; the first transcription will start a cold load itself"
                 );
             }
 

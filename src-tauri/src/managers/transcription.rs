@@ -39,6 +39,13 @@ const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// by the final batch transcription anyway.
 const MAX_PENDING_STREAM_SAMPLES: usize = 30 * 16000;
 
+/// Bound on how long a stream worker may wait for an on-demand reload of
+/// the configured live-captions model (idle-unload cold start). Small by
+/// design: a Finalize arriving during this wait can only be answered after
+/// it ends, and the pre-retry wait loop keeps Finalize/Cancel answerable
+/// within ~100ms.
+const LIVE_STREAM_RELOAD_WAIT: Duration = Duration::from_secs(10);
+
 /// Maximum time a caller will wait for an in-progress transcription to finish
 /// before declaring the slot busy. The watchdog below is independent and much
 /// larger to avoid killing legitimate long transcriptions.
@@ -1215,6 +1222,30 @@ impl TranscriptionManager {
         current_model.clone()
     }
 
+    /// Wait at most `timeout` for any in-progress model load to finish.
+    /// Returns `true` once `is_loading` has cleared (load finished —
+    /// successfully or not), `false` on timeout. Never holds the manager
+    /// mutex, so Finalize/Cancel sent by the caller stay deliverable; their
+    /// replies may wait up to `timeout` for this wait to end, which is why
+    /// every caller must pass a small, bounded duration.
+    fn wait_for_model_load(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut is_loading = self.is_loading.lock().unwrap();
+        while *is_loading {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            // Drop the lock while sleeping so the loader thread can
+            // acquire it to set `is_loading = false`.
+            let guard = self
+                .loading_condvar
+                .wait_timeout(is_loading, Duration::from_millis(100))
+                .unwrap();
+            is_loading = guard.0;
+        }
+        true
+    }
+
     /// The compute backend the currently-loaded engine is bound to, for
     /// diagnostics (e.g. confirming a GPU load actually bound a GPU rather
     /// than falling back to CPU/auto). transcribe-cpp (whisper-family) reports
@@ -1353,6 +1384,56 @@ impl TranscriptionManager {
             );
         }
 
+        // Resolve which model serves this stream. After an idle-unload the
+        // id is empty and no engine is loaded; instead of silently draining
+        // to batch, reload the configured model (bounded wait) and retry
+        // resolution once.
+        let settings = get_settings(&self.app_handle);
+        let mut resolution = resolve_stream_model_id(
+            self.get_current_model().as_deref(),
+            &settings.live_captions_model,
+            self.is_model_loaded(),
+        );
+        if resolution == StreamModelResolution::RetryLoad {
+            info!(
+                "Live preview: model not loaded (current id {:?}, configured '{}'); reloading before streaming",
+                self.get_current_model(),
+                settings.live_captions_model
+            );
+            self.initiate_model_load_for(&settings.live_captions_model);
+            let settled = self.wait_for_model_load(LIVE_STREAM_RELOAD_WAIT);
+            resolution = resolve_stream_model_id(
+                self.get_current_model().as_deref(),
+                &settings.live_captions_model,
+                self.is_model_loaded(),
+            );
+            match resolution {
+                StreamModelResolution::Stream => {
+                    info!(
+                        "Live preview: model '{}' loaded after in-stream retry",
+                        settings.live_captions_model
+                    );
+                }
+                _ => {
+                    let reason = if settled {
+                        "load failed".to_string()
+                    } else {
+                        format!("load still in progress after {:?}", LIVE_STREAM_RELOAD_WAIT)
+                    };
+                    warn!(
+                        "Live preview: live-captions model '{}' not loaded ({}); \
+                         falling back to batch transcription for this session",
+                        settings.live_captions_model, reason
+                    );
+                }
+            }
+        }
+        if resolution != StreamModelResolution::Stream {
+            self.router.clear();
+            drain_until_finalize(rx);
+            return;
+        }
+
         let model_id = self.get_current_model().unwrap_or_default();
 
         // Sherpa bundle models stream through the in-process engine instead
@@ -1364,9 +1445,11 @@ impl TranscriptionManager {
 
         // Only a loaded transcribe-cpp model can stream. The loaded model (not
         // the ModelManager copy) is the source of truth for run-path
-        // capabilities.
+        // capabilities. (Resolution above guarantees a load happened; this
+        // re-check covers a model that finished loading but isn't a
+        // transcribe-cpp streamer.)
         let Some(info) = self.engine.loaded() else {
-            info!(
+            warn!(
                 "Live preview: model '{}' is not a loaded transcribe-cpp model; \
                  streaming is unavailable, using batch transcription",
                 model_id
@@ -3001,6 +3084,40 @@ fn ring_push(
     dropped
 }
 
+/// Decision for how a live-captions stream request can be served.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamModelResolution {
+    /// The configured model isn't loaded (or its id is unknown): attempt a
+    /// reload, then re-resolve once.
+    RetryLoad,
+    /// A model id is resolved and loaded — stream with it.
+    Stream,
+    /// Fall back to batch transcription for this session.
+    Batch,
+}
+
+/// Pure decision for the live-captions stream model. `configured` is the
+/// settings' `live_captions_model` (empty = no dedicated model), `current`
+/// the manager's resolved current model id, `loaded` whether a model is
+/// actually loaded in an engine (`is_model_loaded()`, engine-agnostic).
+fn resolve_stream_model_id(
+    current: Option<&str>,
+    configured: &str,
+    loaded: bool,
+) -> StreamModelResolution {
+    if configured.is_empty() {
+        // No dedicated live-captions model: streaming was never configured,
+        // batch fallback is the intended behavior.
+        return StreamModelResolution::Batch;
+    }
+    match current {
+        Some(id) if !id.is_empty() && loaded => StreamModelResolution::Stream,
+        // Idle-unload (or a failed load) left the id dangling or cleared:
+        // the configured model can be loaded on demand.
+        _ => StreamModelResolution::RetryLoad,
+    }
+}
+
 /// Feed one chunk into the sherpa engine and emit any snapshot it produced.
 /// Shared by the live consume loop and the replay of chunks buffered while
 /// the model was still loading.
@@ -3230,6 +3347,21 @@ mod tests {
         let mut q: VecDeque<Vec<f32>> = VecDeque::new();
         assert_eq!(ring_push(&mut q, vec![0.0; 8], 0), 8);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn resolve_stream_model_id_all_branches() {
+        use StreamModelResolution::{Batch, RetryLoad, Stream};
+        // No dedicated model configured: batch is intended, whatever is loaded.
+        assert_eq!(resolve_stream_model_id(None, "", false), Batch);
+        assert_eq!(resolve_stream_model_id(Some("parakeet"), "", true), Batch);
+        // Happy path: id resolved and an engine holds a model.
+        assert_eq!(resolve_stream_model_id(Some("kroko"), "kroko", true), Stream);
+        // Idle-unload cleared the id, or the id dangles without a load.
+        assert_eq!(resolve_stream_model_id(None, "kroko", false), RetryLoad);
+        assert_eq!(resolve_stream_model_id(Some("kroko"), "kroko", false), RetryLoad);
+        // Empty-string id counts as unresolved.
+        assert_eq!(resolve_stream_model_id(Some(""), "kroko", true), RetryLoad);
     }
 
     fn languages(codes: &[&str]) -> Vec<String> {
