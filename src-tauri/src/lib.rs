@@ -32,6 +32,8 @@ pub mod portable;
 mod secure_input;
 mod session;
 pub mod settings;
+#[cfg(target_os = "macos")]
+pub mod sherpa;
 pub mod shortcut;
 mod signal_handle;
 mod sleep_wake;
