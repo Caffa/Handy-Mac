@@ -21,6 +21,7 @@ use log::{debug, error, info, warn};
 use parking_lot::{Condvar as ParkingLotCondvar, Mutex as ParkingLotMutex};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
@@ -31,6 +32,12 @@ use tauri_specta::Event;
 use transcribe_cpp::{Backend, RunOptions, StreamOptions, Task, Transcript};
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Cap on live-caption audio buffered while the streaming model is still
+/// loading: 30 seconds at 16 kHz mono. Older chunks are dropped first so
+/// captions stay near the live edge; anything beyond this is better served
+/// by the final batch transcription anyway.
+const MAX_PENDING_STREAM_SAMPLES: usize = 30 * 16000;
 
 /// Maximum time a caller will wait for an in-progress transcription to finish
 /// before declaring the slot busy. The watchdog below is independent and much
@@ -1292,6 +1299,11 @@ impl TranscriptionManager {
         // Fix: wait with a short timeout and poll `rx.try_recv()` between
         // sleeps. If a `Finalize` or `Cancel` arrives before the model has
         // loaded, reply with `None` (no usable stream) and exit cleanly.
+        // Feeds that arrive during the load are buffered (capped) and
+        // replayed once the stream starts, so the first words are not lost
+        // while the model cold-loads.
+        let mut pending: VecDeque<Vec<f32>> = VecDeque::new();
+        let mut dropped_while_loading: usize = 0;
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
@@ -1306,10 +1318,11 @@ impl TranscriptionManager {
                 // Check whether the caller already gave up on this stream.
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
-                        StreamCmd::Feed(_) => {
-                            // Audio arrived before the stream could begin.
-                            // Drop it; the caller will fall back to batch.
-                            debug!("Live preview: dropping feed received before model loaded");
+                        StreamCmd::Feed(pcm) => {
+                            // Buffer audio that arrived before the stream
+                            // could begin; replay it once the model loads.
+                            dropped_while_loading +=
+                                ring_push(&mut pending, pcm, MAX_PENDING_STREAM_SAMPLES);
                         }
                         StreamCmd::Finalize(reply) => {
                             info!(
@@ -1331,13 +1344,22 @@ impl TranscriptionManager {
             }
         }
 
+        if dropped_while_loading > 0 {
+            debug!(
+                "Live preview: {} sample(s) buffered while the model loaded ({} oldest dropped over the {}-sample cap)",
+                pending.iter().map(|c| c.len()).sum::<usize>(),
+                dropped_while_loading,
+                MAX_PENDING_STREAM_SAMPLES
+            );
+        }
+
         let model_id = self.get_current_model().unwrap_or_default();
 
         // Sherpa bundle models stream through the in-process engine instead
         // of the transcribe-cpp supervisor. Moonshine ids never take this
         // branch (`is_sherpa_model` is bundle-gated).
         if self.model_manager.is_sherpa_model(&model_id) {
-            return self.run_sherpa_stream_worker(rx, &model_id);
+            return self.run_sherpa_stream_worker(rx, &model_id, pending);
         }
 
         // Only a loaded transcribe-cpp model can stream. The loaded model (not
@@ -1448,6 +1470,15 @@ impl TranscriptionManager {
             model_id, info.backend
         );
 
+        // Replay audio buffered during the model load, in order, before any
+        // live frames are consumed so the committed prefix starts at the
+        // first recorded word.
+        for pcm in pending.drain(..) {
+            self.touch_activity();
+            lock_perf(&perf).record_feed(pcm.len());
+            stream.feed(pcm);
+        }
+
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 StreamCmd::Feed(pcm) => {
@@ -1519,7 +1550,12 @@ impl TranscriptionManager {
     /// voice-insert tokens are inactive. Text is display-only — the final
     /// paste path is the caller's unchanged batch flow.
     #[cfg(target_os = "macos")]
-    fn run_sherpa_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, model_id: &str) {
+    fn run_sherpa_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        model_id: &str,
+        mut pending: VecDeque<Vec<f32>>,
+    ) {
         let mut engine = match self.sherpa_engine.lock().unwrap().take() {
             Some(engine) => engine,
             None => {
@@ -1550,30 +1586,30 @@ impl TranscriptionManager {
             model_id
         );
 
+        // Replay audio buffered while the model loaded, before any live
+        // frames, so the committed prefix starts at the first recorded word.
+        for pcm in pending.drain(..) {
+            self.touch_activity();
+            sherpa_feed_and_emit(
+                &mut engine,
+                &mut preview_script,
+                &self.app_handle,
+                &languages,
+                &pcm,
+            );
+        }
+
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 StreamCmd::Feed(pcm) => {
                     self.touch_activity();
-                    if let Some(snapshot) = engine.feed(&pcm) {
-                        let (committed, tentative) = preview_script.convert(
-                            &snapshot.committed,
-                            &snapshot.tentative,
-                            &languages,
-                        );
-                        // Word timings are display-only; `emit_stream_text`
-                        // drops them whenever voice-insert tokens are
-                        // active (splicing shifts display coordinates).
-                        let words = stream_word_timings(
-                            &snapshot.committed_words,
-                            &snapshot.tentative_words,
-                        );
-                        emit_stream_text(
-                            &self.app_handle,
-                            &committed,
-                            &tentative,
-                            (!words.is_empty()).then_some(words),
-                        );
-                    }
+                    sherpa_feed_and_emit(
+                        &mut engine,
+                        &mut preview_script,
+                        &self.app_handle,
+                        &languages,
+                        &pcm,
+                    );
                 }
                 StreamCmd::Finalize(reply) => {
                     let snapshot = engine.finalize();
@@ -1652,8 +1688,14 @@ impl TranscriptionManager {
     /// off-macOS, so this branch is unreachable. Degrade exactly like a
     /// failed transcribe-cpp stream (drain to `Ok(None)` batch fallback).
     #[cfg(not(target_os = "macos"))]
-    fn run_sherpa_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, model_id: &str) {
+    fn run_sherpa_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        model_id: &str,
+        pending: VecDeque<Vec<f32>>,
+    ) {
         let _ = model_id;
+        drop(pending);
         self.router.clear();
         drain_until_finalize(rx);
     }
@@ -2927,6 +2969,65 @@ fn cpp_translation_task(
 /// finalizes or cancels. Used when streaming can't actually run (model not
 /// loaded / not streaming-capable) so the finalize handshake still completes
 /// and the caller falls back to batch transcription.
+/// Push a chunk onto a sample-capped FIFO queue, dropping the OLDEST chunks
+/// first when the cap would be exceeded. Returns the number of samples
+/// dropped (including the tail of `chunk` itself when it alone exceeds the
+/// cap). Order of retained chunks is preserved.
+fn ring_push(
+    queue: &mut VecDeque<Vec<f32>>,
+    chunk: Vec<f32>,
+    cap_samples: usize,
+) -> usize {
+    let mut dropped = 0usize;
+    let mut incoming = chunk;
+    // A single chunk larger than the whole cap: keep only its tail.
+    if incoming.len() > cap_samples {
+        dropped += incoming.len() - cap_samples;
+        incoming = incoming.split_off(incoming.len() - cap_samples);
+    }
+    let mut queued: usize = queue.iter().map(|c| c.len()).sum();
+    while queued + incoming.len() > cap_samples {
+        match queue.pop_front() {
+            Some(old) => {
+                dropped += old.len();
+                queued -= old.len();
+            }
+            None => break,
+        }
+    }
+    if !incoming.is_empty() {
+        queue.push_back(incoming);
+    }
+    dropped
+}
+
+/// Feed one chunk into the sherpa engine and emit any snapshot it produced.
+/// Shared by the live consume loop and the replay of chunks buffered while
+/// the model was still loading.
+#[cfg(target_os = "macos")]
+fn sherpa_feed_and_emit(
+    engine: &mut SherpaStreamEngine,
+    preview_script: &mut PreviewScript,
+    app_handle: &AppHandle,
+    languages: &[String],
+    pcm: &[f32],
+) {
+    if let Some(snapshot) = engine.feed(pcm) {
+        let (committed, tentative) =
+            preview_script.convert(&snapshot.committed, &snapshot.tentative, languages);
+        // Word timings are display-only; `emit_stream_text`
+        // drops them whenever voice-insert tokens are
+        // active (splicing shifts display coordinates).
+        let words = stream_word_timings(&snapshot.committed_words, &snapshot.tentative_words);
+        emit_stream_text(
+            app_handle,
+            &committed,
+            &tentative,
+            (!words.is_empty()).then_some(words),
+        );
+    }
+}
+
 fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -3096,6 +3197,40 @@ pub fn get_available_accelerators_on(engine: &EngineSupervisor) -> AvailableAcce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_push_preserves_order_and_respects_cap() {
+        let mut q: VecDeque<Vec<f32>> = VecDeque::new();
+        // Total pushed: 10 + 20 + 5 = 35; cap 30. Eviction is chunk-granular:
+        // adding the 5-chunk to a full queue evicts the whole oldest 10-chunk.
+        assert_eq!(ring_push(&mut q, vec![0.0; 10], 30), 0);
+        assert_eq!(ring_push(&mut q, vec![1.0; 20], 30), 0);
+        assert_eq!(ring_push(&mut q, vec![2.0; 5], 30), 10);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0], vec![1.0; 20]);
+        assert_eq!(q[1], vec![2.0; 5]);
+        assert_eq!(q.iter().map(|c| c.len()).sum::<usize>(), 25);
+    }
+
+    #[test]
+    fn ring_push_oversized_chunk_keeps_only_tail() {
+        let mut q: VecDeque<Vec<f32>> = VecDeque::new();
+        assert_eq!(ring_push(&mut q, vec![0.0; 4], 30), 0);
+        // Chunk alone exceeds the cap: everything before the last `cap`
+        // samples is dropped, and prior queued content is evicted too.
+        assert_eq!(ring_push(&mut q, (0..40).map(|i| i as f32).collect(), 30), 14);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].len(), 30);
+        assert_eq!(q[0][0], 10.0);
+        assert_eq!(q[0][29], 39.0);
+    }
+
+    #[test]
+    fn ring_push_zero_cap_drops_everything() {
+        let mut q: VecDeque<Vec<f32>> = VecDeque::new();
+        assert_eq!(ring_push(&mut q, vec![0.0; 8], 0), 8);
+        assert!(q.is_empty());
+    }
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
