@@ -104,7 +104,12 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
             // rejected server-side because the server gates on Recording.
             if let Some(registry) = app.try_state::<Arc<crate::voice_insert::VoiceInsertRegistry>>()
             {
-                registry.begin(sid.clone());
+                // Audio-time anchors: same capture-control wiring as the
+                // plain transcribe action.
+                let capture = app
+                    .try_state::<Arc<AudioRecordingManager>>()
+                    .map(|rm| rm.capture_control());
+                registry.begin(sid.clone(), capture);
             }
             logging::emit(AppEvent::ShortcutTriggered {
                 binding_id: binding_id.to_string(),
@@ -494,6 +499,9 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                             transcription.model_id,
                         );
 
+                        // Voice insert: the chunk timeline rides on the
+                        // transcription; keep it before the text is moved.
+                        let chunk_timeline = transcription.chunk_timeline.clone();
                         let mut transcription_text = transcription.text.trim().to_string();
 
                         // ── Handle empty transcription in router mode ──
@@ -1113,11 +1121,12 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                     if let Some(ref s) = sid {
                                         if let Some((tokens, totals)) = registry.take_final(s) {
                                             if !tokens.is_empty() {
-                                                pasted_text = crate::voice_insert::splice_tokens(
-                                                    &pasted_text,
-                                                    &tokens,
-                                                    &totals,
-                                                );
+                                                pasted_text = crate::voice_insert::splice_tokens_with_timeline(
+                                                     &pasted_text,
+                                                     &tokens,
+                                                     &totals,
+                                                     chunk_timeline.as_ref(),
+                                                 );
                                                 // Persist what will actually be pasted,
                                                 // BEFORE `pasted_text` is moved into the
                                                 // paste closure below.

@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn insert_returns_413_when_buffer_full() {
         let registry = Arc::new(VoiceInsertRegistry::new());
-        registry.begin("s1".to_string());
+        registry.begin("s1".to_string(), None);
         let deps = RegistryBackedDeps {
             recording: true,
             registry,

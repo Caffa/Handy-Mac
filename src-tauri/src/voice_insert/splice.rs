@@ -30,7 +30,15 @@
 //! strip still applies when the gate is satisfied by the token's own
 //! lowercase text.
 
-/// A single externally inserted token with both anchor coordinate systems.
+use log::debug;
+
+/// A single externally injected token with both anchor coordinate systems.
+///
+/// Anchors, in priority order (see [`token_fraction`]):
+/// - `clip_anchor_ms` — audio-clip-relative press time (16 kHz VAD-processed
+///   samples at press time). The primary coordinate: it maps through the
+///   chunk timeline of the final transcription.
+/// - `chars_anchor` / `ms_anchor` — legacy display-meter fallbacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectedToken {
     /// Raw token text as submitted (trimmed at insert time).
@@ -39,6 +47,11 @@ pub struct InjectedToken {
     pub chars_anchor: usize,
     /// Anchor as milliseconds since the recording started.
     pub ms_anchor: u64,
+    /// Press position in the recorded audio clip: milliseconds of the
+    /// VAD-processed samples at press time, before the final clip's leading
+    /// silence pad. [`Some`] only while the capture control is armed at the
+    /// press.
+    pub clip_anchor_ms: Option<u64>,
 }
 
 /// Totals of a recording session, captured when the recording finalizes.
@@ -48,6 +61,32 @@ pub struct AnchorTotals {
     pub total_chars: usize,
     /// Total duration of the recording in milliseconds.
     pub total_ms: u64,
+    /// Length of the finished audio clip in milliseconds, before the
+    /// leading silence pad (`None` when the manager did not stamp it).
+    pub total_clip_ms: Option<u64>,
+    /// Leading silence pad of the finished clip in milliseconds (whisper
+    /// family pads short clips to 3 s so the first words survive).
+    pub leading_pad_ms: u64,
+}
+
+/// One chunk's place on the two axes of a finished transcription: where its
+/// decoded audio sits on the padded clip (`audio_start_ms..audio_end_ms`)
+/// and where its transcript sits in the joined text (`char_start..char_end`,
+/// chars). Zero audio or char width collapses at resolve time to the span's
+/// start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioChunkSpan {
+    pub audio_start_ms: u64,
+    pub audio_end_ms: u64,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+/// The chunking of one finished transcription, in order: per-chunk
+/// audio↔char spans used to map audio-time anchors into text fractions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkTimeline {
+    pub spans: Vec<AudioChunkSpan>,
 }
 
 /// Snap a raw char index to a word boundary: scan forward for whitespace
@@ -319,12 +358,111 @@ fn emit_post_token_join(
     *copied = join.lead_end;
 }
 
+/// The span whose audio range contains `press_ms`, or the nearest one: the
+/// last span when the press falls past every span, the first when it falls
+/// before. A `None` result means there are no spans at all.
+fn span_for_press(spans: &[AudioChunkSpan], press_ms: u64) -> Option<(usize, &AudioChunkSpan)> {
+    let idx = spans
+        .partition_point(|span| span.audio_end_ms <= press_ms)
+        .min(spans.len().saturating_sub(1));
+    spans.get(idx).map(|span| (idx, span))
+}
+
+/// Resolve one token's target fraction of the final text's characters, from
+/// the first usable anchor:
+///
+/// 1. chunk timeline + audio clip anchor + a stamped clip length: the press
+///    lands on the padded clip timeline (clip ms + leading pad), the
+///    containing span turns it into an intra-chunk fraction, and that
+///    fraction becomes a char offset inside the span's transcript slice;
+///    the fraction is taken against the last span's `char_end`, so the
+///    mapping is a plain fraction of the text;
+/// 2. clip anchor without (or with an unusable) timeline: a plain fraction
+///    of the padded clip length.
+/// 3. legacy: the display char meter fraction (chars_anchor/total_chars).
+/// 4. legacy: the wall-clock fraction (ms_anchor/total_ms).
+/// 5. nothing usable (empty recording): 1.0, append at the end.
+fn token_fraction(
+    token: &InjectedToken,
+    totals: &AnchorTotals,
+    timeline: Option<&ChunkTimeline>,
+) -> f64 {
+    // Audio-clip anchors need the finished clip's length stamped (step 6
+    // gates the whole path on it); the pad shifts the press onto the padded
+    // timeline the chunk decoder saw.
+    let usable =
+        timeline.is_some() && token.clip_anchor_ms.is_some() && totals.total_clip_ms.is_some();
+    if usable {
+        let (timeline, clip_anchor_ms) = (timeline.expect("checked above"), token.clip_anchor_ms);
+        let press_ms = clip_anchor_ms
+            .expect("checked above")
+            .saturating_add(totals.leading_pad_ms);
+        if let Some((idx, span)) = span_for_press(&timeline.spans, press_ms) {
+            let span_len_ms = span.audio_end_ms.saturating_sub(span.audio_start_ms);
+            let into_ms = press_ms.saturating_sub(span.audio_start_ms);
+            let intra = if span_len_ms == 0 {
+                // Zero audio width: collapse to the span's start char.
+                0.0
+            } else {
+                (into_ms as f64 / span_len_ms as f64).min(1.0)
+            };
+            let span_chars = span.char_end.saturating_sub(span.char_start);
+            // Zero char width: round(anything × 0) = 0, so this collapses to
+            // `char_start` on its own — an empty transcript chunk keeps the
+            // press at its zero-width boundary.
+            let target_char =
+                (span.char_start + (intra * span_chars as f64).round() as usize).min(span.char_end);
+            if let Some(last) = timeline.spans.last() {
+                if last.char_end > 0 {
+                    let fraction = target_char as f64 / last.char_end as f64;
+                    debug!(
+                        "voice-insert: press={}ms pad={}ms span={}/{} char={}/{} fraction={:.3}",
+                        press_ms,
+                        totals.leading_pad_ms,
+                        idx + 1,
+                        timeline.spans.len(),
+                        target_char,
+                        last.char_end,
+                        fraction
+                    );
+                    return fraction;
+                }
+            }
+        }
+    }
+    if let (Some(clip_anchor_ms), Some(total_clip_ms)) =
+        (token.clip_anchor_ms, totals.total_clip_ms)
+    {
+        let padded_total = total_clip_ms.saturating_add(totals.leading_pad_ms);
+        if padded_total > 0 {
+            return (clip_anchor_ms + totals.leading_pad_ms) as f64 / padded_total as f64;
+        }
+    }
+    if totals.total_chars > 0 {
+        token.chars_anchor as f64 / totals.total_chars as f64
+    } else if totals.total_ms > 0 {
+        token.ms_anchor as f64 / totals.total_ms as f64
+    } else {
+        // No anchor basis at all (empty recording): append at the end.
+        1.0
+    }
+}
+
 /// Splice finalized tokens into the final transcription text.
+///
+/// Thin [`splice_tokens_with_timeline`] delegate: the legacy fraction
+/// paths, as before this gained chunk timelines.
+pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals) -> String {
+    splice_tokens_with_timeline(base, tokens, totals, None)
+}
+
+/// Splice finalized tokens into the final transcription text, mapping
+/// audio-time presses through `timeline`'s chunk spans when available and
+/// falling back to the legacy fraction paths otherwise.
 ///
 /// Per token (applied in click order; earlier insertions shift later indices
 /// because the copy cursor keeps moving through the original base):
-/// 1. fraction = chars_anchor/total_chars when total_chars > 0,
-///    else ms_anchor/total_ms (round-half-up);
+/// 1. fraction = [`token_fraction`];
 /// 2. target char index = round(fraction × base char count);
 /// 3. word-boundary snap: scan forward for whitespace within 5 chars, else
 ///    insert at the target index;
@@ -335,7 +473,12 @@ fn emit_post_token_join(
 ///    base's leading punctuation run.
 ///
 /// An empty token list returns the base unchanged (idempotent).
-pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals) -> String {
+pub fn splice_tokens_with_timeline(
+    base: &str,
+    tokens: &[InjectedToken],
+    totals: &AnchorTotals,
+    timeline: Option<&ChunkTimeline>,
+) -> String {
     if tokens.is_empty() {
         return base.to_string();
     }
@@ -347,14 +490,7 @@ pub fn splice_tokens(base: &str, tokens: &[InjectedToken], totals: &AnchorTotals
     let mut copied = 0usize; // base chars already copied into `out`
 
     for token in tokens {
-        let fraction = if totals.total_chars > 0 {
-            token.chars_anchor as f64 / totals.total_chars as f64
-        } else if totals.total_ms > 0 {
-            token.ms_anchor as f64 / totals.total_ms as f64
-        } else {
-            // No anchor basis at all (empty recording): append at the end.
-            1.0
-        };
+        let fraction = token_fraction(token, totals, timeline);
         let raw_index = ((fraction * base_len as f64).round() as usize).min(base_len);
         let index = snap_to_word_boundary(base, raw_index, 5).min(base_len);
 
@@ -416,6 +552,7 @@ mod tests {
             text: text.to_string(),
             chars_anchor,
             ms_anchor,
+            clip_anchor_ms: None,
         }
     }
 
@@ -429,6 +566,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 11,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "hello TOKEN world");
@@ -444,6 +583,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 13,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "one two X three");
@@ -460,6 +601,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 11,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "aaa T1 bbb T2 ccc");
@@ -473,6 +616,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 11,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "START middle text END");
@@ -486,6 +631,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 0,
                 total_ms: 1000,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "ONLY");
@@ -501,6 +648,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 0,
                 total_ms: 1000,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "ab T cdef");
@@ -517,6 +666,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 10,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         let expected = "你好世界这是 注 测试文本";
@@ -532,6 +683,8 @@ mod tests {
                 &AnchorTotals {
                     total_chars: 9,
                     total_ms: 9,
+                    total_clip_ms: None,
+                    leading_pad_ms: 0,
                 }
             ),
             "unchanged"
@@ -569,6 +722,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: 4,
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         );
         assert_eq!(out, "wo padded rd");
@@ -585,6 +740,8 @@ mod tests {
             &AnchorTotals {
                 total_chars: base.chars().count(),
                 total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
             },
         )
     }
@@ -648,6 +805,8 @@ mod tests {
                 &AnchorTotals {
                     total_chars: base.chars().count(),
                     total_ms: 0,
+                    total_clip_ms: None,
+                    leading_pad_ms: 0,
                 }
             ),
             base
@@ -833,5 +992,208 @@ mod tests {
         // naive out-tail scan would eat: "a [[X1] [[x2]] b").
         let out = splice_display("a. b", &[token("[[X1]].", 2, 0), token("[[x2]]", 2, 0)]);
         assert_eq!(out, "a [[X1]]. [[x2]] b");
+    }
+
+    // --- Chunk timelines (audio-time anchors) ---
+
+    /// Totals with stamped clip fields so the audio anchors resolve.
+    fn clip_totals(total_clip_ms: u64, leading_pad_ms: u64) -> AnchorTotals {
+        AnchorTotals {
+            total_chars: 0,
+            total_ms: 0,
+            total_clip_ms: Some(total_clip_ms),
+            leading_pad_ms,
+        }
+    }
+
+    fn span(
+        audio_start_ms: u64,
+        audio_end_ms: u64,
+        char_start: usize,
+        char_end: usize,
+    ) -> AudioChunkSpan {
+        AudioChunkSpan {
+            audio_start_ms,
+            audio_end_ms,
+            char_start,
+            char_end,
+        }
+    }
+
+    #[test]
+    fn timeline_press_maps_into_containing_span() {
+        // ① Two spans tiling 0..10 s over "onetwo": A (0..5 s → "one", chars
+        // 0..3), B (5..10 s → "two", chars 3..6). A press at 4.9 s is 98% of
+        // the way through A → char 3, which is B's start; a press at 1.25 s
+        // is 25% into A → char 1. No whitespace, so the raw indices stand.
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 5_000, 0, 3), span(5_000, 10_000, 3, 6)],
+        };
+        let totals = clip_totals(10_000, 0);
+        let late = splice_tokens_with_timeline(
+            "onetwo",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(4_900),
+            }],
+            &totals,
+            Some(&timeline),
+        );
+        assert_eq!(late, "one TOKEN two");
+        let early = splice_tokens_with_timeline(
+            "onetwo",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(1_250),
+            }],
+            &totals,
+            Some(&timeline),
+        );
+        assert_eq!(early, "o TOKEN netwo");
+    }
+
+    #[test]
+    fn timeline_zero_width_span_collapses_to_char_start() {
+        // ② The right chunk's transcript is empty: its span is zero-width,
+        // so a press inside it resolves to char_start (3) → fraction 3/3 =
+        // 1.0 → the token goes to the end of the base.
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 5_000, 0, 3), span(5_000, 10_000, 3, 3)],
+        };
+        let out = splice_tokens_with_timeline(
+            "onetwo",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(7_500),
+            }],
+            &clip_totals(10_000, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "onetwo TOKEN");
+    }
+
+    #[test]
+    fn leading_pad_shifts_press_onto_padded_timeline() {
+        // ③ Clip 1250 ms padded with a 1750 ms leading pad; the (single) span
+        // covers the padded clip 1750..3000 ms. A clip-time press of 500 ms
+        // is padded to 2250 ms → (2250−1750)/(3000−1750) = 40% into "abcdef"
+        // → char round(0.4 × 6) = 2.
+        let timeline = ChunkTimeline {
+            spans: vec![span(1_750, 3_000, 0, 6)],
+        };
+        let out = splice_tokens_with_timeline(
+            "abcdef",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(500),
+            }],
+            &clip_totals(1_250, 1_750),
+            Some(&timeline),
+        );
+        assert_eq!(out, "ab TOKEN cdef");
+    }
+
+    #[test]
+    fn clip_anchor_without_timeline_is_plain_audio_fraction() {
+        // ④ No timeline, but stamped clip fields: the press normalizes
+        // against the padded clip length (1000+0)/(2000+0) = 0.5 → char 3.
+        // The legacy anchors would resolve differently (0 chars, 999 ms /
+        // 9999 ms), so hitting char 3 proves the clip path took priority.
+        let out = splice_tokens_with_timeline(
+            "onetwo",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 9_999,
+                clip_anchor_ms: Some(1_000),
+            }],
+            &clip_totals(2_000, 0),
+            None,
+        );
+        assert_eq!(out, "one TOKEN two");
+    }
+
+    #[test]
+    fn no_clip_anchor_keeps_legacy_bytes() {
+        // ⑤ Without a clip anchor the output is byte-identical to the
+        // legacy splices, even though clip totals are present on the totals
+        // and a timeline is passed.
+        let base = "as I said in. and later";
+        let tokens = [token("[[Novel Draft]]", 12, 0)];
+        let totals = AnchorTotals {
+            total_chars: 23,
+            total_ms: 0,
+            total_clip_ms: Some(9_999),
+            leading_pad_ms: 0,
+        };
+        let legacy = splice_tokens(base, &tokens, &totals);
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 9_999, 0, 23)],
+        };
+        assert_eq!(
+            legacy,
+            splice_tokens_with_timeline(base, &tokens, &totals, Some(&timeline))
+        );
+        assert_eq!(legacy, "as I said in [[Novel Draft]] and later");
+    }
+
+    #[test]
+    fn timeline_without_stamped_clip_length_falls_back_to_legacy() {
+        // ⑥ A timeline needs the finished clip's length (total_clip_ms) to
+        // be trustworthy: None degrades the whole audio-anchor path to the
+        // legacy char meter.
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 10_000, 0, 6)],
+        };
+        let totals = AnchorTotals {
+            total_chars: 6,
+            total_ms: 10_000,
+            total_clip_ms: None,
+            leading_pad_ms: 0,
+        };
+        // chars_anchor 6/6 → char 6 (append at the end); the clip anchor
+        // near clip start would resolve to char ~0 instead.
+        let out = splice_tokens_with_timeline(
+            "onetwo",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 6,
+                ms_anchor: 1,
+                clip_anchor_ms: Some(1),
+            }],
+            &totals,
+            Some(&timeline),
+        );
+        assert_eq!(out, "onetwo TOKEN");
+    }
+
+    #[test]
+    fn timeline_resolved_index_snaps_forward_to_whitespace() {
+        // ⑦ 80% into span A's transcript "one two" → char ~6, mid-word
+        // ("two" spans 4..7): the forward scan within 5 chars finds the
+        // space at 7 → the insert lands before "three".
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 5_000, 0, 7), span(5_000, 10_000, 7, 13)],
+        };
+        let out = splice_tokens_with_timeline(
+            "one two three",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(4_000),
+            }],
+            &clip_totals(10_000, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one two TOKEN three");
     }
 }

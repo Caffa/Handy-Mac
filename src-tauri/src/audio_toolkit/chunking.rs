@@ -347,22 +347,74 @@ fn is_unspaced(c: char) -> bool {
 }
 
 /// Chunk texts in order: a space between two chunks unless either side is
-/// unspaced script.
+/// unspaced script. Thin [`join_transcripts_with_spans`] delegate.
 pub fn join_transcripts<S: AsRef<str>>(texts: &[S]) -> String {
+    let owned: Vec<&str> = texts.iter().map(|text| text.as_ref()).collect();
+    join_transcripts_with_spans(&owned).0
+}
+
+/// Join chunk texts with exactly the [`join_transcripts`] rules, plus, for
+/// each input chunk, the character range its transcript occupies in the
+/// joined output. Ranges are char offsets (CJK-safe), in input order.
+///
+/// The ranges tile the joined text: the single space a spaced join emits is
+/// charged to the chunk before it, so a nonempty chunk's range includes the
+/// space following its text, and the next range starts where that space
+/// ends. An empty (trimmed) chunk contributes a zero-width range at its
+/// position. Every adjacent pair takes a separator slot except two
+/// unspaced-script boundaries — an empty trim has no script, so its pairs
+/// always take one — and the join materializes the space only between two
+/// nonempty chunks whose scripts are both spaced. An empty chunk's slots,
+/// and a mixed spaced↔unspaced pair, are phantom separators on the map:
+/// they shift later ranges by one char against the joined text. Callers
+/// normalize the fraction against the last span's `char_end`, so the
+/// fraction fidelity survives the shift.
+pub fn join_transcripts_with_spans(texts: &[&str]) -> (String, Vec<Range<usize>>) {
     let mut joined = String::new();
+    // One char per separator slot; real chars and phantom slots both count.
+    let mut cursor = 0usize;
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(texts.len());
+    // Last char of the last nonempty chunk (the real join's boundary),
+    // unchanged while empty chunks are skipped.
     let mut last: Option<char> = None;
-    for text in texts {
-        let text = text.as_ref().trim();
-        let Some(first) = text.chars().next() else {
-            continue;
-        };
-        if last.is_some_and(|last| !is_unspaced(last) && !is_unspaced(first)) {
-            joined.push(' ');
+
+    for (i, text) in texts.iter().enumerate() {
+        let text = text.trim();
+        let first = text.chars().next();
+        if i > 0 {
+            let slot_taken = !matches!((last, first), (Some(prev), Some(f))
+                if is_unspaced(prev) && is_unspaced(f));
+            if slot_taken {
+                // Every taken slot between two nonempty chunks is charged to
+                // the chunk before it: the materialized space for a spaced
+                // pair, or a phantom slot for a mixed pair (the text keeps
+                // the legacy unspaced rule — no space against unspaced
+                // script).
+                if let (Some(prev), Some(first_char)) = (last, first) {
+                    if let Some(prev_range) =
+                        ranges.iter_mut().rev().find(|range| !range.is_empty())
+                    {
+                        prev_range.end += 1;
+                    }
+                    if !is_unspaced(prev) && !is_unspaced(first_char) {
+                        joined.push(' ');
+                    }
+                }
+                cursor += 1;
+            }
         }
-        joined.push_str(text);
-        last = text.chars().last();
+        match first {
+            Some(_) => {
+                let start = cursor;
+                joined.push_str(text);
+                cursor += text.chars().count();
+                ranges.push(start..cursor);
+                last = text.chars().last();
+            }
+            None => ranges.push(cursor..cursor),
+        }
     }
-    joined
+    (joined, ranges)
 }
 
 fn seconds(samples: usize) -> f64 {
@@ -467,6 +519,39 @@ mod tests {
         );
         // CJK Extension B, outside the Basic Multilingual Plane.
         assert_eq!(join_transcripts(&["你好𠀀", "我们"]), "你好𠀀我们");
+    }
+
+    #[test]
+    fn joins_with_char_ranges_including_empty_chunks() {
+        // ⑧ Per-chunk char ranges in the joined output: each nonempty chunk
+        // owns the space after its text, an empty chunk is a zero-width
+        // range, and a skipped empty chunk shifts later ranges by one char
+        // (its separator slot is phantom on the map, so "General Kenobi."
+        // maps to 14..29 in a 28-char string — see the fn doc).
+        let (joined, ranges) =
+            join_transcripts_with_spans(&[" Hello there. ", "", "General Kenobi."]);
+        assert_eq!(joined, "Hello there. General Kenobi.");
+        assert_eq!(ranges, vec![0..13, 13..13, 14..29]);
+    }
+
+    #[test]
+    fn chunk_char_ranges_mirror_cjk_join_rules() {
+        // ⑨ Offsets mirror the join rules: chars (not bytes), no slot
+        // between two unspaced-script boundaries, a slot with the space
+        // otherwise.
+        let (joined, ranges) = join_transcripts_with_spans(&["今天天气很好。", "我们去公园吧。"]);
+        assert_eq!(joined, "今天天气很好。我们去公园吧。");
+        assert_eq!(ranges, vec![0..7, 7..14]);
+
+        let (joined, ranges) = join_transcripts_with_spans(&["I said", "你好"]);
+        assert_eq!(joined, "I said你好");
+        assert_eq!(ranges, vec![0..7, 7..9]);
+
+        // An empty chunk between unspaced scripts: its phantom slot shifts
+        // the later chunk by one (real join = "你好世界", 4 chars).
+        let (joined, ranges) = join_transcripts_with_spans(&["你好", "", "世界"]);
+        assert_eq!(joined, "你好世界");
+        assert_eq!(ranges, vec![0..2, 3..3, 3..5]);
     }
 
     /// Scores each frame with its first sample, so a test clip carries its

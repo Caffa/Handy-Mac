@@ -107,7 +107,13 @@ impl super::ShortcutAction for TranscribeAction {
             // Self-cleaning — a previous recording's leftover buffer is replaced.
             if let Some(registry) = app.try_state::<Arc<crate::voice_insert::VoiceInsertRegistry>>()
             {
-                registry.begin(sid.clone());
+                // Audio-time anchors: the resolved capture control lets
+                // presses anchor in processed-sample ms and `finalize` read
+                // the stamped clip totals.
+                let capture = app
+                    .try_state::<Arc<AudioRecordingManager>>()
+                    .map(|rm| rm.capture_control());
+                registry.begin(sid.clone(), capture);
             }
             logging::emit(AppEvent::ShortcutTriggered {
                 binding_id: binding_id.to_string(),
@@ -628,11 +634,27 @@ impl super::ShortcutAction for TranscribeAction {
                                     if let Some((tokens, totals)) = registry.take_final(s) {
                                         if !tokens.is_empty() {
                                             processed.final_text =
-                                                crate::voice_insert::splice_tokens(
+                                                crate::voice_insert::splice_tokens_with_timeline(
                                                     &processed.final_text,
                                                     &tokens,
                                                     &totals,
+                                                    transcription.chunk_timeline.as_ref(),
                                                 );
+                                            debug!(
+                                                "voice-insert: session {:?} spliced {} tokens (clip total {}ms + {}ms pad, {} timeline spans, first press {}ms)",
+                                                s,
+                                                tokens.len(),
+                                                totals.total_clip_ms.unwrap_or(0),
+                                                totals.leading_pad_ms,
+                                                transcription
+                                                    .chunk_timeline
+                                                    .as_ref()
+                                                    .map_or(0, |timeline| timeline.spans.len()),
+                                                tokens
+                                                    .iter()
+                                                    .find_map(|token| token.clip_anchor_ms)
+                                                    .unwrap_or(0),
+                                            );
                                             // Clone before `final_text` is moved into
                                             // the paste closure below.
                                             delivered_text = Some(processed.final_text.clone());

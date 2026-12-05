@@ -8,10 +8,12 @@
 //! leak into the next recording.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 
+use crate::audio_toolkit::audio::CaptureControl;
 use crate::logging::SessionId;
 
 use super::splice::{AnchorTotals, InjectedToken};
@@ -38,6 +40,10 @@ struct Active {
     tokens: Vec<InjectedToken>,
     /// `Some` once `finalize` froze the anchors; acts as the finalized flag.
     totals: Option<AnchorTotals>,
+    /// The recording's capture control, when the action layer resolved one:
+    /// press-time audio anchors read `processed` through it, `finalize`
+    /// reads the stamped clip ms totals.
+    capture: Option<Arc<CaptureControl>>,
 }
 
 /// Shared registry managed as Tauri state (`Arc<VoiceInsertRegistry>`).
@@ -61,12 +67,15 @@ impl VoiceInsertRegistry {
     /// Start tracking a new recording. Resets the display meter and replaces
     /// any previous Active (self-cleaning on cancel/timeout/USB-cycle).
     ///
+    /// `capture` is the recording's capture control when the action layer
+    /// could resolve one; `None` keeps the legacy display-media anchors.
+    ///
     /// Ordering invariant: the meter reset happens while `inner` is held, so
     /// a concurrent `record_token` (server thread) either ran before `begin`
     /// — anchoring against the OLD session and its meter — or after it,
     /// observing meter 0. It can never install a new-session Active and then
     /// capture the previous recording's meter value.
-    pub fn begin(&self, session_id: SessionId) {
+    pub fn begin(&self, session_id: SessionId, capture: Option<Arc<CaptureControl>>) {
         let mut guard = self.inner.lock();
         self.display_chars.store(0, Ordering::Relaxed);
         *guard = Some(Active {
@@ -74,12 +83,15 @@ impl VoiceInsertRegistry {
             started_at: Instant::now(),
             tokens: Vec::new(),
             totals: None,
+            capture,
         });
     }
 
     /// Record an inserted token against the active, unfinalized recording.
-    /// Captures both anchors: the current display char meter and the elapsed
-    /// milliseconds since the recording started. Rejects with
+    /// Captures the anchors: the current display char meter, the elapsed
+    /// milliseconds since the recording started, and — when the recording
+    /// carries an armed capture control — the press's position in the
+    /// processed clip (16 kHz sample count → ms). Rejects with
     /// [`RegistryError::BufferFull`] past [`MAX_TOKENS_PER_SESSION`].
     pub fn record_token(&self, text: &str) -> Result<(), RegistryError> {
         let mut guard = self.inner.lock();
@@ -88,10 +100,21 @@ impl VoiceInsertRegistry {
                 if active.tokens.len() >= MAX_TOKENS_PER_SESSION {
                     return Err(RegistryError::BufferFull);
                 }
+                // Lock note: the registry mutex is held while `processed` is
+                // briefly taken for a len read; no path holds `processed`
+                // and then locks the registry (the capture sink and the
+                // audio manager never touch the registry), so this nesting
+                // stays safe.
+                let clip_anchor_ms = active
+                    .capture
+                    .as_ref()
+                    .filter(|capture| capture.armed.load(Ordering::Acquire))
+                    .map(|capture| (capture.processed.lock().len() * 1000 / 16_000) as u64);
                 active.tokens.push(InjectedToken {
                     text: text.to_string(),
                     chars_anchor: self.display_chars.load(Ordering::Relaxed),
                     ms_anchor: active.started_at.elapsed().as_millis() as u64,
+                    clip_anchor_ms,
                 });
                 Ok(())
             }
@@ -106,9 +129,23 @@ impl VoiceInsertRegistry {
         let mut guard = self.inner.lock();
         if let Some(active) = guard.as_mut() {
             if &active.session_id == session_id {
+                // The stop path stamps the clip ms on the capture control
+                // before finalize runs; an unstamped (zero) clip degrades to
+                // None so the splice falls back to the legacy anchors.
+                let total_clip_ms = active.capture.as_ref().and_then(|capture| {
+                    let ms = capture.final_clip_ms.load(Ordering::Acquire);
+                    (ms > 0).then_some(ms)
+                });
+                let leading_pad_ms = active
+                    .capture
+                    .as_ref()
+                    .map(|capture| capture.leading_pad_ms.load(Ordering::Acquire))
+                    .unwrap_or(0);
                 active.totals = Some(AnchorTotals {
                     total_chars: self.display_chars.load(Ordering::Relaxed),
                     total_ms: active.started_at.elapsed().as_millis() as u64,
+                    total_clip_ms,
+                    leading_pad_ms,
                 });
             }
         }
@@ -158,9 +195,9 @@ mod tests {
     #[test]
     fn begin_replaces_stale_session() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         let _ = reg.record_token("old");
-        reg.begin("s2".to_string());
+        reg.begin("s2".to_string(), None);
         // The stale token is gone; the new session starts empty.
         assert!(reg.tokens_for_display().is_empty());
         reg.finalize(&"s2".to_string());
@@ -172,7 +209,7 @@ mod tests {
     fn begin_resets_display_meter() {
         let reg = VoiceInsertRegistry::new();
         reg.note_display_chars(500);
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         reg.finalize(&"s1".to_string());
         let (_, totals) = reg.take_final(&"s1".to_string()).unwrap();
         assert_eq!(totals.total_chars, 0);
@@ -181,7 +218,7 @@ mod tests {
     #[test]
     fn finalize_freezes_totals_and_rejects_later_tokens() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         reg.note_display_chars(42);
         assert!(reg.record_token("mid").is_ok());
         reg.finalize(&"s1".to_string());
@@ -197,7 +234,7 @@ mod tests {
     #[test]
     fn take_drains_and_clears() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         let _ = reg.record_token("a");
         reg.finalize(&"s1".to_string());
         assert!(reg.take_final(&"s1".to_string()).is_some());
@@ -214,7 +251,7 @@ mod tests {
     #[test]
     fn token_cap_rejects_past_max() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         for i in 0..MAX_TOKENS_PER_SESSION {
             assert!(
                 reg.record_token(&format!("t{i}")).is_ok(),
@@ -236,7 +273,7 @@ mod tests {
         // was already advanced.
         let reg = VoiceInsertRegistry::new();
         reg.note_display_chars(500);
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         reg.record_token("first").unwrap();
         let tokens = reg.tokens_for_display();
         assert_eq!(tokens.len(), 1);
@@ -247,7 +284,7 @@ mod tests {
     #[test]
     fn take_final_rejects_session_mismatch() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         let _ = reg.record_token("a");
         reg.finalize(&"s1".to_string());
         assert!(reg.take_final(&"other".to_string()).is_none());
@@ -258,12 +295,112 @@ mod tests {
     #[test]
     fn display_meter_is_monotonic_max() {
         let reg = VoiceInsertRegistry::new();
-        reg.begin("s1".to_string());
+        reg.begin("s1".to_string(), None);
         reg.note_display_chars(100);
         reg.note_display_chars(40); // batch fallback shrink — ignored
         reg.note_display_chars(80); // still below max — ignored
         reg.finalize(&"s1".to_string());
         let (_, totals) = reg.take_final(&"s1".to_string()).unwrap();
         assert_eq!(totals.total_chars, 100);
+    }
+
+    // --- Audio clip anchors (capture control) ---
+
+    /// An unarmed capture control with `samples` already pushed into the
+    /// processed clip (tests the armed gate, not the buffer contents).
+    fn capture_with(samples: usize) -> Arc<CaptureControl> {
+        let capture = Arc::new(CaptureControl::new(0, false));
+        if samples > 0 {
+            capture.processed.lock().extend(vec![0.0f32; samples]);
+        }
+        capture
+    }
+
+    /// An armed capture control whose processed clip holds `samples` of
+    /// audio: `arm()` runs first (it clears `processed` for the fresh
+    /// recording), then `samples` accumulate while armed — the shape a real
+    /// recording produces (arm → VAD appends → press).
+    fn armed_capture_with(samples: usize) -> Arc<CaptureControl> {
+        let capture = capture_with(0);
+        capture.arm("test");
+        if samples > 0 {
+            capture.processed.lock().extend(vec![0.0f32; samples]);
+        }
+        capture
+    }
+
+    #[test]
+    fn armed_capture_anchors_press_in_clip_ms() {
+        // ⑩ Armed capture with one second of processed audio: the press
+        // anchors at 1000 clip ms alongside the legacy anchors.
+        let reg = VoiceInsertRegistry::new();
+        let capture = armed_capture_with(16_000);
+        reg.begin("s1".to_string(), Some(Arc::clone(&capture)));
+        assert!(reg.record_token("voice").is_ok());
+        reg.finalize(&"s1".to_string());
+        let (tokens, totals) = reg.take_final(&"s1".to_string()).unwrap();
+        assert_eq!(tokens[0].clip_anchor_ms, Some(1_000));
+        assert_eq!(tokens[0].ms_anchor < 5_000, true);
+        // Nothing stamped yet: totals keep the clip fields empty.
+        assert_eq!(totals.total_clip_ms, None);
+        assert_eq!(totals.leading_pad_ms, 0);
+    }
+
+    #[test]
+    fn unarmed_capture_degrades_to_none_clip_anchor() {
+        // ⑪ A capture control that is not armed (or no capture at all)
+        // leaves the clip anchor None; legacy anchors still land.
+        let reg = VoiceInsertRegistry::new();
+        reg.begin("s1".to_string(), Some(capture_with(16_000)));
+        assert!(reg.record_token("voice").is_ok());
+        reg.finalize(&"s1".to_string());
+        let (tokens, totals) = reg.take_final(&"s1".to_string()).unwrap();
+        assert_eq!(tokens[0].clip_anchor_ms, None);
+
+        reg.begin("s2".to_string(), None);
+        assert!(reg.record_token("plain").is_ok());
+        reg.finalize(&"s2".to_string());
+        let (tokens, totals) = reg.take_final(&"s2".to_string()).unwrap();
+        assert_eq!(tokens[0].clip_anchor_ms, None);
+        assert_eq!(totals.total_clip_ms, None);
+        assert_eq!(totals.leading_pad_ms, 0);
+    }
+
+    #[test]
+    fn finalize_reads_stamped_clip_totals_and_pad() {
+        // ⑫ The stop path's stamps freeze into the finalized totals.
+        let reg = VoiceInsertRegistry::new();
+        let capture = armed_capture_with(16_000);
+        reg.begin("s1".to_string(), Some(Arc::clone(&capture)));
+        assert!(reg.record_token("mid").is_ok());
+        capture
+            .final_clip_ms
+            .store(2_500, std::sync::atomic::Ordering::Release);
+        capture
+            .leading_pad_ms
+            .store(1_500, std::sync::atomic::Ordering::Release);
+        reg.finalize(&"s1".to_string());
+        let (tokens, totals) = reg.take_final(&"s1".to_string()).unwrap();
+        assert_eq!(tokens[0].clip_anchor_ms, Some(1_000));
+        assert_eq!(totals.total_clip_ms, Some(2_500));
+        assert_eq!(totals.leading_pad_ms, 1_500);
+    }
+
+    #[test]
+    fn zero_clip_stamp_degrades_to_none() {
+        // ⑬ Without a stamp (0) the finalized totals degrade to None — the
+        // splice falls back to the legacy anchors — while the pad (0) still
+        // reads through.
+        let reg = VoiceInsertRegistry::new();
+        let capture = armed_capture_with(16_000);
+        reg.begin("s1".to_string(), Some(Arc::clone(&capture)));
+        assert!(reg.record_token("mid").is_ok());
+        capture
+            .leading_pad_ms
+            .store(750, std::sync::atomic::Ordering::Release);
+        reg.finalize(&"s1".to_string());
+        let (_, totals) = reg.take_final(&"s1".to_string()).unwrap();
+        assert_eq!(totals.total_clip_ms, None);
+        assert_eq!(totals.leading_pad_ms, 750);
     }
 }

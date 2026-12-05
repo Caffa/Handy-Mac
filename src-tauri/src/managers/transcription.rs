@@ -1,5 +1,5 @@
 use crate::audio_toolkit::{
-    chunking::{join_transcripts, Chunker},
+    chunking::{join_transcripts_with_spans, Chunker},
     detect_output_language, process_transcription_text, OutputLanguageEvidence,
 };
 use crate::chinese_script::{convert_chinese_script, ChineseVariety};
@@ -15,6 +15,7 @@ use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
     VadBackend,
 };
+use crate::voice_insert::splice::{AudioChunkSpan, ChunkTimeline};
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use parking_lot::{Condvar as ParkingLotCondvar, Mutex as ParkingLotMutex};
@@ -101,6 +102,11 @@ pub struct TranscriptionOutput {
     pub text: String,
     /// The model ID that produced this transcription (e.g. "turbo", "parakeet-tdt-0.6b-v2").
     pub model_id: String,
+    /// Chunk audio↔char spans of the run that produced `text` (voice-insert
+    /// audio anchors map presses through them). Display-only: never part of
+    /// the event payload.
+    #[serde(skip)]
+    pub chunk_timeline: Option<ChunkTimeline>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1926,6 +1932,7 @@ impl TranscriptionManager {
             return Ok(TranscriptionOutput {
                 text: String::new(),
                 model_id: self.get_current_model().unwrap_or_default(),
+                chunk_timeline: None,
             });
         }
 
@@ -2078,6 +2085,7 @@ impl TranscriptionManager {
         Ok(TranscriptionOutput {
             text: filtered_result,
             model_id: active_model,
+            chunk_timeline: run.chunk_timeline,
         })
     }
 
@@ -2146,12 +2154,16 @@ impl TranscriptionManager {
             )
             .map_err(engine_cancel_error)?,
             BatchDecode::Whole => {
-                vec![self
+                // The whole-run path is one pseudo-range over the padded
+                // clip audio, so a single-chunk clip still maps linearly.
+                let whole_samples = audio.len();
+                let transcript = self
                     .run_batch(mark, audio, &run_options, active_model)
-                    .map_err(engine_cancel_error)?]
+                    .map_err(engine_cancel_error)?;
+                vec![(transcript, (0, whole_samples))]
             }
         };
-        let (text, model_detected_language) = join_chunks(transcripts);
+        let (text, model_detected_language, chunk_spans) = join_chunks_with_spans(transcripts);
 
         Ok(RunOutcome {
             text,
@@ -2162,6 +2174,7 @@ impl TranscriptionManager {
             // language hint was passed).
             model_detected_language,
             custom_words_prompted,
+            chunk_timeline: chunk_spans.map(|spans| ChunkTimeline { spans }),
         })
     }
 
@@ -2210,6 +2223,12 @@ struct ChunkedDecode<'a> {
     model_id: String,
     chunker: Chunker,
     transcripts: Vec<Transcript>,
+    /// One sample range per transcript, in push order: where the chunk's
+    /// audio sits on the padded clip. Feeds the voice-insert chunk
+    /// timeline.
+    chunk_ranges: Vec<(usize, usize)>,
+    /// Samples of the padded clip already accounted into ranges.
+    running_offset: usize,
     /// The first run that failed or was cancelled; nothing more is decoded
     /// after it.
     failure: Option<EngineError>,
@@ -2232,11 +2251,14 @@ impl<'a> ChunkedDecode<'a> {
             model_id: model_id.to_string(),
             chunker: Chunker::new(Box::new(move || create_detector(backend, &app_handle))),
             transcripts: Vec::new(),
+            chunk_ranges: Vec::new(),
+            running_offset: 0,
             failure: None,
         }
     }
 
-    /// A whole clip's chunks, decoded in order.
+    /// A whole clip's chunks, decoded in order, each with its sample range
+    /// on the padded clip.
     fn decode_clip(
         tm: &'a TranscriptionManager,
         mark: CancelMark,
@@ -2244,7 +2266,7 @@ impl<'a> ChunkedDecode<'a> {
         audio: Vec<f32>,
         model_id: &str,
         backend: VadBackend,
-    ) -> Result<Vec<Transcript>, EngineError> {
+    ) -> Result<Vec<(Transcript, (usize, usize))>, EngineError> {
         let mut decode = Self::new(tm, mark, run_options, model_id, backend);
         decode.push(audio);
         decode.finish()
@@ -2279,7 +2301,7 @@ impl<'a> ChunkedDecode<'a> {
 
     /// Decodes what is left. Every chunk's transcript in order, or the run
     /// that failed or was cancelled.
-    fn finish(mut self) -> Result<Vec<Transcript>, EngineError> {
+    fn finish(mut self) -> Result<Vec<(Transcript, (usize, usize))>, EngineError> {
         if self.failure.is_none() {
             let chunks = self.chunker.finish();
             self.decode(chunks);
@@ -2287,6 +2309,11 @@ impl<'a> ChunkedDecode<'a> {
         if let Some(failure) = self.failure {
             return Err(failure);
         }
+        debug_assert_eq!(
+            self.transcripts.len(),
+            self.chunk_ranges.len(),
+            "one sample range per transcript"
+        );
         if self.transcripts.len() > 1 {
             info!(
                 "Decoded {:.1}s of audio in {} chunks",
@@ -2294,7 +2321,13 @@ impl<'a> ChunkedDecode<'a> {
                 self.transcripts.len()
             );
         }
-        Ok(self.transcripts)
+        // The final range was flushed by `decode` alongside its transcript;
+        // the zip here pairs them up in push order.
+        Ok(self
+            .transcripts
+            .into_iter()
+            .zip(self.chunk_ranges)
+            .collect())
     }
 
     fn decode(&mut self, chunks: Vec<Vec<f32>>) {
@@ -2311,11 +2344,17 @@ impl<'a> ChunkedDecode<'a> {
             }
             let audio_secs = chunk.len() as f64 / 16_000.0;
             let started = Instant::now();
+            // The range advances with the chunk regardless of the run's
+            // outcome, but is only pushed alongside a successful transcript
+            // so the pairing stays one-to-one.
+            let range = (self.running_offset, self.running_offset + chunk.len());
+            self.running_offset = range.1;
             match self
                 .tm
                 .run_batch(self.mark, chunk, &self.run_options, &self.model_id)
             {
                 Ok(transcript) => {
+                    self.chunk_ranges.push(range);
                     self.transcripts.push(transcript);
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a
@@ -2341,18 +2380,49 @@ impl<'a> ChunkedDecode<'a> {
 /// One transcription's text from its chunks, in order, and the model's
 /// detected language (Whisper's audio-based LID, auto mode only; `None` when
 /// a language hint was passed). Chunks that disagree leave it unknown. A
-/// single transcript passes through untouched.
-fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
-    let mut detected = transcripts.iter().map(|t| t.language.clone());
+/// single transcript passes through untouched — no join, and no chunk spans
+/// (the plain clip-fraction anchor covers a one-chunk clip linearly).
+///
+/// Multi-chunk runs also produce per-chunk audio↔char spans for the
+/// voice-insert splice: the chunk's padded-clip sample range converts to
+/// ms, and its char range comes from the same join rules as the text.
+fn join_chunks_with_spans(
+    transcripts: Vec<(Transcript, (usize, usize))>,
+) -> (String, Option<String>, Option<Vec<AudioChunkSpan>>) {
+    let mut detected = transcripts
+        .iter()
+        .map(|(transcript, _)| transcript.language.clone());
     let language = detected
         .next()
         .flatten()
         .filter(|first| detected.all(|language| language.as_ref() == Some(first)));
-    let text = match <[Transcript; 1]>::try_from(transcripts) {
-        Ok([one]) => one.text,
-        Err(many) => join_transcripts(&many.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()),
-    };
-    (text, language)
+    if let [(transcript, _)] = &transcripts[..] {
+        return (transcript.text.clone(), language, None);
+    }
+    let texts: Vec<&str> = transcripts
+        .iter()
+        .map(|(transcript, _)| transcript.text.as_str())
+        .collect();
+    let (joined, char_ranges) = join_transcripts_with_spans(&texts);
+    // The ranges follow the input order; an empty-text transcript keeps its
+    // (zero-width) range, so no skip shifts the pairings.
+    debug_assert_eq!(char_ranges.len(), transcripts.len());
+    let spans = transcripts
+        .iter()
+        .zip(char_ranges)
+        .map(|((_, (start, end)), chars)| AudioChunkSpan {
+            audio_start_ms: chunk_samples_to_ms(*start),
+            audio_end_ms: chunk_samples_to_ms(*end),
+            char_start: chars.start,
+            char_end: chars.end,
+        })
+        .collect();
+    (joined, language, Some(spans))
+}
+
+/// 16 kHz sample offsets of the padded clip → clip-relative milliseconds.
+fn chunk_samples_to_ms(samples: usize) -> u64 {
+    samples as u64 * 1000 / 16_000
 }
 
 /// A batch run's error mapped for the caller: a cancel stays recognisable as
@@ -2613,6 +2683,9 @@ struct RunOutcome {
     model_detected_language: Option<String>,
     /// Custom words went to the model as vocabulary; skip fuzzy correction.
     custom_words_prompted: bool,
+    /// Chunk audio↔char spans of the joined text (multi-chunk runs only),
+    /// for the voice-insert audio anchors.
+    chunk_timeline: Option<ChunkTimeline>,
 }
 
 /// Fork transcription post-processing: last-resort language evidence from the

@@ -11,4 +11,4 @@ pub mod server;
 pub mod splice;
 
 pub use registry::VoiceInsertRegistry;
-pub use splice::{splice_display, splice_tokens};
+pub use splice::{splice_display, splice_tokens, splice_tokens_with_timeline};

@@ -171,6 +171,13 @@ pub struct CaptureControl {
     /// Epoch ms when the current standing sink started collecting (0 = none).
     /// Diagnostic only: the arm-race logging compares it against arm time.
     pub standing_started_epoch_ms: AtomicU64,
+    /// Finished clip length in ms, before the leading silence pad, stamped
+    /// by the audio manager's stop path (0 = not stamped). Voice-insert
+    /// audio anchors read it with the finalized recording.
+    pub final_clip_ms: AtomicU64,
+    /// Leading silence pad of the finished clip in ms (0 = unpadded or
+    /// unstamped). Reset per recording in `arm`.
+    pub leading_pad_ms: AtomicU64,
 }
 
 impl CaptureControl {
@@ -197,6 +204,8 @@ impl CaptureControl {
             ready: Mutex::new(None),
             standing_down_epoch_ms: AtomicU64::new(0),
             standing_started_epoch_ms: AtomicU64::new(0),
+            final_clip_ms: AtomicU64::new(0),
+            leading_pad_ms: AtomicU64::new(0),
         }
     }
 
@@ -214,6 +223,9 @@ impl CaptureControl {
         self.last_voice_above_floor_ms.store(now, Ordering::Relaxed);
         self.trailing.store(false, Ordering::Release);
         self.last_batch_invoke_ms.store(0, Ordering::Relaxed);
+        // Fresh clip-anchor stamps for the next recording's voice inserts.
+        self.final_clip_ms.store(0, Ordering::Release);
+        self.leading_pad_ms.store(0, Ordering::Release);
         // Belt-and-suspenders: a new session must not inherit stale state.
         self.armed.store(true, Ordering::Release);
         log::debug!(

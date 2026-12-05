@@ -3301,18 +3301,31 @@ impl AudioRecordingManager {
                         );
                         false
                     });
-                let padded_processed = if is_whisper_family && s_len > 0 && s_len < min_samples {
-                    let needed_silence = min_samples - s_len;
-                    debug!(
-                        "Padding {}-sample processed clip with {} samples of leading silence",
-                        s_len, needed_silence
-                    );
-                    let mut padded = vec![0.0f32; needed_silence];
-                    padded.extend_from_slice(&processed_samples);
-                    padded
-                } else {
-                    processed_samples
-                };
+                let (padded_processed, pad_samples) =
+                    if is_whisper_family && s_len > 0 && s_len < min_samples {
+                        let needed_silence = min_samples - s_len;
+                        debug!(
+                            "Padding {}-sample processed clip with {} samples of leading silence",
+                            s_len, needed_silence
+                        );
+                        let mut padded = vec![0.0f32; needed_silence];
+                        padded.extend_from_slice(&processed_samples);
+                        (padded, needed_silence)
+                    } else {
+                        (processed_samples, 0)
+                    };
+                // Voice insert audio anchors: stamp the clip length (before
+                // the pad) and the pad length on the shared capture control
+                // so `registry.finalize` can freeze them as totals. Stamped
+                // in both branches — a degenerate empty clip anchors at 0 ms.
+                self.capture.final_clip_ms.store(
+                    (s_len * 1000 / WHISPER_SAMPLE_RATE) as u64,
+                    Ordering::Release,
+                );
+                self.capture.leading_pad_ms.store(
+                    (pad_samples * 1000 / WHISPER_SAMPLE_RATE) as u64,
+                    Ordering::Release,
+                );
                 Some((padded_processed, raw_samples))
             }
             RecordingState::Recording {
@@ -3343,6 +3356,15 @@ impl AudioRecordingManager {
     /// freeze).
     pub fn is_recording(&self) -> bool {
         self.recording_active.load(Ordering::SeqCst)
+    }
+
+    /// The shared capture control, for voice-insert audio anchors: the
+    /// registry reads press-time sample counts through it while a recording
+    /// runs and the finalized clip's ms totals after the stop path stamps
+    /// them. `capture` lives for the manager's lifetime, so the clone stays
+    /// valid across recordings.
+    pub(crate) fn capture_control(&self) -> Arc<CaptureControl> {
+        Arc::clone(&self.capture)
     }
 
     /// True only when the state enum says Recording AND the capture flag is set.
