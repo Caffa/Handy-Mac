@@ -138,6 +138,30 @@ Out of scope, kept verbatim by design: fullwidth/CJK punctuation (`。，！…`
 - Tokens start arriving with prose-style content (not wikilinks) where a lowercase first letter does not imply continuation — gate on token shape.
 - Phase 2 split-transcription lands (exact time placement) — the tidy stays valid (it is join-local) but its trigger points move.
 
+## 2026-12-05: Voice-insert audio-time anchors
+
+### Status
+
+**Accepted**
+
+### Context
+
+Token splice positions were anchored on display-character fractions (`chars_anchor/total_chars`) metered in the overlay. Those fractions drift against the final text: LLM rewrites change the char count, chunked runs join transcripts with phantom separator slots, and empty chunks shift span offsets. The press position is only knowable in audio terms — how far into the recording the user pressed — so the anchor needed to move onto the audio timeline.
+
+### Decision
+
+- **Press anchors moved from display-char fraction to audio time.** While armed, the press position is read from `CaptureControl.processed` (samples processed so far). Resolution falls back in a chain: audio clip fraction → display-chars → wall-clock ms → 1.0 (append at end).
+- **`CaptureControl` gained `final_clip_ms` and `leading_pad_ms`**, stamped by `stop_recording` (the finished clip's true length and any leading pad the chunk decoder applied) and reset in `arm()`.
+- **`TranscriptionOutput` carries `chunk_timeline` (`#[serde(skip)]`)** — per-chunk audio-ms ranges plus char spans built on the pre-LLM-rewrite text. Fraction transfer across rewrites is an accepted approximation, including phantom-slot ±1 shifts and empty-chunk slot charging in `join_transcripts_with_spans`.
+- **Timelines are built only for >40s chunked runs.** Single-chunk and padded short clips use the whole-run audio-fraction fallback instead.
+- **Router splices only in plain-paste mode.**
+- **Accepted layer inversion:** `managers/transcription` depends on the pure types in `voice_insert::splice` (timeline construction lives with the transcription pipeline; splice math stays pure and unit-testable).
+
+### Reconsider when
+
+- `TranscriptionResult` gains segment-level timestamps (then spans can be real, not slot-charged approximations).
+- The `/insert` API gains a client-supplied timestamp (then the press position no longer depends on server-side processing counters).
+
 ## 2026-12-05: Voice-insert tokens persisted in history (delivered_text)
 
 ### Status

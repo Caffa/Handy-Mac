@@ -364,9 +364,12 @@ pub fn join_transcripts<S: AsRef<str>>(texts: &[S]) -> String {
 /// position. Every adjacent pair takes a separator slot except two
 /// unspaced-script boundaries — an empty trim has no script, so its pairs
 /// always take one — and the join materializes the space only between two
-/// nonempty chunks whose scripts are both spaced. An empty chunk's slots,
-/// and a mixed spaced↔unspaced pair, are phantom separators on the map:
-/// they shift later ranges by one char against the joined text. Callers
+/// nonempty chunks whose scripts are both spaced. A single empty chunk's
+/// slot, and a mixed spaced↔unspaced pair, are phantom separators on the
+/// map: they shift later ranges by one char against the joined text. A run
+/// of two or more empty chunks takes one slot each but absorbs the
+/// boundary slot that would follow, so the shift stays at one phantom char
+/// however long the run. Callers
 /// normalize the fraction against the last span's `char_end`, so the
 /// fraction fidelity survives the shift.
 pub fn join_transcripts_with_spans(texts: &[&str]) -> (String, Vec<Range<usize>>) {
@@ -377,6 +380,8 @@ pub fn join_transcripts_with_spans(texts: &[&str]) -> (String, Vec<Range<usize>>
     // Last char of the last nonempty chunk (the real join's boundary),
     // unchanged while empty chunks are skipped.
     let mut last: Option<char> = None;
+    // Consecutive empty (trimmed) chunks ending at the previous chunk.
+    let mut empty_run = 0usize;
 
     for (i, text) in texts.iter().enumerate() {
         let text = text.trim();
@@ -400,7 +405,13 @@ pub fn join_transcripts_with_spans(texts: &[&str]) -> (String, Vec<Range<usize>>
                         joined.push(' ');
                     }
                 }
-                cursor += 1;
+                // Two or more empty chunks have already taken one slot
+                // each for this gap; the run absorbs the boundary slot so
+                // later spans stop shifting (the charge above still lands,
+                // covering the real space this join may emit).
+                if empty_run < 2 {
+                    cursor += 1;
+                }
             }
         }
         match first {
@@ -410,8 +421,12 @@ pub fn join_transcripts_with_spans(texts: &[&str]) -> (String, Vec<Range<usize>>
                 cursor += text.chars().count();
                 ranges.push(start..cursor);
                 last = text.chars().last();
+                empty_run = 0;
             }
-            None => ranges.push(cursor..cursor),
+            None => {
+                ranges.push(cursor..cursor);
+                empty_run += 1;
+            }
         }
     }
     (joined, ranges)
@@ -532,6 +547,19 @@ mod tests {
             join_transcripts_with_spans(&[" Hello there. ", "", "General Kenobi."]);
         assert_eq!(joined, "Hello there. General Kenobi.");
         assert_eq!(ranges, vec![0..13, 13..13, 14..29]);
+    }
+
+    #[test]
+    fn joins_absorb_boundary_slot_after_consecutive_empties() {
+        // Each empty chunk still takes a slot (zero-width ranges at 4 and
+        // 5), but a run of two absorbs the boundary slot before "def", so
+        // the phantom shift stays at one char instead of compounding: the
+        // spans read [0..4, 4..4, 5..5, 5..8] against the 7-char join, and
+        // a press at the start of "def"'s audio (fraction 5/8) normalizes
+        // to char 4 of "abc def" — before "def", not mid-word.
+        let (joined, ranges) = join_transcripts_with_spans(&["abc", "", "", "def"]);
+        assert_eq!(joined, "abc def");
+        assert_eq!(ranges, vec![0..4, 4..4, 5..5, 5..8]);
     }
 
     #[test]

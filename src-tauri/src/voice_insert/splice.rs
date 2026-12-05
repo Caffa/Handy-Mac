@@ -387,9 +387,9 @@ fn token_fraction(
     totals: &AnchorTotals,
     timeline: Option<&ChunkTimeline>,
 ) -> f64 {
-    // Audio-clip anchors need the finished clip's length stamped (step 6
-    // gates the whole path on it); the pad shifts the press onto the padded
-    // timeline the chunk decoder saw.
+    // Audio-clip anchors need the finished clip's length stamped (the
+    // caller gates the whole path on it); the pad shifts the press onto the
+    // padded timeline the chunk decoder saw.
     let usable =
         timeline.is_some() && token.clip_anchor_ms.is_some() && totals.total_clip_ms.is_some();
     if usable {
@@ -1081,6 +1081,9 @@ mod tests {
 
     #[test]
     fn leading_pad_shifts_press_onto_padded_timeline() {
+        // Synthetic: in production pad > 0 implies a sub-3s clip, which is
+        // never chunk-cut, so a padded timeline cannot occur there — this
+        // test validates the pure math of the pad shift.
         // ③ Clip 1250 ms padded with a 1750 ms leading pad; the (single) span
         // covers the padded clip 1750..3000 ms. A clip-time press of 500 ms
         // is padded to 2250 ms → (2250−1750)/(3000−1750) = 40% into "abcdef"
