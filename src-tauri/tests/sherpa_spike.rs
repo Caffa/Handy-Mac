@@ -21,6 +21,10 @@
 //! committed text growing monotonically (prefix-extension) across
 //! endpoint harvest+reset cycles. Prints RTF and per-chunk decode timings.
 
+#![cfg(target_os = "macos")]
+// (gated: sherpa-onnx is a macOS-target dependency — the file must not
+// compile on other targets, independently of the env-var runtime gate)
+
 use std::path::Path;
 use std::time::Instant;
 

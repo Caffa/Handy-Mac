@@ -67,6 +67,16 @@ pub trait SegmentSource {
     fn reset(&mut self);
 }
 
+/// Endpoint rule tuning (seconds) for the Telegram-style committed/tentative
+/// protocol — the deliberately set knobs on [`crate::sherpa::engine`]'s
+/// recognizer config. Documented tunable: rule2 tightened from the C default
+/// 1.2 s so sentences commit a touch sooner after speech; rule3 shortened
+/// from 20 s so an utterance cuts before the 15 s re-decode scratch cap
+/// matters; rule1 stays at its default.
+pub const ENDPOINT_RULE1_MIN_TRAILING_SILENCE: f32 = 2.4;
+pub const ENDPOINT_RULE2_MIN_TRAILING_SILENCE: f32 = 1.0;
+pub const ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH: f32 = 15.0;
+
 /// Encoder chunk latency (ms) subtracted from the fed-sample clock when
 /// rebasing a segment at harvest. Streaming zipformer2 chunk-16 variants
 /// commit a frame after ~0.64 s of right context, so a segment's ts=0 lands
@@ -210,6 +220,82 @@ impl StreamProtocol {
         self.tokens_consumed = 0;
     }
 
+    /// Replace the open segment's tentative words wholesale with a re-decode
+    /// pass result (M3: the periodic full-context re-decode is AUTHORITATIVE
+    /// — its words win over the incrementally decoded live tokens).
+    ///
+    /// `window_start_ms` is the absolute-ms timestamp of the buffered
+    /// window's first sample (buffer samples → ms: ×1000/16000, window
+    /// tracked drop-oldest by the engine), so the pass's segment-local
+    /// seconds map back onto the recording timeline. Committed words are
+    /// never touched.
+    ///
+    /// After a replace, the live stream's ingest cursor is retired for this
+    /// segment: further live-segment readings contribute nothing until the
+    /// next harvest, so live tokens can never fold on top of the
+    /// authoritative words. Returns true when replacement happened.
+    pub fn replace_tentative(&mut self, segment: &SegmentResult, window_start_ms: u64) -> bool {
+        let Some(timestamps) = &segment.timestamps else {
+            return false;
+        };
+        if segment.tokens.len() > timestamps.len() {
+            return false;
+        }
+        // The window starts at or after the sentence's beginning, so its
+        // first word cannot precede committed text; clamp against the last
+        // COMMITTED word only — the live tentative being replaced is not a
+        // floor, or a correction that revises timings backwards could never
+        // land. Within-window monotonicity comes from ascending timestamps.
+        let committed_floor = self
+            .committed_words
+            .last()
+            .map(|word| word.start_ms)
+            .unwrap_or(0);
+        let base = window_start_ms.max(committed_floor);
+
+        let mut words: Vec<WordTiming> = Vec::with_capacity(segment.tokens.len());
+        for (token, ts) in segment.tokens.iter().zip(timestamps.iter()) {
+            let start_ms = base.saturating_add((*ts * 1000.0).round().max(0.0) as u64);
+            match token.strip_prefix('▁').or_else(|| token.strip_prefix(' ')) {
+                Some(rest) => {
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    if let Some(previous) = words.last_mut() {
+                        if previous.end_ms.is_none() {
+                            previous.end_ms = Some(start_ms);
+                        }
+                    }
+                    words.push(WordTiming {
+                        text: rest.to_string(),
+                        start_ms,
+                        end_ms: None,
+                    });
+                }
+                // Continuation piece: append to the word being built (or
+                // open one if the pass somehow starts mid-word).
+                None => {
+                    if let Some(word) = words.last_mut() {
+                        word.text.push_str(token);
+                    } else {
+                        words.push(WordTiming {
+                            text: token.clone(),
+                            start_ms,
+                            end_ms: None,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(last) = words.last() {
+            self.last_word_ms = self.last_word_ms.max(last.start_ms);
+        }
+        self.open_words = words;
+        // Retire the live ingest cursor for this segment.
+        self.tokens_consumed = usize::MAX;
+        true
+    }
+
     /// Current display state. `committed` is the append-only prefix;
     /// `tentative` is the open segment's volatile text (words joined with
     /// spaces — the same rule that built them, so text and timings can
@@ -237,14 +323,21 @@ impl StreamProtocol {
     }
 }
 
+/// One protocol cycle's result.
+pub struct PollOutcome {
+    /// Display snapshot when anything changed (new tokens, a harvest, or a
+    /// replacement).
+    pub snapshot: Option<StreamSnapshot>,
+    /// True when this cycle harvested the open segment into committed (an
+    /// endpoint fired and the source was reset).
+    pub harvested: bool,
+}
+
 /// One protocol cycle: fold new tokens, honor an endpoint (harvest THEN the
 /// source reset — resetting first would lose the hypothesis), and return a
 /// snapshot when anything changed. Engine and tests share this exact
 /// ordering.
-pub fn poll<S: SegmentSource>(
-    protocol: &mut StreamProtocol,
-    source: &mut S,
-) -> Option<StreamSnapshot> {
+pub fn poll<S: SegmentSource>(protocol: &mut StreamProtocol, source: &mut S) -> PollOutcome {
     let changed = protocol.ingest(source.segment().as_ref());
     let mut harvested = false;
     if source.is_endpoint() {
@@ -252,227 +345,21 @@ pub fn poll<S: SegmentSource>(
         source.reset();
         harvested = true;
     }
-    if changed || harvested {
+    let snapshot = if changed || harvested {
         Some(protocol.snapshot())
     } else {
         None
+    };
+    PollOutcome {
+        snapshot,
+        harvested,
     }
 }
 
+// Tests are in a separate file to keep this module under 500 lines.
+// The test module exercises the pure state-machine logic with scripted
+// `SegmentSource` doubles (no ONNX model needed).
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// Scripted double: a queue of (cumulative segment, endpoint) steps.
-    /// `reset()` advances to the next step, mirroring production ordering
-    /// where the recognizer's hypothesis only changes at decode/reset.
-    /// `bump()` simulates decode progress between polls (a re-decode of the
-    /// open segment produced a longer cumulative hypothesis).
-    struct MockSource {
-        steps: Vec<(SegmentResult, bool)>,
-        step: usize,
-    }
-
-    impl MockSource {
-        fn new(steps: Vec<(SegmentResult, bool)>) -> Self {
-            Self { steps, step: 0 }
-        }
-
-        fn bump(&mut self) {
-            self.step = (self.step + 1).min(self.steps.len() - 1);
-        }
-    }
-
-    impl SegmentSource for MockSource {
-        fn segment(&self) -> Option<SegmentResult> {
-            self.steps.get(self.step).map(|(s, _)| s.clone())
-        }
-        fn is_endpoint(&self) -> bool {
-            self.steps.get(self.step).is_some_and(|(_, e)| *e)
-        }
-        fn reset(&mut self) {
-            self.step += 1;
-        }
-    }
-
-    fn seg(tokens: &[&str], timestamps: &[f32]) -> SegmentResult {
-        SegmentResult {
-            tokens: tokens.iter().map(|t| t.to_string()).collect(),
-            timestamps: Some(timestamps.to_vec()),
-        }
-    }
-
-    fn word(text: &str, start: u64, end: Option<u64>) -> WordTiming {
-        WordTiming {
-            text: text.to_string(),
-            start_ms: start,
-            end_ms: end,
-        }
-    }
-
-    /// Word starts across the whole snapshot must never go backwards.
-    fn assert_monotonic(snapshot: &StreamSnapshot) {
-        let starts = snapshot
-            .committed_words
-            .iter()
-            .chain(snapshot.tentative_words.iter())
-            .map(|w| w.start_ms)
-            .collect::<Vec<_>>();
-        for pair in starts.windows(2) {
-            assert!(
-                pair[1] >= pair[0],
-                "word times went backwards: {:?} in {snapshot:?}",
-                pair
-            );
-        }
-    }
-
-    #[test]
-    fn tokens_group_into_words_with_space_convention() {
-        // Kroko tokens.txt convention (verified against the fetched asset):
-        // `▁`-initial pieces start words, bare pieces continue them.
-        let mut protocol = StreamProtocol::new();
-        protocol.ingest(Some(&seg(
-            &["▁ask", "s", "▁not", "▁you", "."],
-            &[0.1, 0.14, 0.3, 0.5, 0.62],
-        )));
-
-        let snapshot = protocol.snapshot();
-        assert_eq!(snapshot.committed, "");
-        assert_eq!(snapshot.tentative, "asks not you.");
-        assert_eq!(
-            snapshot.tentative_words,
-            vec![
-                word("asks", 100, Some(300)),
-                word("not", 300, Some(500)),
-                // Final open word has no end yet.
-                word("you.", 500, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn word_end_is_next_word_start_across_committed_boundary() {
-        // The last committed word's end must be closed by the next
-        // segment's first word, not left dangling.
-        let mut protocol = StreamProtocol::new();
-        protocol.on_audio(16_000 * 3); // 3 s fed when the endpoint fires
-        protocol.ingest(Some(&seg(&["▁hello", "▁world"], &[0.2, 0.5])));
-        protocol.harvest();
-        protocol.ingest(Some(&seg(&["▁again"], &[0.4])));
-
-        let snapshot = protocol.snapshot();
-        assert_eq!(snapshot.committed_words.len(), 2);
-        assert_eq!(
-            snapshot.committed_words[1].end_ms,
-            Some(snapshot.tentative_words[0].start_ms)
-        );
-        assert_eq!(snapshot.tentative_words[0].end_ms, None);
-        assert_monotonic(&snapshot);
-    }
-
-    #[test]
-    fn absolute_times_stay_monotonic_across_reset_boundary() {
-        // Segment A: tokens at 100..300 ms. Endpoint harvest at 3 s fed.
-        // Segment B (post-reset): timestamps restart at ~0.4 s segment-local.
-        // Rebase must keep B's words after A's on the absolute timeline.
-        let mut protocol = StreamProtocol::new();
-        let mut source = MockSource::new(vec![
-            (seg(&["▁ask", "▁not"], &[0.1, 0.2]), false),
-            (seg(&["▁ask", "▁not", "▁what"], &[0.1, 0.2, 0.3]), true),
-            (seg(&["▁more"], &[0.4]), false),
-        ]);
-
-        protocol.on_audio(16_000 * 3); // feed up to the endpoint
-        let first = poll(&mut protocol, &mut source).expect("partial snapshot");
-        assert_eq!(first.tentative_words.len(), 2);
-        assert!(first.committed_words.is_empty());
-
-        // More audio decodes: the cumulative hypothesis grows and the
-        // endpoint rule now fires.
-        source.bump();
-
-        // The endpoint poll: harvest + reset.
-        let harvested = poll(&mut protocol, &mut source).expect("harvest snapshot");
-        assert_eq!(harvested.committed_words.len(), 3);
-        assert!(harvested.tentative_words.is_empty());
-        // bump (endpoint step) + reset (into segment B's step).
-        assert_eq!(source.step, 2, "reset advanced the mock to segment B");
-
-        // New segment arrives with restarted timestamps.
-        let after = poll(&mut protocol, &mut source).expect("post-reset snapshot");
-        let last_committed_end = harvested.committed_words[2].start_ms;
-        assert!(
-            after.tentative_words[0].start_ms >= last_committed_end,
-            "post-reset word {:?} at {} ms precedes committed word at {} ms",
-            after.tentative_words[0].text,
-            after.tentative_words[0].start_ms,
-            last_committed_end
-        );
-        assert_monotonic(&after);
-    }
-
-    #[test]
-    fn cumulative_reads_do_not_duplicate_words() {
-        // get_result returns the whole hypothesis every time; ingesting the
-        // same reading twice must not duplicate words.
-        let mut protocol = StreamProtocol::new();
-        let reading = seg(&["▁steady"], &[0.2]);
-        assert!(protocol.ingest(Some(&reading)));
-        assert!(!protocol.ingest(Some(&reading)), "re-read must be a no-op");
-        assert_eq!(protocol.snapshot().tentative_words.len(), 1);
-
-        // A longer reading appends only the new token.
-        let extended = seg(&["▁steady", "▁growth"], &[0.2, 0.6]);
-        assert!(protocol.ingest(Some(&extended)));
-        let snapshot = protocol.snapshot();
-        assert_eq!(
-            snapshot.tentative_words,
-            vec![word("steady", 200, Some(600)), word("growth", 600, None)]
-        );
-    }
-
-    #[test]
-    fn missing_or_mismatched_timestamps_are_ignored() {
-        let mut protocol = StreamProtocol::new();
-        // No timings at all: nothing folded, no panic.
-        let no_times = SegmentResult {
-            tokens: vec!["▁lost".to_string()],
-            timestamps: None,
-        };
-        assert!(!protocol.ingest(Some(&no_times)));
-        // More tokens than timestamps: reading skipped.
-        let mismatched = SegmentResult {
-            tokens: vec!["▁a".to_string(), "▁b".to_string()],
-            timestamps: Some(vec![0.1]),
-        };
-        assert!(!protocol.ingest(Some(&mismatched)));
-        assert!(protocol.snapshot().tentative_words.is_empty());
-        // No segment yet (decoder warm-up): no-op.
-        assert!(!protocol.ingest(None));
-    }
-
-    #[test]
-    fn finalize_folds_open_segment_into_committed() {
-        let mut protocol = StreamProtocol::new();
-        protocol.ingest(Some(&seg(&["▁end", "▁of", "▁line"], &[0.1, 0.3, 0.5])));
-        protocol.drain_open_into_committed();
-        let snapshot = protocol.snapshot();
-        assert_eq!(snapshot.committed, "end of line");
-        assert_eq!(snapshot.tentative, "");
-        assert_eq!(snapshot.committed_words.len(), 3);
-        assert_eq!(snapshot.committed_words[2].end_ms, None);
-    }
-
-    #[test]
-    fn leading_continuation_token_starts_a_word() {
-        // Defensive: a first token without the ▁ marker (e.g. a bare
-        // punctuation piece from an unusual tokenizer) must still produce a
-        // word rather than being dropped.
-        let mut protocol = StreamProtocol::new();
-        protocol.ingest(Some(&seg(&[".", "▁then"], &[0.05, 0.3])));
-        let snapshot = protocol.snapshot();
-        assert_eq!(snapshot.tentative, ". then");
-        assert_eq!(snapshot.tentative_words[0].text, ".");
-    }
+    include!("protocol_tests.rs");
 }

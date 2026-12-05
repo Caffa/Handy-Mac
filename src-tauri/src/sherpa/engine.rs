@@ -12,18 +12,16 @@
 //! harvest THEN `recognizer.reset(&stream)`. There is no `is_final()` on the
 //! transducer path; endpoints come from the rule engine only.
 //!
-//! M3 stub — periodic full-context re-decode pass (not implemented here):
-//! the tentative tail can be upgraded by re-decoding a buffer of the open
-//! segment's samples on a fresh `OnlineStream` from the same recognizer
-//! (official `streaming_zipformer.rs` pattern). VERIFIED GOTCHA: the window
-//! must be padded with ~0.3–0.8 s of silence on the tail before
-//! `input_finished()`, or the final words are lost (spike + C++ CLI pads
-//! 0.5/0.8 s). Timestamps from the re-decode sit on the window's own
-//! timeline and must be rebased onto the recording timeline; and a mutex
-//! around `decode` is required if live + re-decode streams ever decode
-//! concurrently (the official examples always serialize).
+//! M3 re-decode pass (implemented in [`SherpaEngine::feed`]/[`SherpaEngine::
+//! run_redecode_pass`]): every 300 ms of fed audio the open sentence's
+//! scratch buffer (≤15 s, drop-oldest) is re-decoded on a fresh stream with
+//! 0.5 s tail padding, and its words AUTHORITATIVELY replace the tentative
+//! (text + timings) via `protocol::replace_tentative`; committed is never
+//! touched by re-decodes. A pass slower than its 300 ms budget skips the
+//! next slot; passes never overlap (single worker thread).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use sherpa_onnx::{
@@ -31,7 +29,11 @@ use sherpa_onnx::{
     OnlineTransducerModelConfig,
 };
 
-use super::protocol::{poll, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot};
+use super::protocol::{
+    poll, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot,
+    ENDPOINT_RULE1_MIN_TRAILING_SILENCE, ENDPOINT_RULE2_MIN_TRAILING_SILENCE,
+    ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
+};
 
 /// The router's fixed PCM rate (`audio_toolkit::constants::WHISPER_SAMPLE_RATE`).
 const SAMPLE_RATE: usize = 16_000;
@@ -45,6 +47,19 @@ const TAIL_PAD_SECONDS: f32 = 0.5;
 /// tentative text changed. Committed changes bypass the throttle. ~100 ms
 /// keeps the live captions responsive without flooding the event channel.
 const EMIT_MIN_INTERVAL_SAMPLES: usize = 1_600;
+
+/// Re-decode cadence: run an authoritative full-context pass after this much
+/// newly fed audio (300 ms @ 16 kHz).
+const REDECODE_INTERVAL_SAMPLES: usize = 4_800;
+/// Wall-clock budget for one re-decode pass; a pass slower than this skips
+/// the next scheduled slot (backoff — passes never overlap, the single
+/// worker thread serializes them).
+const REDECODE_INTERVAL_MS: u64 = 300;
+/// Open-sentence scratch buffer cap (samples @ 16 kHz): keep at most 15 s of
+/// the current sentence for re-decode, dropping the oldest audio beyond the
+/// cap. Matches ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH so a rule3-cut sentence
+/// always fits.
+const SCRATCH_CAP_SAMPLES: usize = 15 * SAMPLE_RATE;
 
 /// Model files a sherpa bundle directory must contain.
 const ENCODER_FILE: &str = "encoder.onnx";
@@ -84,9 +99,23 @@ pub struct SherpaEngine {
     recognizer: OnlineRecognizer,
     stream: OnlineStream,
     protocol: StreamProtocol,
+    /// Audio fed since stream start (16 kHz samples) — the absolute clock
+    /// anchor for scratch-window re-decode timings.
+    fed_samples: u64,
     /// Audio fed since the last emitted snapshot, for the emit throttle.
     samples_since_emit: usize,
     last_emitted: Option<(String, String)>,
+    /// Raw samples of the open sentence (re-decode source), drop-oldest at
+    /// [`SCRATCH_CAP_SAMPLES`]. Cleared at every harvest (new sentence).
+    scratch: Vec<f32>,
+    /// Absolute sample index (16 kHz timeline) of `scratch[0]` — advances
+    /// when the cap trims the oldest audio, so re-decoded token times map
+    /// back onto the recording timeline exactly (samples → ms: ×1000/16000).
+    scratch_start_sample: u64,
+    /// Audio fed since the last re-decode pass, for the cadence.
+    samples_since_redecode: usize,
+    /// Set when a pass overran its budget; skips the next scheduled pass.
+    skip_next_redecode: bool,
 }
 
 impl SherpaEngine {
@@ -126,6 +155,11 @@ impl SherpaEngine {
             },
             decoding_method: Some("greedy_search".into()),
             enable_endpoint: true,
+            // Telegram-protocol endpoint tuning (protocol.rs consts; the
+            // C-API defaults are 2.4/1.2/20).
+            rule1_min_trailing_silence: ENDPOINT_RULE1_MIN_TRAILING_SILENCE,
+            rule2_min_trailing_silence: ENDPOINT_RULE2_MIN_TRAILING_SILENCE,
+            rule3_min_utterance_length: ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
             ..Default::default()
         };
         let recognizer = OnlineRecognizer::create(&config).ok_or_else(|| {
@@ -140,27 +174,81 @@ impl SherpaEngine {
             recognizer,
             stream,
             protocol: StreamProtocol::new(),
+            fed_samples: 0,
             samples_since_emit: 0,
             last_emitted: None,
+            scratch: Vec::new(),
+            scratch_start_sample: 0,
+            samples_since_redecode: 0,
+            skip_next_redecode: false,
         })
     }
 
-    /// Feed one 16 kHz mono PCM chunk and drain the decoder. Returns a
-    /// snapshot when there is something new to show: any committed growth
-    /// always emits; tentative-only changes emit at most once per ~100 ms of
-    /// audio so the event channel stays light.
+    /// Feed one 16 kHz mono PCM chunk, decode the live stream, run the
+    /// periodic authoritative re-decode pass, and drain the protocol. The
+    /// cycle order matches [`poll`]'s documented ordering (ingest live →
+    /// endpoint harvest → snapshot) with the re-decode slot between the live
+    /// decode drain and the poll. Returns a snapshot when there is something
+    /// new to show: any committed growth always emits; tentative-only
+    /// changes emit at most once per ~100 ms of audio so the event channel
+    /// stays light.
     pub fn feed(&mut self, pcm: &[f32]) -> Option<StreamSnapshot> {
         self.stream.accept_waveform(SAMPLE_RATE as i32, pcm);
         self.protocol.on_audio(pcm.len());
+        self.fed_samples += pcm.len() as u64;
+
+        // Open-sentence scratch buffer (re-decode source), drop-oldest at
+        // the cap. scratch_start_sample tracks the trim so re-decoded
+        // times stay absolute.
+        self.scratch.extend_from_slice(pcm);
+        if self.scratch.len() > SCRATCH_CAP_SAMPLES {
+            let dropped = self.scratch.len() - SCRATCH_CAP_SAMPLES;
+            self.scratch.drain(..dropped);
+            self.scratch_start_sample += dropped as u64;
+        }
+
         while self.recognizer.is_ready(&self.stream) {
             self.recognizer.decode(&self.stream);
+        }
+
+        // Periodic authoritative re-decode of the open sentence (M3): a
+        // full-context pass rewrites the tentative with better text and
+        // timings. Backoff: a pass that overran its budget skips the next
+        // slot (passes never overlap — this single-worker thread runs them
+        // strictly sequentially).
+        self.samples_since_redecode += pcm.len();
+        let mut replaced = false;
+        if self.samples_since_redecode >= REDECODE_INTERVAL_SAMPLES {
+            if self.skip_next_redecode {
+                self.skip_next_redecode = false;
+            } else {
+                replaced = self.run_redecode_pass();
+            }
+            self.samples_since_redecode = 0;
         }
 
         let mut source = SherpaSource {
             recognizer: &self.recognizer,
             stream: &self.stream,
         };
-        let snapshot = poll(&mut self.protocol, &mut source)?;
+        let outcome = poll(&mut self.protocol, &mut source);
+        if outcome.harvested {
+            // New sentence: the scratch buffer starts fresh. Anchor it at
+            // the samples fed so far — the sentence's first re-decode
+            // window begins there.
+            self.scratch.clear();
+            self.scratch_start_sample = self.fed_samples;
+            self.samples_since_redecode = 0;
+            self.skip_next_redecode = false;
+        }
+        // A re-decode replacement mutates the protocol OUTSIDE poll's
+        // live-ingest path (it also retires the ingest cursor), so poll
+        // alone can miss it — synthesize the snapshot in that case.
+        let mut snapshot_opt = outcome.snapshot;
+        if replaced && snapshot_opt.is_none() {
+            snapshot_opt = Some(self.protocol.snapshot());
+        }
+        let snapshot = snapshot_opt?;
         self.samples_since_emit += pcm.len();
 
         let (committed_changed, tentative_changed) = match &self.last_emitted {
@@ -174,6 +262,48 @@ impl SherpaEngine {
         self.samples_since_emit = 0;
         self.last_emitted = Some((snapshot.committed.clone(), snapshot.tentative.clone()));
         Some(snapshot)
+    }
+
+    /// One authoritative re-decode pass over the open sentence's scratch
+    /// buffer, on a fresh `OnlineStream` from the same recognizer (official
+    /// `streaming_zipformer.rs` pattern). The pass feeds the window plus
+    /// [`TAIL_PAD_SECONDS`] of silence before `input_finished()` — without
+    /// ≥0.3 s of tail padding the final words are lost (spike-verified;
+    /// same reason finalize pads). Never overlaps the live stream: the
+    /// single worker thread runs passes strictly sequentially, and the
+    /// scratch stream is dropped before any protocol mutation. Returns
+    /// true when the tentative was actually replaced.
+    fn run_redecode_pass(&mut self) -> bool {
+        if self.scratch.is_empty() {
+            return false;
+        }
+        let started = Instant::now();
+        let scratch_stream = self.recognizer.create_stream();
+        scratch_stream.accept_waveform(SAMPLE_RATE as i32, &self.scratch);
+        let pad = vec![0.0f32; (SAMPLE_RATE as f32 * TAIL_PAD_SECONDS) as usize];
+        scratch_stream.accept_waveform(SAMPLE_RATE as i32, &pad);
+        scratch_stream.input_finished();
+        while self.recognizer.is_ready(&scratch_stream) {
+            self.recognizer.decode(&scratch_stream);
+        }
+        let segment = self
+            .recognizer
+            .get_result(&scratch_stream)
+            .map(|result| SegmentResult {
+                tokens: result.tokens,
+                timestamps: result.timestamps,
+            });
+        drop(scratch_stream);
+
+        let mut replaced = false;
+        if let Some(segment) = segment {
+            // Window samples → ms: ×1000/16000 (scratch is on the 16 kHz
+            // router timeline; scratch_start_sample makes it absolute).
+            let window_start_ms = self.scratch_start_sample * 1000 / SAMPLE_RATE as u64;
+            replaced = self.protocol.replace_tentative(&segment, window_start_ms);
+        }
+        self.skip_next_redecode = started.elapsed() >= Duration::from_millis(REDECODE_INTERVAL_MS);
+        replaced
     }
 
     /// Flush and finish the stream: pad trailing silence (without it the
