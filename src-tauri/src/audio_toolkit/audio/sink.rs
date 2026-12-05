@@ -229,7 +229,8 @@ impl CaptureControl {
         self.trailing.store(false, Ordering::Release);
         self.last_batch_invoke_ms.store(0, Ordering::Relaxed);
         // A new session must not inherit an in-flight decode flag.
-        self.streaming_decode_in_flight.store(false, Ordering::Release);
+        self.streaming_decode_in_flight
+            .store(false, Ordering::Release);
         // Fresh clip-anchor stamps for the next recording's voice inserts.
         self.final_clip_ms.store(0, Ordering::Release);
         self.leading_pad_ms.store(0, Ordering::Release);

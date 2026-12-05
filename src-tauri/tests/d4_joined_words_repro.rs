@@ -93,10 +93,9 @@ fn two_clause_samples(clause: &[f32]) -> Vec<f32> {
 
 #[test]
 fn d4_two_clause_streaming_and_batch_reprs() {
-    let Some(model_dir) = env_or_existing_path(
-        "HANDY_SHERPA_MODEL_DIR",
-        Path::new("../tmp/sherpa-kroko"),
-    ) else {
+    let Some(model_dir) =
+        env_or_existing_path("HANDY_SHERPA_MODEL_DIR", Path::new("../tmp/sherpa-kroko"))
+    else {
         eprintln!(
             "skipping D4 repro: set HANDY_SHERPA_MODEL_DIR \
              (see scripts/fetch-sherpa-test-assets.sh)"
@@ -121,8 +120,7 @@ fn d4_two_clause_streaming_and_batch_reprs() {
     );
 
     // ── (a) sherpa streaming engine path ──────────────────────────────
-    let mut engine = SherpaEngine::new(Path::new(&model_dir))
-        .expect("create SherpaEngine");
+    let mut engine = SherpaEngine::new(Path::new(&model_dir)).expect("create SherpaEngine");
     let mut last_committed_words: Vec<String> = Vec::new();
     let mut fed_samples = 0usize;
     for chunk in samples.chunks(CHUNK_SAMPLES) {
@@ -150,7 +148,10 @@ fn d4_two_clause_streaming_and_batch_reprs() {
         .map(|w| w.text.clone())
         .collect();
     println!("[D4-REPRO] (a) final committed words = {:?}", final_texts);
-    println!("[D4-REPRO] (a) final joined text   = {:?}", final_snapshot.committed);
+    println!(
+        "[D4-REPRO] (a) final joined text   = {:?}",
+        final_snapshot.committed
+    );
     assert!(
         !final_texts.is_empty(),
         "sherpa stream produced no words — check the model dir"
@@ -167,13 +168,8 @@ fn d4_two_clause_streaming_and_batch_reprs() {
     // ── (b) final batch path via transcribe-cpp ───────────────────────
     let batch_model = env_or_existing_path(
         "HANDY_D4_BATCH_MODEL",
-        &PathBuf::from(
-            std::env::var("HOME")
-                .unwrap_or_default(),
-        )
-        .join(
-            "Library/Application Support/com.pais.handy/models/ggml-small.bin",
-        ),
+        &PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("Library/Application Support/com.pais.handy/models/ggml-small.bin"),
     );
     let Some(batch_model) = batch_model else {
         eprintln!(

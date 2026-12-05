@@ -3090,11 +3090,7 @@ fn cpp_translation_task(
 /// first when the cap would be exceeded. Returns the number of samples
 /// dropped (including the tail of `chunk` itself when it alone exceeds the
 /// cap). Order of retained chunks is preserved.
-fn ring_push(
-    queue: &mut VecDeque<Vec<f32>>,
-    chunk: Vec<f32>,
-    cap_samples: usize,
-) -> usize {
+fn ring_push(queue: &mut VecDeque<Vec<f32>>, chunk: Vec<f32>, cap_samples: usize) -> usize {
     let mut dropped = 0usize;
     let mut incoming = chunk;
     // A single chunk larger than the whole cap: keep only its tail.
@@ -3369,7 +3365,10 @@ mod tests {
         assert_eq!(ring_push(&mut q, vec![0.0; 4], 30), 0);
         // Chunk alone exceeds the cap: everything before the last `cap`
         // samples is dropped, and prior queued content is evicted too.
-        assert_eq!(ring_push(&mut q, (0..40).map(|i| i as f32).collect(), 30), 14);
+        assert_eq!(
+            ring_push(&mut q, (0..40).map(|i| i as f32).collect(), 30),
+            14
+        );
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].len(), 30);
         assert_eq!(q[0][0], 10.0);
@@ -3390,10 +3389,16 @@ mod tests {
         assert_eq!(resolve_stream_model_id(None, "", false), Batch);
         assert_eq!(resolve_stream_model_id(Some("parakeet"), "", true), Batch);
         // Happy path: id resolved and an engine holds a model.
-        assert_eq!(resolve_stream_model_id(Some("kroko"), "kroko", true), Stream);
+        assert_eq!(
+            resolve_stream_model_id(Some("kroko"), "kroko", true),
+            Stream
+        );
         // Idle-unload cleared the id, or the id dangles without a load.
         assert_eq!(resolve_stream_model_id(None, "kroko", false), RetryLoad);
-        assert_eq!(resolve_stream_model_id(Some("kroko"), "kroko", false), RetryLoad);
+        assert_eq!(
+            resolve_stream_model_id(Some("kroko"), "kroko", false),
+            RetryLoad
+        );
         // Empty-string id counts as unresolved.
         assert_eq!(resolve_stream_model_id(Some(""), "kroko", true), RetryLoad);
     }

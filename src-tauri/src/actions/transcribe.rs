@@ -171,7 +171,10 @@ impl super::ShortcutAction for TranscribeAction {
                 if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
                     guard.clear_streaming_cancel();
                     guard.initiate_model_load();
-                    debug!("[START-KICK] main model load kicked (attempt {})", attempt + 1);
+                    debug!(
+                        "[START-KICK] main model load kicked (attempt {})",
+                        attempt + 1
+                    );
                     kicked = true;
                     break;
                 }
