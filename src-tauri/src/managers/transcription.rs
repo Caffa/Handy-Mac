@@ -1581,6 +1581,16 @@ impl TranscriptionManager {
                             let mut perf = lock_perf(&perf);
                             perf.record_compute(finalized.elapsed);
                             perf.record_update(&finalized.update);
+                            // D4 diagnosis: the engine's own three-way split
+                            // (full vs committed vs tentative) at finalize —
+                            // a phantom space here points at the StreamText
+                            // full() concat. Grep tag: [D4-TRACE].
+                            debug!(
+                                "[D4-TRACE] transcribe-cpp finalize full={:?} committed={:?} tentative={:?}",
+                                finalized.text.full,
+                                finalized.text.committed,
+                                finalized.text.tentative
+                            );
                             let output_language = match &output_language {
                                 OutputLanguageEvidence::Unknown => with_model_detected_language(
                                     OutputLanguageEvidence::Unknown,
@@ -2523,6 +2533,13 @@ fn join_chunks_with_spans(
         .flatten()
         .filter(|first| detected.all(|language| language.as_ref() == Some(first)));
     if let [(transcript, _)] = &transcripts[..] {
+        // D4 diagnosis: single-chunk final text passes through unjoined —
+        // log it anyway so joined-vs-single comparisons are possible.
+        // Grep tag: [D4-TRACE].
+        debug!(
+            "[D4-TRACE] final chunk passthrough (single) text={:?}",
+            transcript.text
+        );
         return (transcript.text.clone(), language, None);
     }
     let texts: Vec<&str> = transcripts
@@ -2530,6 +2547,14 @@ fn join_chunks_with_spans(
         .map(|(transcript, _)| transcript.text.as_str())
         .collect();
     let (joined, char_ranges) = join_transcripts_with_spans(&texts);
+    // D4 diagnosis: escaped reprs of the per-chunk inputs and the joined
+    // final text — an extra/missing space at a join boundary shows up here
+    // as a mismatch between the escaped pieces and the joined string.
+    // Grep tag: [D4-TRACE].
+    debug!(
+        "[D4-TRACE] final chunk join inputs={:?} joined={:?}",
+        texts, joined
+    );
     // The ranges follow the input order; an empty-text transcript keeps its
     // (zero-width) range, so no skip shifts the pairings.
     debug_assert_eq!(char_ranges.len(), transcripts.len());
@@ -2946,6 +2971,15 @@ fn emit_stream_text(
     tentative: &str,
     words: Option<Vec<StreamWordTiming>>,
 ) {
+    // D4 diagnosis: escaped reprs of exactly what the engines produced,
+    // before any voice-insert splicing. Lazy format — costs nothing unless
+    // debug logging is on. Grep tag: [D4-TRACE].
+    debug!(
+        "[D4-TRACE] emit_stream_text committed={:?} tentative={:?} words={}",
+        committed,
+        tentative,
+        words.as_ref().map(|w| w.len()).unwrap_or(0)
+    );
     // Voice insert: feed the display meter and splice submitted tokens into
     // the committed prefix. Tentative text is untouched. Anchors are display
     // coordinates, and every emission re-derives from the same base, so the
