@@ -126,7 +126,7 @@ pub struct CaptureControl {
     pub pre_buffer: Mutex<VecDeque<f32>>,
     pub pre_buffer_max_samples: usize,
     /// True when a dedicated live-captions model's `StreamRouter` consumes the
-    /// raw frames; the 2.5s batch fallback stays off while the router runs.
+    /// raw frames; the interval batch fallback stays off while the router runs.
     pub router_attached: bool,
     /// VAD-processed samples of the current recording (the old `out_buf`).
     /// Drained by `CaptureSink::finish`.
@@ -159,6 +159,10 @@ pub struct CaptureControl {
     pub last_batch_invoke_ms: AtomicU64,
     /// Runtime toggle for the batch streaming callback (Strategy pattern).
     pub streaming_enabled: AtomicBool,
+    /// True while a batch-fallback decode is still running. An interval fire
+    /// that lands during an in-flight decode is SKIPPED, not queued — the
+    /// next interval catches up (spawn_blocking tasks must never pile up).
+    pub streaming_decode_in_flight: AtomicBool,
     /// First-chunk readiness signal. The manager installs a sender right
     /// before a recording starts; the sink fires it on the next armed chunk.
     /// The device, not the speech, is what this signals: silence counts.
@@ -201,6 +205,7 @@ impl CaptureControl {
             trailing: AtomicBool::new(false),
             last_batch_invoke_ms: AtomicU64::new(0),
             streaming_enabled: AtomicBool::new(false),
+            streaming_decode_in_flight: AtomicBool::new(false),
             ready: Mutex::new(None),
             standing_down_epoch_ms: AtomicU64::new(0),
             standing_started_epoch_ms: AtomicU64::new(0),
@@ -223,6 +228,8 @@ impl CaptureControl {
         self.last_voice_above_floor_ms.store(now, Ordering::Relaxed);
         self.trailing.store(false, Ordering::Release);
         self.last_batch_invoke_ms.store(0, Ordering::Relaxed);
+        // A new session must not inherit an in-flight decode flag.
+        self.streaming_decode_in_flight.store(false, Ordering::Release);
         // Fresh clip-anchor stamps for the next recording's voice inserts.
         self.final_clip_ms.store(0, Ordering::Release);
         self.leading_pad_ms.store(0, Ordering::Release);

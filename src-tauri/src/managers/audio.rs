@@ -47,8 +47,17 @@ const MIN_TRAILING_BUFFER_MS: u64 = 200;
 
 const WHISPER_SAMPLE_RATE: usize = 16000;
 
-/// The 2.5s live-captions batch interval (no dedicated streaming model).
-const STREAMING_INTERVAL_MS: u64 = 2500;
+/// The live-captions batch interval (no dedicated streaming model).
+/// 900ms keeps partial captions fresh; an in-flight guard prevents
+/// overlapping decodes now that the interval is much shorter than one.
+const STREAMING_INTERVAL_MS: u64 = 900;
+/// Cap on the batch-fallback re-decode window: only the most recent ~15s of
+/// audio is re-decoded each interval (the full buffer made every partial
+/// O(n) and the session O(n²)).
+const FALLBACK_WINDOW_SAMPLES: usize = 15 * 16000;
+/// Zero lead-in prepended when the fallback window was truncated, so the
+/// window's first word boundary decodes cleanly (~0.3s @ 16 kHz).
+const FALLBACK_WINDOW_PAD_SAMPLES: usize = 4800;
 /// Post-VAD speech frames required before the first batch invoke (~90ms).
 const MIN_SPEECH_FRAMES_BEFORE_STREAMING: u32 = 3;
 
@@ -698,7 +707,7 @@ pub struct AudioRecordingManager {
     /// smart-stop sensors, and the live-captions batch gates.
     capture: Arc<CaptureControl>,
     /// Accumulated post-VAD slices of the current capture session, drained by
-    /// the 2.5s batch live-captions callback.
+    /// the batch live-captions callback.
     batch_buffer: Arc<Mutex<Vec<f32>>>,
     /// Whether a dedicated live-captions model's StreamRouter is attached.
     router_attached: bool,
@@ -1011,7 +1020,7 @@ impl AudioRecordingManager {
         );
 
         // Live-captions wiring: when a dedicated model is configured, its
-        // StreamRouter consumes raw frames; otherwise the 2.5s batch fallback
+        // StreamRouter consumes raw frames; otherwise the interval batch fallback
         // targets the right transcription manager. Both seams are always
         // built so the runtime toggle never needs a stream recreation.
         let live_captions_model = settings.live_captions_model.clone();
@@ -1033,7 +1042,7 @@ impl AudioRecordingManager {
         };
 
         // Post-VAD seam: accumulate slices and fire the batch callback under
-        // the fork's gates (enabled flag, ≥3 consecutive speech frames, 2.5s
+        // the fork's gates (enabled flag, ≥3 consecutive speech frames, interval
         // interval, router not active, cancel flag, generation guards).
         //
         // The seam state is resolved LAZILY inside the frame callback. At
@@ -1090,10 +1099,34 @@ impl AudioRecordingManager {
                     debug!("[STREAM-CB] Skipping streaming transcription — cancellation requested");
                     return;
                 }
+                // Claim the in-flight slot BEFORE any spawn: if a previous
+                // decode is still running, this fire is SKIPPED (not queued)
+                // — the next interval catches up. Mandatory now that the
+                // interval (900ms) is shorter than one decode.
+                if capture
+                    .streaming_decode_in_flight
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    debug!("[STREAM-CB] previous batch-fallback decode still in flight; skipping this interval");
+                    return;
+                }
                 capture.last_batch_invoke_ms.store(now, Ordering::Relaxed);
 
-                let samples = batch_buffer.lock().clone();
+                // Decode only the most recent window, not the whole buffer:
+                // full re-decodes made every partial O(n) and big-jumpy.
+                let samples = {
+                    let buffered = batch_buffer.lock();
+                    window_tail(
+                        &buffered,
+                        FALLBACK_WINDOW_SAMPLES,
+                        FALLBACK_WINDOW_PAD_SAMPLES,
+                    )
+                };
                 if samples.is_empty() {
+                    capture
+                        .streaming_decode_in_flight
+                        .store(false, Ordering::Release);
                     return;
                 }
 
@@ -1102,7 +1135,11 @@ impl AudioRecordingManager {
                 let app_handle = app_handle.clone();
                 let cancel_flag = cancel_flag.clone();
                 let tm = Arc::clone(&tm);
+                let capture_in_flight = Arc::clone(&capture);
                 tauri::async_runtime::spawn_blocking(move || {
+                    // Clear the in-flight flag on every exit path, including
+                    // early returns and panics.
+                    let _decode_guard = StreamingDecodeGuard(capture_in_flight);
                     if cancel_flag.load_flag() {
                         debug!("[STREAM-CB] Skipping streaming transcription (blocking) — cancellation requested");
                         return;
@@ -3672,9 +3709,56 @@ impl AudioRecordingManager {
     const STREAM_LIVENESS_TIMEOUT_MS: u64 = 3000;
 }
 
+/// Clears the batch-fallback in-flight flag when a spawned decode task ends —
+/// including early returns and panics.
+struct StreamingDecodeGuard(Arc<CaptureControl>);
+
+impl Drop for StreamingDecodeGuard {
+    fn drop(&mut self) {
+        self.0
+            .streaming_decode_in_flight
+            .store(false, Ordering::Release);
+    }
+}
+
+/// Truncate a sample buffer to its last `window` samples, prepending `pad`
+/// zero samples when truncation occurred (a short lead-in so a window that
+/// starts mid-word still decodes the boundary word). Returns a copy of the
+/// buffer unchanged when it already fits the window.
+fn window_tail(buffer: &[f32], window: usize, pad: usize) -> Vec<f32> {
+    if buffer.len() <= window {
+        return buffer.to_vec();
+    }
+    let mut out = vec![0.0f32; pad];
+    out.extend_from_slice(&buffer[buffer.len() - window..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_tail_short_buffer_is_unchanged() {
+        let buf = vec![1.0, 2.0, 3.0];
+        assert_eq!(window_tail(&buf, 10, 4), vec![1.0, 2.0, 3.0]);
+        assert_eq!(window_tail(&[], 10, 4), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn window_tail_exact_fit_is_unchanged_and_unpadded() {
+        let buf: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        assert_eq!(window_tail(&buf, 10, 4), buf);
+    }
+
+    #[test]
+    fn window_tail_long_buffer_keeps_tail_with_pad() {
+        let buf: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let out = window_tail(&buf, 5, 3);
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[..3], &[0.0, 0.0, 0.0]);
+        assert_eq!(&out[3..], &[15.0, 16.0, 17.0, 18.0, 19.0]);
+    }
 
     /// A recorder error, without touching a device: the request is rejected
     /// before one is opened.
