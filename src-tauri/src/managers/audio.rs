@@ -1099,19 +1099,6 @@ impl AudioRecordingManager {
                     debug!("[STREAM-CB] Skipping streaming transcription — cancellation requested");
                     return;
                 }
-                // Claim the in-flight slot BEFORE any spawn: if a previous
-                // decode is still running, this fire is SKIPPED (not queued)
-                // — the next interval catches up. Mandatory now that the
-                // interval (900ms) is shorter than one decode.
-                if capture
-                    .streaming_decode_in_flight
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_err()
-                {
-                    debug!("[STREAM-CB] previous batch-fallback decode still in flight; skipping this interval");
-                    return;
-                }
-                capture.last_batch_invoke_ms.store(now, Ordering::Relaxed);
 
                 // Decode only the most recent window, not the whole buffer:
                 // full re-decodes made every partial O(n) and big-jumpy.
@@ -1124,11 +1111,25 @@ impl AudioRecordingManager {
                     )
                 };
                 if samples.is_empty() {
-                    capture
-                        .streaming_decode_in_flight
-                        .store(false, Ordering::Release);
                     return;
                 }
+
+                // Claim the in-flight slot BEFORE any spawn: if a previous
+                // decode is still running, this fire is SKIPPED (not queued)
+                // — the next interval catches up. Mandatory now that the
+                // interval (900ms) is shorter than one decode. Claimed after
+                // the emptiness check so a skipped fire never has to reset
+                // anything; the spawned task's StreamingDecodeGuard is the
+                // sole resetter.
+                if capture
+                    .streaming_decode_in_flight
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    debug!("[STREAM-CB] previous batch-fallback decode still in flight; skipping this interval");
+                    return;
+                }
+                capture.last_batch_invoke_ms.store(now, Ordering::Relaxed);
 
                 // This closure runs on the sink's delivery thread, so spawn a
                 // blocking task to keep transcription off audio capture.
@@ -1172,6 +1173,14 @@ impl AudioRecordingManager {
                             // these batch rewrites are non-monotonic) and splice
                             // submitted tokens into the displayed text. Meter keeps
                             // the ORIGINAL length so anchors don't inflate.
+                            // Windowing caveat: `samples` above is only the most
+                            // recent 15s, so on fallback-path recordings LONGER
+                            // than the window the displayed text's coordinate
+                            // space no longer matches the full recording —
+                            // chars_anchor clamps to end-of-line in the live
+                            // display only (splice_display clamps; accepted).
+                            // Final paste is unaffected: it uses audio-time
+                            // anchors against the full recording.
                             if let Some(registry) = app_handle
                                 .try_state::<std::sync::Arc<crate::voice_insert::VoiceInsertRegistry>>()
                             {

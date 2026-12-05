@@ -3082,10 +3082,6 @@ fn cpp_translation_task(
     }
 }
 
-/// Drain a stream command channel, ignoring fed audio, until the caller
-/// finalizes or cancels. Used when streaming can't actually run (model not
-/// loaded / not streaming-capable) so the finalize handshake still completes
-/// and the caller falls back to batch transcription.
 /// Push a chunk onto a sample-capped FIFO queue, dropping the OLDEST chunks
 /// first when the cap would be exceeded. Returns the number of samples
 /// dropped (including the tail of `chunk` itself when it alone exceeds the
@@ -3130,6 +3126,11 @@ enum StreamModelResolution {
 /// settings' `live_captions_model` (empty = no dedicated model), `current`
 /// the manager's resolved current model id, `loaded` whether a model is
 /// actually loaded in an engine (`is_model_loaded()`, engine-agnostic).
+///
+/// Streaming requires the loaded/current id to EQUAL `configured`: a
+/// foreign load (e.g. the main model winning a race during the RetryLoad
+/// window) falls through to RetryLoad rather than streaming the wrong
+/// model. The caller treats a persistent RetryLoad as batch fallback.
 fn resolve_stream_model_id(
     current: Option<&str>,
     configured: &str,
@@ -3141,7 +3142,9 @@ fn resolve_stream_model_id(
         return StreamModelResolution::Batch;
     }
     match current {
-        Some(id) if !id.is_empty() && loaded => StreamModelResolution::Stream,
+        // The resolved id must be the CONFIGURED model: a foreign load
+        // racing the RetryLoad window must not stream with the wrong model.
+        Some(id) if !id.is_empty() && loaded && id == configured => StreamModelResolution::Stream,
         // Idle-unload (or a failed load) left the id dangling or cleared:
         // the configured model can be loaded on demand.
         _ => StreamModelResolution::RetryLoad,
@@ -3175,6 +3178,10 @@ fn sherpa_feed_and_emit(
     }
 }
 
+/// Drain a stream command channel, ignoring fed audio, until the caller
+/// finalizes or cancels. Used when streaming can't actually run (model not
+/// loaded / not streaming-capable) so the finalize handshake still completes
+/// and the caller falls back to batch transcription.
 fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -3388,10 +3395,16 @@ mod tests {
         // No dedicated model configured: batch is intended, whatever is loaded.
         assert_eq!(resolve_stream_model_id(None, "", false), Batch);
         assert_eq!(resolve_stream_model_id(Some("parakeet"), "", true), Batch);
-        // Happy path: id resolved and an engine holds a model.
+        // Happy path: id resolved, loaded, AND matches the configured model.
         assert_eq!(
             resolve_stream_model_id(Some("kroko"), "kroko", true),
             Stream
+        );
+        // Foreign load racing the RetryLoad window: never stream with the
+        // wrong model — retry the configured load instead.
+        assert_eq!(
+            resolve_stream_model_id(Some("other-model"), "kroko", true),
+            RetryLoad
         );
         // Idle-unload cleared the id, or the id dangles without a load.
         assert_eq!(resolve_stream_model_id(None, "kroko", false), RetryLoad);
