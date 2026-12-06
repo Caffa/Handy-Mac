@@ -1026,6 +1026,17 @@ impl ModelManager {
         models.get(model_id).cloned()
     }
 
+    /// Whether `model_id` is streaming-capable per the authoritative
+    /// registry (includes runtime capability probes), falling back to the
+    /// bundled catalog when the registry or the id is unavailable. Unknown
+    /// ids report `false` — callers treat them as not streaming-capable.
+    pub fn model_supports_streaming(&self, model_id: &str) -> bool {
+        if let Some(info) = self.get_model_info(model_id) {
+            return info.supports_streaming;
+        }
+        crate::catalog::catalog_supports_streaming(model_id)
+    }
+
     /// Reconcile a model's advertised capabilities with the ground truth from the
     /// loaded model (transcribe-cpp's GGUF-derived capabilities), overwriting the
     /// pre-download view (catalog metadata or a header probe — see

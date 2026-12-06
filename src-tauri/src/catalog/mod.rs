@@ -208,6 +208,17 @@ pub fn rank_of(model_id: &str) -> u32 {
     RANK_BY_ID.get(model_id).copied().unwrap_or(u32::MAX)
 }
 
+/// Whether the bundled catalog advertises streaming for `model_id`.
+/// Ids absent from the catalog (custom models, HF-cache discoveries)
+/// report `false`; callers decide their own fallback for unknowns. Used
+/// where the ModelManager registry is not yet available (early startup)
+/// or as its fallback.
+pub fn catalog_supports_streaming(model_id: &str) -> bool {
+    CATALOG
+        .iter()
+        .any(|d| d.id == model_id && d.caps.supports_streaming.unwrap_or(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

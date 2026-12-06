@@ -805,16 +805,20 @@ struct SeamHandles {
     router: Option<Arc<crate::managers::transcription::StreamRouter>>,
 }
 
-/// Pure decision: does the configured live-captions model select the
-/// dedicated live-model streaming branch (`true`) or the main
-/// transcription model's batch fallback (`false`)?
+/// Pure decision: should the dedicated live-captions model's `StreamRouter`
+/// be attached for the configured model id? Only a model that is both
+/// configured AND streaming-capable may own the caption path; everything
+/// else falls back to main-model (batch) mode:
+/// - `""` ("Same as main transcription model") → main-model mode.
+/// - non-empty + streaming-capable → attach the router.
+/// - non-empty but NOT streaming-capable (e.g. a stored batch-only model
+///   id) → main-model mode; attaching would kick a stream the model can
+///   never serve and blank the captions.
 ///
-/// An empty `live_captions_model` setting is the stored form of "Same as
-/// main transcription model". The runtime branch flag
-/// (`capture.router_attached`) is kept in sync with this mapping by
-/// `set_router_attached`; this helper is the construction-time source.
-fn derive_use_live_model(configured_live_model: &str) -> bool {
-    !configured_live_model.is_empty()
+/// `is_streaming` is injected so callers choose their capability source
+/// (ModelManager registry, bundled catalog, or a test fake).
+pub(crate) fn should_attach_router(model_id: &str, is_streaming: impl Fn(&str) -> bool) -> bool {
+    !model_id.is_empty() && is_streaming(model_id)
 }
 
 /// Lazily-resolved handles for the live-captions streaming seam.
@@ -1047,8 +1051,15 @@ impl AudioRecordingManager {
         // targets the right transcription manager. Both seams are always
         // built so the runtime toggle never needs a stream recreation.
         let live_captions_model = settings.live_captions_model.clone();
-        let use_live_captions_model = derive_use_live_model(&live_captions_model);
-        let router_attached = use_live_captions_model;
+        // Capability-aware at construction too. The ModelManager registry is
+        // not managed yet this early (lib.rs constructs it after this
+        // manager), so the bundled catalog is the available source; custom
+        // ids absent from the catalog start in main-model mode, which is
+        // the safe direction (batch captions work) versus a doomed stream.
+        let router_attached = should_attach_router(
+            &live_captions_model,
+            crate::catalog::catalog_supports_streaming,
+        );
 
         let pre_buffer_max_samples = (settings.pre_recording_buffer_ms.saturating_mul(16)) as usize;
 
@@ -3790,14 +3801,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_use_live_model_empty_setting_means_main_model_mode() {
+    fn should_attach_router_empty_setting_means_main_model_mode() {
         // Stored form of "Same as main transcription model".
-        assert!(!derive_use_live_model(""));
+        assert!(!should_attach_router("", |_| true));
     }
 
     #[test]
-    fn derive_use_live_model_configured_model_means_live_model_mode() {
-        assert!(derive_use_live_model("moonshine-base"));
+    fn should_attach_router_streaming_model_attaches() {
+        assert!(should_attach_router("moonshine-base", |_| true));
+        assert!(should_attach_router("moonshine-base", |id| id == "moonshine-base"));
+    }
+
+    #[test]
+    fn should_attach_router_non_streaming_model_falls_back_to_main_mode() {
+        // A stored batch-only id (e.g. Parakeet) must not attach a doomed
+        // stream — captions fall back to the main model instead.
+        assert!(!should_attach_router("parakeet-v3", |_| false));
     }
 
     #[test]

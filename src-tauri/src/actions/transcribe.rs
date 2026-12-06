@@ -7,6 +7,7 @@ use crate::audio_toolkit::VadPolicy;
 use crate::errors::AppError;
 use crate::logging::{self, AppEvent, SessionId};
 use crate::managers::audio::recording_error_type;
+use crate::managers::audio::should_attach_router;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
@@ -36,6 +37,20 @@ use super::post_process::process_transcription_output;
 pub(super) struct RecordingErrorEvent {
     pub error_type: String,
     pub detail: Option<String>,
+}
+
+/// Warn once per session when the configured live-captions model is not
+/// streaming-capable and captions therefore fall back to the main model.
+/// One-shot: a recording start is infrequent, but this keeps a repeated
+/// misconfiguration from spamming the log on every hotkey press.
+fn warn_non_streaming_live_model_once(model_id: &str) {
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        warn!(
+            "Live captions model '{}' is not a streaming model; live captions use the main transcription model's batch fallback",
+            model_id
+        );
+    }
 }
 
 /// Drop guard that notifies the [`TranscriptionCoordinator`] when the
@@ -146,20 +161,32 @@ impl super::ShortcutAction for TranscribeAction {
         let settings = get_settings(app);
         let live_captions_model = settings.live_captions_model.clone();
 
+        // Capability gate (mirrors change_live_captions_model_setting): a
+        // configured model that is not streaming-capable must not get its
+        // stream kicked — it can never serve it. Treat as main-model mode.
+        let live_captions_streaming = should_attach_router(&live_captions_model, |id| {
+            app.try_state::<Arc<ModelManager>>()
+                .map(|mm| mm.model_supports_streaming(id))
+                .unwrap_or_else(|| crate::catalog::catalog_supports_streaming(id))
+        });
+        if !live_captions_model.is_empty() && !live_captions_streaming {
+            warn_non_streaming_live_model_once(&live_captions_model);
+        }
+
         // Kick model load entirely off the coordinator thread. The coordinator's
         // only job during start is to open the mic and show the overlay; waiting on
         // the TM mutex here could delay recording by up to 2 seconds.
         let tm_for_kick = Arc::clone(&tm);
-        let live_tm_for_kick = if !live_captions_model.is_empty() {
+        let live_tm_for_kick = if live_captions_streaming {
             app.try_state::<LiveCaptionsTranscriptionManager>()
                 .map(|live_tm| Arc::clone(&live_tm.0))
         } else {
             None
         };
-        let live_model_id_for_kick = if live_captions_model.is_empty() {
-            None
-        } else {
+        let live_model_id_for_kick = if live_captions_streaming {
             Some(live_captions_model.clone())
+        } else {
+            None
         };
         std::thread::spawn(move || {
             // The try-lock can lose to a transcription still winding down;

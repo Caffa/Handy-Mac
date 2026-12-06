@@ -25,6 +25,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use conflicts::ConflictInfo;
 
+use crate::managers::audio::should_attach_router;
 use crate::managers::model::ModelManager;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::settings::APPLE_INTELLIGENCE_DEFAULT_MODEL_ID;
@@ -1876,11 +1877,27 @@ pub fn change_live_captions_model_setting(app: AppHandle, model_id: String) -> R
         s.live_captions_model = model_id.clone();
     });
 
+    // Capability gate: only a streaming-capable model may own the caption
+    // path. A stored non-streaming id (e.g. a batch-only Parakeet) would
+    // kick a stream it can never serve and blank the captions, so it is
+    // treated as main-model mode instead (with a warning naming it).
+    let streaming_capable = app
+        .try_state::<std::sync::Arc<ModelManager>>()
+        .map(|mm| mm.model_supports_streaming(&model_id))
+        .unwrap_or_else(|| crate::catalog::catalog_supports_streaming(&model_id));
+    let attach_router = should_attach_router(&model_id, |_| streaming_capable);
+    if !model_id.is_empty() && !attach_router {
+        warn!(
+            "Live captions model '{}' is not a streaming model; captions use the main transcription model's batch fallback",
+            model_id
+        );
+    }
+
     // If the user selected a specific live captions model, pre-warm it so
     // it's ready for the first recording. An empty string means "use the
     // main transcription model", in which case the main model load already
     // handles pre-warming.
-    if !model_id.is_empty() {
+    if attach_router {
         if let Some(live_captions_tm) = app.try_state::<LiveCaptionsTranscriptionManager>() {
             live_captions_tm.0.lock().initiate_model_load_for(&model_id);
             debug!(
@@ -1901,7 +1918,7 @@ pub fn change_live_captions_model_setting(app: AppHandle, model_id: String) -> R
         // Sync the runtime gate with the new setting BEFORE recreating: the
         // batch-fallback gate reads `router_attached` on every frame, and a
         // stale flag used to block all batch captions until an app restart.
-        rm.set_router_attached(!model_id.is_empty());
+        rm.set_router_attached(attach_router);
         if let Err(e) = rm.recreate_recorder() {
             warn!(
                 "Failed to recreate recorder after live captions model change: {}",
