@@ -1,6 +1,6 @@
 // Unit tests for the window-scoped revision protocol (`revise_window`),
-// which subsumed the old `replace_tentative` and adds committed-word
-// revision with hysteresis inside the re-decode window.
+// which under live-stream-primary display revises COMMITTED words only —
+// the open segment belongs to the live stream and passes never touch it.
 //
 // Included from revise.rs (repo precedent: `include!`-style test modules).
 // No ONNX model needed: protocol state is built behaviorally through the
@@ -83,12 +83,13 @@ fn committed_misspelling() -> StreamProtocol {
     protocol
 }
 
-// ── Ported replace_tentative tests (revise_window subsumes it) ──────────
+// ── Live-primary: passes never touch the open segment ───────────────────
 
 #[test]
-fn revise_replaces_tentative_wholesale_when_committed_empty() {
-    // No committed words: the pass is byte-identical to the old
-    // replace_tentative (authoritative text AND timings).
+fn revise_leaves_open_words_untouched_when_committed_empty() {
+    // No committed words: the pass has nothing to revise. The open segment
+    // stays exactly as the live stream built it (text AND timings) — the
+    // pass's reading is dropped, not installed.
     let mut protocol = StreamProtocol::new();
     protocol.on_audio(4_800); // 300 ms fed
     protocol.ingest(Some(&seg(&["▁stedy", "▁groth"], &[0.1, 0.5])));
@@ -98,13 +99,13 @@ fn revise_replaces_tentative_wholesale_when_committed_empty() {
         &seg(&["▁steady", "▁growth"], &[0.2, 0.6]),
         0, // window starts at the sentence's first sample
     );
-    assert_eq!(outcome, ReviseOutcome::TentativeReplaced);
+    assert_eq!(outcome, ReviseOutcome::NoChange);
     let snapshot = protocol.snapshot();
     assert_eq!(snapshot.committed, "");
-    assert_eq!(snapshot.tentative, "steady growth");
+    assert_eq!(snapshot.tentative, "stedy groth");
     assert_eq!(
         snapshot.tentative_words,
-        vec![word("steady", 200, Some(600)), word("growth", 600, None)]
+        vec![word("stedy", 100, Some(500)), word("groth", 500, None)]
     );
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);
@@ -112,8 +113,8 @@ fn revise_replaces_tentative_wholesale_when_committed_empty() {
 
 #[test]
 fn revise_leaves_frozen_committed_untouched() {
-    // Every committed word is outside the window (frozen): committed words
-    // are byte-identical, the tentative is replaced.
+    // Every committed word is outside the window (frozen) and none is
+    // revisable: nothing is touched at all.
     let mut protocol = StreamProtocol::new();
     protocol.on_audio(16_000 * 3);
     protocol.ingest(Some(&seg(&["▁first", "▁sentence"], &[0.1, 0.5])));
@@ -121,11 +122,13 @@ fn revise_leaves_frozen_committed_untouched() {
     let committed_before = protocol.snapshot().committed_words.clone();
     assert_eq!(committed_before.len(), 2);
 
-    protocol.revise_window(&seg(&["▁new", "▁words"], &[0.3, 0.7]), 3_000);
+    assert_eq!(
+        protocol.revise_window(&seg(&["▁new", "▁words"], &[0.3, 0.7]), 3_000),
+        ReviseOutcome::NoChange
+    );
     let snapshot = protocol.snapshot();
     assert_eq!(snapshot.committed_words, committed_before);
     assert_eq!(snapshot.committed, "first sentence");
-    assert_eq!(snapshot.tentative, "new words");
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);
 }
@@ -138,7 +141,7 @@ fn revise_then_harvest_commits_revised_words() {
     let correction = seg(&["▁steady", "▁hand"], &[0.1, 0.5]);
     assert_eq!(
         protocol.revise_window(&correction, 0),
-        ReviseOutcome::TentativeReplaced,
+        ReviseOutcome::NoChange,
         "first agreeing pass cannot apply yet"
     );
     assert_eq!(
@@ -159,23 +162,24 @@ fn revise_then_harvest_commits_revised_words() {
 }
 
 #[test]
-fn revise_retires_live_ingest_for_the_segment() {
-    // After a pass, the live stream's cumulative hypothesis must not fold
-    // on top of the pass's words (it would duplicate them).
+fn revise_keeps_live_ingest_flow_after_pass() {
+    // Live-primary: a pass never retires the ingest cursor. The live
+    // stream's own growth keeps folding after a pass ran — display cadence
+    // stays the model's chunk cadence, not the pass cadence.
     let mut protocol = StreamProtocol::new();
     let live = seg(&["▁stedy", "▁groth"], &[0.1, 0.5]);
     protocol.ingest(Some(&live));
-    protocol.revise_window(&seg(&["▁steady", "▁growth"], &[0.2, 0.6]), 0);
-    assert!(
-        !protocol.ingest(Some(&live)),
-        "stale live reading must be ignored"
+    assert_eq!(
+        protocol.revise_window(&seg(&["▁steady", "▁growth"], &[0.2, 0.6]), 0),
+        ReviseOutcome::NoChange
     );
-    // A longer live reading is retired too, until the next harvest.
+    assert_eq!(protocol.snapshot().tentative, "stedy groth");
+    // A longer live reading folds its NEW tokens on top (cursor alive).
     let longer_live = seg(&["▁stedy", "▁groth", "▁more"], &[0.1, 0.5, 0.9]);
-    assert!(!protocol.ingest(Some(&longer_live)));
+    assert!(protocol.ingest(Some(&longer_live)));
     let snapshot = protocol.snapshot();
-    assert_eq!(snapshot.tentative, "steady growth");
-    assert_eq!(snapshot.tentative_words.len(), 2);
+    assert_eq!(snapshot.tentative, "stedy groth more");
+    assert_eq!(snapshot.tentative_words.len(), 3);
 }
 
 #[test]
@@ -194,7 +198,7 @@ fn revise_candidates_never_precede_the_frozen_floor() {
     let proposal = seg(&["▁later"], &[0.1]); // 150 + 100 = 250 ms
     assert_eq!(
         protocol.revise_window(&proposal, 150),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 150),
@@ -228,12 +232,13 @@ fn revise_without_timestamps_is_ignored() {
 }
 
 #[test]
-fn revise_folds_standalone_marker_pieces() {
-    // The revision pass parses candidates with the same standalone-marker
-    // rule as the live ingest: bare pieces after a `▁` marker open a NEW
-    // word ("a jewelry", not "ajewelry").
+fn revise_skips_pass_parsing_when_no_committed_word_is_revisable() {
+    // Live-primary: with no committed words the pass's reading (including
+    // its standalone-marker parsing) is not installed anywhere — the live
+    // stream's open words stay verbatim.
     let mut protocol = StreamProtocol::new();
     protocol.on_audio(4_800); // 300 ms fed
+    protocol.ingest(Some(&seg(&["▁live"], &[0.1])));
     let pass = seg(
         &[
             "▁We",
@@ -254,27 +259,11 @@ fn revise_folds_standalone_marker_pieces() {
     );
     assert_eq!(
         protocol.revise_window(&pass, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     let snapshot = protocol.snapshot();
     assert_eq!(snapshot.committed, "");
-    assert_eq!(snapshot.tentative, "We passed by a jewelry shop");
-    assert_eq!(
-        snapshot.tentative_words,
-        vec![
-            word("We", 100, Some(300)),
-            word("passed", 300, Some(450)),
-            word("by", 450, Some(600)),
-            word("a", 600, Some(650)),
-            word("jewelry", 650, Some(900)),
-            word("shop", 900, None),
-        ]
-    );
-    // A second identical pass proposes the same split words again.
-    assert_eq!(
-        protocol.revise_window(&pass, 0),
-        ReviseOutcome::TentativeReplaced
-    );
+    assert_eq!(snapshot.tentative, "live");
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);
 }
@@ -283,7 +272,7 @@ fn revise_folds_standalone_marker_pieces() {
 fn revise_with_committed_applies_marker_split_words() {
     // A committed misspelling plus a marker-split correction: the second
     // pass revises committed, and the bare pieces fold into "jib" —
-    // never "steadyjib" glue.
+    // never "steadyjib" glue (parse_candidates' standalone-marker rule).
     let mut protocol = committed_misspelling();
     let correction = seg(
         &["▁steady", "▁", "j", "i", "b"],
@@ -291,7 +280,7 @@ fn revise_with_committed_applies_marker_split_words() {
     );
     assert_eq!(
         protocol.revise_window(&correction, 0),
-        ReviseOutcome::TentativeReplaced,
+        ReviseOutcome::NoChange,
         "first pass cannot apply yet (hysteresis)"
     );
     assert_eq!(
@@ -305,8 +294,8 @@ fn revise_with_committed_applies_marker_split_words() {
         snapshot.committed_words,
         vec![word("steady", 100, Some(500)), word("jib", 500, None)]
     );
-    // Candidates before the segment offset (1360 ms) classified as
-    // committed, so the tentative half is empty.
+    // Open-classified additions would be dropped, and the live stream
+    // never ingested anything here, so the tentative half is empty.
     assert_eq!(snapshot.tentative, "");
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);

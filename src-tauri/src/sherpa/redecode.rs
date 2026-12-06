@@ -33,15 +33,12 @@ use super::protocol::SegmentResult;
 
 /// Freshness tolerance for a completed pass: how far the window's end may
 /// trail the live fed-sample edge before the reading must be dropped.
-/// `revise_window` installs a pass reading reach-bounded: only open words
-/// within the reading's coverage (+ `REVISION_REACH_TOLERANCE_MS`) are
-/// replaced; open words beyond the pass's decode reach are retained, not
-/// replaced. The staleness gate still matters because a stale window's
-/// readings DO replace covered-zone words — applying a stale window
-/// overwrites words the pass saw with an older decode (live ingest stays
-/// retired until the next pass), a visible flicker. 450 ms covers one
-/// in-flight pass's decode plus feed latency; slower passes are better
-/// dropped and re-launched than applied.
+/// A pass reading revises COMMITTED words only (live-stream-primary; see
+/// `revise`), but a stale window's times are aligned against the scratch
+/// clock the pass was launched with — applying a stale reading would
+/// rewrite committed words from a window that no longer matches the
+/// segment boundary. 450 ms covers one in-flight pass's decode plus feed
+/// latency; slower passes are better dropped and re-launched than applied.
 pub(crate) const PASS_STALENESS_TOLERANCE_MS: u64 = 450;
 
 /// Freshness tolerance in samples on the 16 kHz router timeline.

@@ -109,8 +109,10 @@ const CHUNK_LATENCY_MS: u64 = 640;
 #[derive(Debug, Default)]
 pub struct StreamProtocol {
     committed_words: Vec<WordTiming>,
-    /// Words of the open (un-harvested) segment. Words beyond a pass
-    /// reading's reach are retained on install — see `revise`.
+    /// Words of the open (un-harvested) segment. Owned by the LIVE stream
+    /// (`ingest` folds new tokens as the decoder emits them) — revise
+    /// passes never read or write it (live-stream-primary display; see
+    /// `revise`).
     open_words: Vec<WordTiming>,
     /// Absolute-ms offset of the open segment on the audio timeline.
     segment_offset_ms: u64,
@@ -126,12 +128,12 @@ pub struct StreamProtocol {
     /// that follow belong to a NEW word starting there (Kroko vocab lacks
     /// word-initial pieces for many words, so "a jewelry" tiles as `▁a` +
     /// standalone `▁` (marker, token id 13) + bare pieces). Cleared on
-    /// materialization, on a word-initial piece, at harvest, and when a
-    /// revise pass retires the ingest.
+    /// materialization, on a word-initial piece, and at harvest.
     pending_word_start_ms: Option<u64>,
     /// The previous re-decode pass's proposal, for the revision hysteresis:
     /// a committed rewrite applies only when two consecutive passes propose
-    /// the same reading. Cleared on apply and at harvest (see `revise`).
+    /// the same COMMITTED region. Cleared on apply and at harvest (see
+    /// `revise`).
     pending_candidates: Option<revise::PendingProposal>,
 }
 

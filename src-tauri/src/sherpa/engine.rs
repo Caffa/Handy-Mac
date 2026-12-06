@@ -17,14 +17,13 @@
 //! `sherpa::redecode`): every 300 ms of fed audio the ROLLING ≤15 s scratch
 //! window (drop-oldest, spanning sentence boundaries) is snapshotted and
 //! re-decoded OFF the feed path on a fresh stream with a 1.5 s tail pad
-//! ([`PASS_TAIL_PAD_SECONDS`]) so each pass decodes THROUGH the live edge —
-//! the pass cadence, not the encoder's internal chunking, then drives
-//! display cadence. The reading is applied at a later feed under the gates
-//! of `redecode::pass_decision` and fed to `protocol::revise_window`: the
-//! tentative is replaced authoritatively and committed words INSIDE the
-//! window (the revision horizon — the last ~15 s of fed audio, frozen
-//! beyond) may be rewritten under the hysteresis policy (see
-//! `sherpa::revise`).
+//! ([`PASS_TAIL_PAD_SECONDS`]) so each pass decodes THROUGH the live edge.
+//! The reading is applied at a later feed under the gates of
+//! `redecode::pass_decision` and fed to `protocol::revise_window` as a
+//! REVISER ONLY: the live stream owns the open segment (display cadence =
+//! model chunk cadence), while a pass may rewrite committed words INSIDE
+//! the window (the revision horizon — the last ~15 s of fed audio, frozen
+//! beyond) under the hysteresis policy (see `sherpa::revise`).
 //!
 //! Pass-serialization invariant: ONE session-lifetime pass thread processes
 //! jobs strictly sequentially, and the engine launches at most one pass per
@@ -360,8 +359,8 @@ impl SherpaEngine {
             }
         }
         // A re-decode pass mutates the protocol OUTSIDE poll's live-ingest
-        // path (it also retires the ingest cursor), so poll alone can miss
-        // it — synthesize the snapshot in that case.
+        // path (a committed revision never fires ingest/harvest), so poll
+        // alone can miss it — synthesize the snapshot in that case.
         let mut snapshot_opt = outcome.snapshot;
         if changed && snapshot_opt.is_none() {
             snapshot_opt = Some(self.protocol.snapshot());
@@ -465,10 +464,12 @@ impl SherpaEngine {
             outcome,
             crate::logging::mono_ms()
         );
-        // The key stall signal: the pass replaced the open half but the
-        // synthesized snapshot equals what was already emitted. Six of
-        // these in a row followed by a jump ⇒ the pass decode output
-        // stalled; growth here without a matching emit ⇒ the emit gating.
+        // The pre-fix stall signal (kept as a post-fix regression alarm):
+        // the pass changed the protocol but the synthesized snapshot equals
+        // what was already emitted. With live-primary passes a NoChange
+        // pass never reaches this line (changed=false); any sustained run
+        // of these after the fix points at live-ingest suppression or emit
+        // gating.
         if changed
             && matches!(
                 &self.last_emitted,

@@ -1,25 +1,26 @@
-//! Window-scoped revision of committed words for the re-decode pass.
+//! Committed-word revision for the re-decode pass (live-stream-primary
+//! display).
 //!
-//! The re-decode pass reads a ≤15 s rolling audio window that spans
-//! sentence boundaries, so its reading describes BOTH the open segment
-//! (tentative) and previously committed words. [`StreamProtocol::
-//! revise_window`] replaces the open half within the reading's coverage
-//! (`[base, reach + tolerance]` — beyond-reach open words are retained
-//! for a later covering pass) and may additionally REWRITE committed
-//! words inside the window:
+//! Division of labor: the LIVE stream owns the open segment — `ingest()`
+//! folds new tokens as the decoder emits them, so display cadence is the
+//! model's chunk cadence. A re-decode pass reading is used EXCLUSIVELY for
+//! committed territory: [`StreamProtocol::revise_window`] aligns the
+//! reading against the committed words inside the ≤15 s window and may
+//! REWRITE them under the policy below. Open-segment words are never read
+//! or written by a pass — candidates classified as open (at/after the
+//! segment boundary `segment_offset_ms`) are dropped, never installed, so
+//! a pass can no longer suppress or reshape live growth:
 //!
-//! - Revisable set: committed words with `start_ms >= window_start_ms`
-//!   plus all open words; committed words before the window start are
-//!   frozen forever.
+//! - Revisable set: committed words with `start_ms >= window_start_ms`;
+//!   committed words before the window start are frozen forever.
 //! - Word identity is a normalized longest-common-prefix between the old
-//!   revisable tail and the candidates ([`normalize_word`] = lowercase +
+//!   committed tail and the candidates ([`normalize_word`] = lowercase +
 //!   trailing punctuation stripped); agreeing words keep their old text
 //!   and timings (minimal churn), the divergent tail takes candidate text
 //!   and timings.
 //! - Hysteresis ([`REVISION_STABLE_PASSES`]): a committed rewrite applies
 //!   only when the re-decode proposed the same COMMITTED REGION on two
-//!   consecutive passes (open-tail growth does not reset the streak), and
-//!   only when the region sits at least
+//!   consecutive passes, and only when the region sits at least
 //!   [`REVISION_LIVE_EDGE_GUARD_MS`] behind the fed audio (the live edge
 //!   is still settling). Deletions (the re-decode concludes a committed
 //!   word never existed) are silent — matching Telegram.
@@ -27,6 +28,10 @@
 //!   its garbled reading can prepend a bogus candidate. One alignment
 //!   retry skips `candidates[0]` when the boundary word straddles the
 //!   window front.
+//!
+//! Corrections of fresh (uncommitted) words are accepted as delayed: they
+//! land post-harvest via the committed revision path once the live stream
+//! has committed them (the Telegram model).
 
 use super::{SegmentResult, StreamProtocol, WordTiming};
 
@@ -41,23 +46,15 @@ pub const REVISION_STABLE_PASSES: usize = 2;
 /// wait until the divergent region is at least this old.
 pub const REVISION_LIVE_EDGE_GUARD_MS: u64 = 1_500;
 
-/// Added to the reading's last word start when deciding which live words
-/// sit beyond the pass's decode reach: the two clocks can disagree
-/// slightly for the same word, and the cut must err toward replacement so
-/// a word the pass emitted is never retained as a duplicate.
-const REVISION_REACH_TOLERANCE_MS: u64 = 250;
-
 /// Outcome of one re-decode pass fed to the protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviseOutcome {
-    /// Malformed or empty reading: nothing was touched.
+    /// Malformed/empty reading, no revisable committed word, an agreeing
+    /// reading, or a deferred proposal: nothing was touched. The live
+    /// stream owns the open segment, so a pass that does not revise
+    /// committed words changes nothing at all.
     NoChange,
-    /// Only the open half changed (reach-bounded replace — see
-    /// [`StreamProtocol::revise_window`]); committed words are exactly as
-    /// before.
-    TentativeReplaced,
-    /// The committed prefix was rewritten inside the revisable window
-    /// (and the tentative half replaced as well).
+    /// The committed prefix was rewritten inside the revisable window.
     CommittedRevised,
 }
 
@@ -167,27 +164,19 @@ fn longest_agreement(
         .count()
 }
 
-/// The open-word replacement zone for one pass reading: starts are sorted
-/// (existing invariant); the zone `open[head..tail]` is replaced by the
-/// reading while `open[..head]` and `open[tail..]` are RETAINED.
-fn open_replacement_zone(open: &[WordTiming], base: u64, reach_limit: u64) -> (usize, usize) {
-    let head = open.partition_point(|word| word.start_ms < base);
-    let tail = open.partition_point(|word| word.start_ms <= reach_limit);
-    (head, tail.max(head))
-}
-
 impl StreamProtocol {
     /// Fold one re-decode pass reading into the protocol state.
     ///
     /// The window starts at `window_start_ms` (absolute ms of the buffered
     /// window's first sample). Committed words before the window start are
-    /// frozen; committed words inside it plus all open words form the
-    /// revisable tail that the candidates are aligned against. The open
-    /// half is replaced within the reading's coverage on every well-formed
-    /// pass (beyond-reach open words are retained); a committed rewrite
-    /// additionally requires the hysteresis policy above.
-    /// [`ReviseOutcome::NoChange`] is returned only for malformed or empty
-    /// readings (nothing was touched).
+    /// frozen; the committed words inside it are the ONLY thing a pass can
+    /// revise — the open segment belongs to the live stream and is never
+    /// read or written here (live-stream-primary display; see the module
+    /// docs). A committed rewrite additionally requires the hysteresis
+    /// policy above.
+    /// [`ReviseOutcome::NoChange`] is returned whenever nothing was
+    /// touched (malformed/empty reading, no revisable committed word, an
+    /// agreeing reading, or a deferred proposal).
     pub fn revise_window(
         &mut self,
         segment: &SegmentResult,
@@ -200,9 +189,8 @@ impl StreamProtocol {
             .partition_point(|word| word.start_ms < window_start_ms);
 
         // Candidate base floor: the last FROZEN word's start (all committed
-        // words when none are revisable — byte-identical to the
-        // `replace_tentative` clamp), so candidate times can never cross
-        // into frozen territory.
+        // words when none are revisable), so candidate times can never
+        // cross into frozen territory.
         let frozen_floor = if first_revisable > 0 {
             self.committed_words[first_revisable - 1].start_ms
         } else {
@@ -214,103 +202,38 @@ impl StreamProtocol {
             return ReviseOutcome::NoChange;
         };
         if candidates.is_empty() {
-            // An empty reading must not wipe the tentative (a window of
-            // silence must not erase live words or retire the ingest).
+            // An empty reading must not wipe anything (a window of silence
+            // must not erase live words).
             return ReviseOutcome::NoChange;
         }
 
         if first_revisable == self.committed_words.len() {
-            return self.replace_tentative_only(candidates, base);
+            // No committed word is revisable (session start until the
+            // first harvest): the live stream owns everything a pass
+            // could see. Passes do nothing here — correct Telegram
+            // behavior; the display grows at the model's chunk cadence.
+            return ReviseOutcome::NoChange;
         }
-        self.revise_with_committed(candidates, first_revisable, window_start_ms, base)
-    }
-
-    /// Subsumption path: no committed word is revisable. The reading
-    /// replaces open words within `[base, reach + tolerance]`; beyond it
-    /// open words are retained for a later, longer covering pass.
-    fn replace_tentative_only(&mut self, words: Vec<WordTiming>, base: u64) -> ReviseOutcome {
-        let reach_limit = words
-            .last()
-            .map_or(0, |word| word.start_ms)
-            .saturating_add(REVISION_REACH_TOLERANCE_MS);
-        let (head, tail) = open_replacement_zone(&self.open_words, base, reach_limit);
-        // Reading length in the spliced vec (consumed by the extend
-        // below): the reading→retained-tail junction sits at
-        // `head + reading_len`, which only coincides with the pre-splice
-        // zone edge `tail` when the reading's word count matches the
-        // replaced zone width.
-        let reading_len = words.len();
-        let old = std::mem::take(&mut self.open_words);
-        let mut open: Vec<WordTiming> = old[..head].to_vec();
-        open.extend(words);
-        open.extend(old[tail..].iter().cloned());
-        // Bridge the two splice junctions (retained head → reading at
-        // `head`, reading → retained tail at `head + reading_len`) so a
-        // retained word never keeps a dangling `None` end across the
-        // splice (ends are derived data).
-        for junction in [head, head + reading_len] {
-            if junction == 0 || junction >= open.len() {
-                continue;
-            }
-            let right_start = open[junction].start_ms;
-            let left = &mut open[junction - 1];
-            if left.end_ms.is_none() {
-                left.end_ms = Some(right_start);
-            }
-        }
-        // Covers the retained tail as well as the reading's own words.
-        if let Some(last) = open.last() {
-            self.last_word_ms = self.last_word_ms.max(last.start_ms);
-        }
-        self.open_words = open;
-        // Retire the live ingest cursor for this segment: further
-        // live-segment readings must not fold on top of the pass's words.
-        // Total retirement stays with beyond-reach retention: the live
-        // cumulative hypothesis is not append-only (sherpa can rescore or
-        // rewrite already-ingested words), retention already preserves
-        // those words, and pass cadence drives display freshness.
-        self.tokens_consumed = usize::MAX;
-        // The pass owns the open segment's words, so a live-ingest
-        // pending marker is meaningless.
-        self.pending_word_start_ms = None;
-        ReviseOutcome::TentativeReplaced
+        self.revise_committed(candidates, first_revisable, window_start_ms)
     }
 
     /// Revision path: at least one committed word is inside the window, so
-    /// the candidates align against committed-tail + the open words within
-    /// the reading's coverage, and may rewrite the committed part under
-    /// the policy. The hysteresis streak (gate c below) compares the
-    /// proposed COMMITTED region only — the open tail is not part of the
-    /// proposal identity.
-    fn revise_with_committed(
+    /// the candidates align against the COMMITTED window words. Open words
+    /// are never part of the comparison: candidates classified as open
+    /// (at/after the segment boundary `segment_offset_ms`) are DROPPED —
+    /// the live ingest already displays its own reading of that audio, and
+    /// folding a second copy would double-count. The hysteresis streak
+    /// (gate c below) compares the proposed COMMITTED region only.
+    fn revise_committed(
         &mut self,
         candidates: Vec<WordTiming>,
         first_revisable: usize,
         window_start_ms: u64,
-        base: u64,
     ) -> ReviseOutcome {
-        // Reach-bounded replacement on the RAW candidates: the last
-        // word's start (pre-merge) is the honest "pass decoded through
-        // here" signal. Open words beyond it are retained and flank the
-        // install below; a later covering pass replaces them.
-        let reach_limit = candidates
-            .last()
-            .map_or(0, |word| word.start_ms)
-            .saturating_add(REVISION_REACH_TOLERANCE_MS);
-        let (head, tail) = open_replacement_zone(&self.open_words, base, reach_limit);
-        let open_words = std::mem::take(&mut self.open_words);
-        let retained_head: Vec<WordTiming> = open_words[..head].to_vec();
-        let replace_zone = &open_words[head..tail];
-        let retained_tail: Vec<WordTiming> = open_words[tail..].to_vec();
-
-        // The old revisable tail (committed window words, then the
-        // trimmed open replace zone) the candidates are aligned against.
-        let tail_committed_count = self.committed_words.len() - first_revisable;
-        let old_tail: Vec<WordTiming> = self.committed_words[first_revisable..]
-            .iter()
-            .chain(replace_zone.iter())
-            .cloned()
-            .collect();
+        // The old committed tail (committed window words ONLY) the
+        // candidates are aligned against.
+        let old_tail: Vec<WordTiming> = self.committed_words[first_revisable..].to_vec();
+        let tail_committed_count = old_tail.len();
 
         // Alignment, with the one straddler retry: when the window's
         // leading edge clips a frozen word, its garbled reading can be a
@@ -327,25 +250,31 @@ impl StreamProtocol {
             }
         }
 
-        // Construct the merged new tail (kept agreements + candidate words
-        // for the divergent tail) with per-word committed classification,
-        // but do not install it yet.
+        // Construct the proposed committed tail (kept agreements +
+        // committed-classified candidate words) but do not install it yet.
         let divergent_candidates = &candidates[candidate_skip + agreement..];
         let divergent_old_count = old_tail.len() - agreement;
         let mut new_tail: Vec<WordTiming> = old_tail[..agreement].to_vec();
         let mut new_tail_committed_count = agreement.min(tail_committed_count);
         for (offset, candidate) in divergent_candidates.iter().enumerate() {
-            let old_position = agreement + offset;
             let is_committed = if offset < divergent_old_count {
-                // Replaces the old tail word at this position: inherits its
-                // region (committed tail vs open words).
-                old_position < tail_committed_count
+                // Replaces the old committed word at this position:
+                // committed by inheritance (the live stream will never
+                // re-emit it — its hypothesis was reset at the harvest
+                // that committed it).
+                true
             } else {
-                // Addition beyond the old tail: the segment boundary is the
-                // anchor (committed content predates the open segment).
+                // Addition beyond the old tail: the segment boundary is
+                // the anchor (committed content predates the open
+                // segment). An open-classified addition is DROPPED: it
+                // describes audio the live stream owns and is already
+                // displaying (or will display at its own cadence).
                 candidate.start_ms < self.segment_offset_ms
             };
-            if is_committed && new_tail_committed_count == new_tail.len() {
+            if !is_committed {
+                continue;
+            }
+            if new_tail_committed_count == new_tail.len() {
                 new_tail_committed_count += 1;
             }
             let prev_start = new_tail.last().map(|word| word.start_ms);
@@ -389,11 +318,12 @@ impl StreamProtocol {
 
         // Policy gate (c): the same COMMITTED-REGION proposal was made on
         // the previous pass too. The streak measures the committed region's
-        // stability — `new_tail[..new_tail_committed_count]`, computed
-        // AFTER the merge — never the whole reading: with the 1.5 s pass
-        // pad every pass's open tail grows into fresh live audio, and a
-        // whole-window comparison would pin the streak at 1 and starve
-        // mid-speech committed corrections.
+        // stability — `new_tail[..new_tail_committed_count]` — never the
+        // whole reading: open-classified candidates are dropped before this
+        // point, so fresh live audio can enter the proposal only as a
+        // boundary-adjacent misclassification, which cannot accumulate the
+        // way the old open-half install did (the committed region
+        // stabilizes across passes once the audio settles).
         let stable = {
             let committed_texts: Vec<String> = new_tail[..new_tail_committed_count]
                 .iter()
@@ -416,40 +346,29 @@ impl StreamProtocol {
         };
 
         let applied = committed_changed && stable && live_edge_ok;
-        let open_half = new_tail.split_off(new_tail_committed_count);
         if applied {
             self.committed_words.truncate(first_revisable);
             self.committed_words.extend(new_tail);
             self.pending_candidates = None;
+            // The committed tail changed, so the derived ends across
+            // [last frozen word → committed tail → open words] must be
+            // rebuilt (text and start semantics are set above).
+            self.rebuild_tail_ends(first_revisable);
+            let all_max = self
+                .committed_words
+                .iter()
+                .chain(self.open_words.iter())
+                .map(|word| word.start_ms)
+                .max()
+                .unwrap_or(0);
+            self.last_word_ms = self.last_word_ms.max(all_max);
+            return ReviseOutcome::CommittedRevised;
         }
-        // Deferred or applied, the open half carries the pass's words;
-        // the retained beyond-reach words flank it (retained_head is
-        // always empty in practice — the open segment starts at/after the
-        // window base — handled uniformly, no assert).
-        let mut open = retained_head;
-        open.extend(open_half);
-        open.extend(retained_tail);
-        self.open_words = open;
-        self.tokens_consumed = usize::MAX;
-        // The pass owns the open segment's words, so a live-ingest
-        // pending marker is meaningless.
-        self.pending_word_start_ms = None;
-        self.rebuild_tail_ends(first_revisable);
-
-        let all_max = self
-            .committed_words
-            .iter()
-            .chain(self.open_words.iter())
-            .map(|word| word.start_ms)
-            .max()
-            .unwrap_or(0);
-        self.last_word_ms = self.last_word_ms.max(all_max);
-
-        if applied {
-            ReviseOutcome::CommittedRevised
-        } else {
-            ReviseOutcome::TentativeReplaced
-        }
+        // Deferred (or unchanged) proposal: NOTHING is touched. The open
+        // half stays exactly as the live stream built it and the ingest
+        // cursor keeps counting — a pass can no longer hold back live
+        // growth until the next harvest (the stall this module once had).
+        ReviseOutcome::NoChange
     }
 
     /// Whether the window's leading edge cuts through a frozen word's
@@ -500,5 +419,5 @@ impl StreamProtocol {
 mod tests {
     include!("revise_tests.rs");
     include!("revise_policy_tests.rs");
-    include!("revise_reach_tests.rs");
+    include!("revise_live_primary_tests.rs");
 }

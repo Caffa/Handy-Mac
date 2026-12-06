@@ -13,7 +13,7 @@ fn wrong_committed_word_rewrites_on_second_agreeing_pass() {
     // Pass 1: the proposal is only remembered.
     assert_eq!(
         protocol.revise_window(&correction, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(protocol.snapshot().committed, "stedy");
 
@@ -35,14 +35,14 @@ fn single_disagreement_is_pending_only() {
     let mut protocol = committed_misspelling();
     assert_eq!(
         protocol.revise_window(&seg(&["▁steady"], &[0.1]), 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     // Committed is untouched after one pass; a fresh proposal never lands
     // on its first appearance.
     assert_eq!(protocol.snapshot().committed, "stedy");
     assert_eq!(
         protocol.revise_window(&seg(&["▁firm"], &[0.1]), 0),
-        ReviseOutcome::TentativeReplaced,
+        ReviseOutcome::NoChange,
         "a different proposal restarts the hysteresis"
     );
     assert_eq!(protocol.snapshot().committed, "stedy");
@@ -61,7 +61,7 @@ fn alternating_candidates_never_apply() {
     for proposal in &proposals {
         assert_eq!(
             protocol.revise_window(proposal, 0),
-            ReviseOutcome::TentativeReplaced
+            ReviseOutcome::NoChange
         );
         assert_eq!(protocol.snapshot().committed, "stedy");
     }
@@ -92,13 +92,13 @@ fn live_edge_guard_defers_young_divergence() {
     let proposal = seg(&["▁fixed"], &[0.2]);
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     // Second agreeing pass while the word is only 800 ms behind the live
     // edge: deferred.
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(protocol.snapshot().committed, "miss");
 
@@ -126,14 +126,21 @@ fn straddler_realigns_by_skipping_first_candidate() {
     assert_eq!(protocol.snapshot().committed, "hello world");
 
     // window_start 200 ms: hello (100..300) is frozen and straddles the
-    // front; world (300) is revisable. The garble is skipped once and the
-    // tail agrees on the corrected reading.
+    // front; world (300) is revisable. The garble is skipped once, so the
+    // committed-region proposal is ["world"] — which agrees with committed
+    // and never forms a change. Without the skip the proposal would be
+    // ["lo", "world"] and two agreeing passes would plant the garble in
+    // committed (a CommittedRevised outcome here fails the test).
     let garbled = seg(&["▁lo", "▁world"], &[0.0, 0.2]);
-    let outcome = protocol.revise_window(&garbled, 200);
     assert_eq!(
-        outcome,
-        ReviseOutcome::TentativeReplaced,
+        protocol.revise_window(&garbled, 200),
+        ReviseOutcome::NoChange,
         "the tail agrees after skipping the garbled candidate"
+    );
+    assert_eq!(
+        protocol.revise_window(&garbled, 200),
+        ReviseOutcome::NoChange,
+        "the garble must not enter committed even after hysteresis"
     );
     let snapshot = protocol.snapshot();
     assert_eq!(
@@ -164,18 +171,17 @@ fn monotonic_starts_and_end_rebuild_across_revised_boundary() {
     );
 
     // Window 200 ms: hello frozen; [world(committed), again(open)]
-    // revisable. The proposal rewrites "world" → "now" (committed part)
-    // and reapplies the open part; the frozen word stays untouched and the
-    // ends are rebuilt across the revised boundary. "again" is re-timed to
-    // 200 + 1460 = 1660 ms — agreeing with the live clock (1360 + 300) —
-    // because the reach-bounded install only replaces open words INSIDE
-    // the reading's coverage: the old artificial cross-clock disagreement
-    // (800 ms) would now sit beyond the reading's reach and be retained.
+    // revisable territory. The proposal rewrites "world" → "now" (committed
+    // part); "again" is an OPEN-classified candidate (1660 ms ≥ segment
+    // offset 1360) and is DROPPED — the live stream owns that word, and its
+    // live-clock time (1360 + 300 = 1660) is exactly what the old pass
+    // install would have re-timed it to. The frozen word stays untouched
+    // and the ends are rebuilt across the revised boundary.
     protocol.on_audio(16_000 * 2);
     let proposal = seg(&["▁now", "▁again"], &[0.4, 1.46]);
     assert_eq!(
         protocol.revise_window(&proposal, 200),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 200),
@@ -208,7 +214,7 @@ fn following_words_keep_coherent_timings_after_revision() {
     let proposal = seg(&["▁alpha", "▁borvo", "▁charlie"], &[0.1, 0.3, 0.5]);
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 0),
@@ -235,7 +241,7 @@ fn revision_harvest_second_revision_across_sentence_boundary() {
     let correction = seg(&["▁steady"], &[0.1]);
     assert_eq!(
         protocol.revise_window(&correction, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&correction, 0),
@@ -243,15 +249,11 @@ fn revision_harvest_second_revision_across_sentence_boundary() {
     );
     assert_eq!(protocol.snapshot().committed, "steady");
 
-    // Next sentence: the next reading pass rewrites the open half with the
-    // authoritative reading (live ingest stays retired), then the endpoint
-    // commits it; the window still contains the first sentence.
+    // Next sentence: the LIVE stream ingests and displays it, and the
+    // endpoint commits it (passes no longer install open halves); the
+    // window still contains the first sentence.
     protocol.on_audio(16_000 / 2);
-    let reading = seg(&["▁steady", "▁more"], &[0.1, 1.56]);
-    assert_eq!(
-        protocol.revise_window(&reading, 0),
-        ReviseOutcome::TentativeReplaced
-    );
+    protocol.ingest(Some(&seg(&["▁more"], &[0.2])));
     protocol.harvest();
     protocol.on_audio(16_000 * 2);
     let snapshot = protocol.snapshot();
@@ -263,7 +265,7 @@ fn revision_harvest_second_revision_across_sentence_boundary() {
     let proposal = seg(&["▁steadier", "▁moor"], &[0.1, 2.2]);
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 0),
@@ -282,7 +284,7 @@ fn harvest_clears_pending_revision_state() {
     // One pass stores the pending proposal.
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     // A harvest drops it: even the same reading next needs two passes.
     protocol.harvest();
@@ -290,7 +292,7 @@ fn harvest_clears_pending_revision_state() {
 
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced,
+        ReviseOutcome::NoChange,
         "pending state was cleared by the harvest"
     );
     assert_eq!(protocol.snapshot().committed, "stedy");
@@ -316,7 +318,7 @@ fn revision_updates_last_word_ms_for_rebase() {
     let proposal = seg(&["▁started"], &[1.8]);
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 0),
@@ -339,18 +341,20 @@ fn revision_updates_last_word_ms_for_rebase() {
 
 #[test]
 fn open_tail_growth_does_not_reset_revision_hysteresis() {
-    // With the 1.5 s pass pad every pass's open tail grows into freshly
-    // fed audio; the hysteresis streak must measure the COMMITTED
-    // region's stability, so a longer open tail on the second pass must
-    // not reset it. Pre-fix (whole-window comparison) pass B landed as
-    // TentativeReplaced — the correction starved forever mid-speech.
+    // Open-classified candidates ("and"@1800, "more"@2200 — both ≥ segment
+    // offset 1360) are dropped before the proposal is formed, so the
+    // hysteresis streak measures the COMMITTED region's stability only: a
+    // longer open tail on the second pass must not reset it. This is the
+    // regression test for the mid-speech starvation the pre-fix design
+    // suffered (every pass re-proposed a GROWING region, pinning the
+    // streak at 1 until the next harvest).
     let mut protocol = committed_misspelling();
     // Pass A: the committed correction plus a SHORT open tail ("and" at
     // 1800 ms is inside the open segment: ≥ offset 1360 ms).
     let pass_a = seg(&["▁steady", "▁and"], &[0.1, 1.8]);
     assert_eq!(
         protocol.revise_window(&pass_a, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(protocol.snapshot().committed, "stedy");
     // Feed advances between passes (mirrors the real ~300 ms pass
@@ -366,7 +370,9 @@ fn open_tail_growth_does_not_reset_revision_hysteresis() {
     );
     let snapshot = protocol.snapshot();
     assert_eq!(snapshot.committed, "steady");
-    assert_eq!(snapshot.tentative, "and more");
+    // The pass's tail words were open-classified and dropped — the open
+    // segment belongs to the live stream (nothing ingested here).
+    assert_eq!(snapshot.tentative, "");
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);
 }
@@ -380,12 +386,12 @@ fn committed_region_change_still_resets_hysteresis() {
     let pass_a = seg(&["▁steady", "▁and"], &[0.1, 1.8]);
     assert_eq!(
         protocol.revise_window(&pass_a, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     let pass_b = seg(&["▁sturdy", "▁and"], &[0.1, 1.8]);
     assert_eq!(
         protocol.revise_window(&pass_b, 0),
-        ReviseOutcome::TentativeReplaced,
+        ReviseOutcome::NoChange,
         "a changed committed region restarts the streak"
     );
     assert_eq!(protocol.snapshot().committed, "stedy");
@@ -402,7 +408,7 @@ fn deletion_of_committed_word_is_silent_after_hysteresis() {
     let proposal = seg(&["▁real"], &[0.4]);
     assert_eq!(
         protocol.revise_window(&proposal, 0),
-        ReviseOutcome::TentativeReplaced
+        ReviseOutcome::NoChange
     );
     assert_eq!(
         protocol.revise_window(&proposal, 0),
