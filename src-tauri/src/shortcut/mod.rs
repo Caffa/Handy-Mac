@@ -1898,6 +1898,10 @@ pub fn change_live_captions_model_setting(app: AppHandle, model_id: String) -> R
     if let Some(rm) =
         app.try_state::<std::sync::Arc<crate::managers::audio::AudioRecordingManager>>()
     {
+        // Sync the runtime gate with the new setting BEFORE recreating: the
+        // batch-fallback gate reads `router_attached` on every frame, and a
+        // stale flag used to block all batch captions until an app restart.
+        rm.set_router_attached(!model_id.is_empty());
         if let Err(e) = rm.recreate_recorder() {
             warn!(
                 "Failed to recreate recorder after live captions model change: {}",

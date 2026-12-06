@@ -709,8 +709,6 @@ pub struct AudioRecordingManager {
     /// Accumulated post-VAD slices of the current capture session, drained by
     /// the batch live-captions callback.
     batch_buffer: Arc<Mutex<Vec<f32>>>,
-    /// Whether a dedicated live-captions model's StreamRouter is attached.
-    router_attached: bool,
     /// Spectrum levels for the overlay.
     on_levels: LevelCallback,
     /// VAD-passed frames for the batch live-captions fallback.
@@ -1064,7 +1062,7 @@ impl AudioRecordingManager {
                 if !capture.streaming_enabled.load(Ordering::Acquire) {
                     return;
                 }
-                if capture.router_attached {
+                if capture.router_attached.load(Ordering::Acquire) {
                     // A dedicated model's router handles streaming; the batch
                     // fallback would double-transcribe.
                     return;
@@ -1234,7 +1232,6 @@ impl AudioRecordingManager {
             selected_channel: Arc::new(Mutex::new(settings.selected_channel)),
             capture: Arc::clone(&capture),
             batch_buffer,
-            router_attached,
             on_levels,
             on_audio,
             is_open: Arc::new(Mutex::new(false)),
@@ -2292,8 +2289,8 @@ impl AudioRecordingManager {
             return false;
         }
         let pre_buffer = self.capture.pre_buffer_max_samples > 0;
-        let batch_captions =
-            self.capture.streaming_enabled.load(Ordering::Acquire) && !self.router_attached;
+        let batch_captions = self.capture.streaming_enabled.load(Ordering::Acquire)
+            && !self.capture.router_attached.load(Ordering::Acquire);
         pre_buffer || batch_captions
     }
 
@@ -2375,7 +2372,8 @@ impl AudioRecordingManager {
                     "Standing capture started in {:?} (pre_buffer={}ms, batch_captions={})",
                     start.elapsed(),
                     self.capture.pre_buffer_max_samples / 16,
-                    self.capture.streaming_enabled.load(Ordering::Acquire) && !self.router_attached
+                    self.capture.streaming_enabled.load(Ordering::Acquire)
+                        && !self.capture.router_attached.load(Ordering::Acquire)
                 );
             }
             Err(StartError { error, sink }) => {
@@ -3673,6 +3671,25 @@ impl AudioRecordingManager {
         // The standing capture exists for batch captions when idle; re-evaluate.
         self.refresh_standing_capture();
         Ok(())
+    }
+
+    /// Runtime toggle for the dedicated live-captions model's stream router
+    /// (Strategy pattern, mirrors `set_streaming_enabled`). When attached, the
+    /// router consumes raw frames and the batch fallback stays off; when
+    /// detached, the interval batch fallback owns the caption path. Keeps the
+    /// gate flag in sync with `live_captions_model` setting changes so a model
+    /// switch takes effect without an app restart.
+    pub fn set_router_attached(&self, attached: bool) {
+        self.capture
+            .router_attached
+            .store(attached, Ordering::Release);
+        info!(
+            "[Live Captions] Dedicated-model stream router {}",
+            if attached { "attached" } else { "detached" }
+        );
+        // The standing capture exists for batch captions when idle; with the
+        // router detached a standing capture must appear (and vice versa).
+        self.refresh_standing_capture();
     }
 
     /// Diagnostic snapshot of the microphone stream.

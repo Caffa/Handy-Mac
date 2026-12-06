@@ -127,7 +127,9 @@ pub struct CaptureControl {
     pub pre_buffer_max_samples: usize,
     /// True when a dedicated live-captions model's `StreamRouter` consumes the
     /// raw frames; the interval batch fallback stays off while the router runs.
-    pub router_attached: bool,
+    /// Runtime-settable: flipping it re-evaluates the caption path without
+    /// recreating the stream (the manager syncs it from the settings change).
+    pub router_attached: AtomicBool,
     /// VAD-processed samples of the current recording (the old `out_buf`).
     /// Drained by `CaptureSink::finish`.
     pub processed: Mutex<Vec<f32>>,
@@ -192,7 +194,7 @@ impl CaptureControl {
             policy: Mutex::new(VadPolicy::Offline),
             pre_buffer: Mutex::new(VecDeque::with_capacity(pre_buffer_max_samples)),
             pre_buffer_max_samples,
-            router_attached,
+            router_attached: AtomicBool::new(router_attached),
             processed: Mutex::new(Vec::new()),
             last_chunk_ms: AtomicU64::new(0),
             max_level: AtomicU32::new(0),
@@ -593,8 +595,8 @@ impl Sink for CaptureSink {
                     buf.pop_front();
                 }
             }
-            let batch_live =
-                control.streaming_enabled.load(Ordering::Acquire) && !control.router_attached;
+            let batch_live = control.streaming_enabled.load(Ordering::Acquire)
+                && !control.router_attached.load(Ordering::Acquire);
             if !batch_live {
                 return;
             }
