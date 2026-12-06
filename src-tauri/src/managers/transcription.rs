@@ -3539,6 +3539,92 @@ mod tests {
         expect_empty(&rx);
     }
 
+    /// Concurrency regression for the replay-ordering invariant: a fast-path
+    /// feed that observes `open == true` must never land between — or ahead
+    /// of — the replayed parked frames. Thread A opens the route; thread B
+    /// spins until it sees the route open, then feeds immediately (the
+    /// earliest a fast-path feed can race the replay). Under the current
+    /// implementation `open()` holds the `tx` slot while replaying, so B's
+    /// feed blocks on that mutex and lands after every replayed frame. Under
+    /// a flip-before-drain mutation, B's early sends would either hit a
+    /// `None` slot and vanish (the drain below comes up short) or interleave
+    /// ahead of the parked chunks (the order assertions fail).
+    #[test]
+    fn stream_router_concurrent_fast_path_never_interleaves_replay() {
+        let router = Arc::new(StreamRouter::new());
+        const PARKED: usize = 8;
+        const LATE: usize = 4;
+
+        // Distinguishable parked chunks: chunk i carries the value i.
+        for i in 0..PARKED {
+            router.feed(&[i as f32; 4]);
+        }
+        assert!(!router.is_open());
+
+        let opener = {
+            let router = Arc::clone(&router);
+            thread::spawn(move || router.open())
+        };
+        let feeder = {
+            let router = Arc::clone(&router);
+            thread::spawn(move || {
+                // CI-friendly spin: yield-poll until the route is visibly
+                // open, bounded so a regression fails fast instead of
+                // hanging the suite.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !router.is_open() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "router never opened within 5s; the opener thread stalled"
+                    );
+                    thread::yield_now();
+                }
+                for i in 0..LATE {
+                    router.feed(&[(100 + i) as f32; 4]);
+                }
+            })
+        };
+
+        let rx = opener.join().expect("opener thread panicked");
+        feeder.join().expect("feeder thread panicked");
+
+        // Drain exactly PARKED + LATE Feed commands, bounded so a missing
+        // send fails fast instead of hanging CI.
+        let mut received: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..PARKED + LATE {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(StreamCmd::Feed(pcm)) => received.push(pcm),
+                Ok(_) => panic!("expected a Feed command, got finalize/cancel"),
+                Err(e) => panic!(
+                    "expected {} Feed commands, channel ended early after {}: {e}",
+                    PARKED + LATE,
+                    received.len()
+                ),
+            }
+        }
+        expect_empty(&rx);
+
+        // (1) Every parked chunk replays first, in FIFO feed order.
+        for (i, pcm) in received[..PARKED].iter().enumerate() {
+            assert_eq!(
+                pcm,
+                &vec![i as f32; 4],
+                "parked chunk {i} out of order: replayed frames must lead, FIFO"
+            );
+        }
+        // (2) Every fast-path chunk lands strictly after ALL parked chunks.
+        for (i, pcm) in received[PARKED..].iter().enumerate() {
+            assert_eq!(
+                pcm,
+                &vec![(100 + i) as f32; 4],
+                "fast-path chunk {i} out of order: it must follow every parked chunk"
+            );
+        }
+        // (3) Total is exact: nothing vanished into a None slot (the drain
+        // loop above would have failed early) and nothing extra appeared
+        // (expect_empty).
+    }
+
     #[test]
     fn resolve_stream_model_id_all_branches() {
         use StreamModelResolution::{Batch, RetryLoad, Stream};
