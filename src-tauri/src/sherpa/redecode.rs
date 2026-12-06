@@ -5,6 +5,11 @@
 //! channel; the engine applies them at the next feed under
 //! [`pass_decision`]'s gates (monotonic, freshness, harvest).
 //!
+//! Each pass decodes the window plus `engine::PASS_TAIL_PAD_SECONDS`
+//! (1.5 s) of tail silence so the reading reaches the live edge at every
+//! encoder block alignment — the ~300 ms pass cadence, not the model's
+//! internal encoder chunking, drives display cadence.
+//!
 //! Thread-safety invariant: `StreamProtocol` is ONLY touched on the feed
 //! caller's thread. The pass thread produces a raw [`SegmentResult`] and
 //! never sees protocol state; a snapshot is a plain `Vec<f32>` clone at
@@ -23,7 +28,7 @@ use std::time::Instant;
 use log::debug;
 use sherpa_onnx::OnlineRecognizer;
 
-use super::engine::{REDECODE_INTERVAL_MS, SAMPLE_RATE, TAIL_PAD_SECONDS};
+use super::engine::{PASS_TAIL_PAD_SECONDS, REDECODE_INTERVAL_MS, SAMPLE_RATE};
 use super::protocol::SegmentResult;
 
 /// Freshness tolerance for a completed pass: how far the window's end may
@@ -131,10 +136,13 @@ impl RedecodeRunner {
                     let started = Instant::now();
                     let stream = recognizer.create_stream();
                     stream.accept_waveform(SAMPLE_RATE as i32, &job.window);
-                    // Tail padding before `input_finished()` — without
-                    // ≥0.3 s the trailing words of the window are lost
-                    // (spike-verified; same reason finalize pads).
-                    let pad = vec![0.0f32; (SAMPLE_RATE as f32 * TAIL_PAD_SECONDS) as usize];
+                    // Tail padding before `input_finished()`: 1.5 s so the
+                    // decode reaches the live edge at every block
+                    // alignment (see `engine::PASS_TAIL_PAD_SECONDS`) — a
+                    // pad shorter than the encoder chunk (T) leaves the
+                    // trailing words to the encoder's 1.28 s chunk
+                    // boundaries and re-quantizes display cadence.
+                    let pad = vec![0.0f32; (SAMPLE_RATE as f32 * PASS_TAIL_PAD_SECONDS) as usize];
                     stream.accept_waveform(SAMPLE_RATE as i32, &pad);
                     stream.input_finished();
                     while recognizer.is_ready(&stream) {

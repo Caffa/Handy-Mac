@@ -16,9 +16,11 @@
 //! M3 re-decode pass (implemented in [`SherpaEngine::feed`] +
 //! `sherpa::redecode`): every 300 ms of fed audio the ROLLING ≤15 s scratch
 //! window (drop-oldest, spanning sentence boundaries) is snapshotted and
-//! re-decoded OFF the feed path on a fresh stream with 0.5 s tail padding;
-//! its reading is applied at a later feed under the gates of
-//! `redecode::pass_decision` and fed to `protocol::revise_window`: the
+//! re-decoded OFF the feed path on a fresh stream with a 1.5 s tail pad
+//! ([`PASS_TAIL_PAD_SECONDS`]) so each pass decodes THROUGH the live edge —
+//! the pass cadence, not the encoder's internal chunking, then drives
+//! display cadence. The reading is applied at a later feed under the gates
+//! of `redecode::pass_decision` and fed to `protocol::revise_window`: the
 //! tentative is replaced authoritatively and committed words INSIDE the
 //! window (the revision horizon — the last ~15 s of fed audio, frozen
 //! beyond) may be rewritten under the hysteresis policy (see
@@ -66,6 +68,22 @@ const SHERPA_NUM_THREADS: i32 = 4;
 /// flush. Without ≥0.3 s the trailing words are lost (verified empirically,
 /// research doc §2.5); the C++ CLI pads 0.8 s. 0.5 s is mid-window.
 pub(crate) const TAIL_PAD_SECONDS: f32 = 0.5;
+
+/// Tail padding (seconds of silence) appended to every re-decode pass's
+/// window before `input_finished()` — the finalize pad
+/// ([`TAIL_PAD_SECONDS`]) is separate and stays 0.5 s. A pass can only
+/// decode through the live edge while one more encoder chunk still fits
+/// past the last full decode block: the transducer fires a decode while
+/// `frames_ready > last_block_start + ChunkSize`, and at the worst
+/// mod-128 block alignment that requires the pad to exceed the full
+/// encoder chunk (Kroko T = 141 frames ≈ 1410 ms @ 10 ms/frame) plus the
+/// feature-window margin. The old 0.5 s pad satisfied that for only ~29%
+/// of alignments, so most pass readings still ended at the live decoder's
+/// last chunk — display cadence stayed quantized to the encoder's
+/// 1.28 s steps (display only advanced when the LIVE decode fired).
+/// 1.5 s covers every alignment, so the ~300 ms pass cadence drives
+/// display cadence instead.
+pub(crate) const PASS_TAIL_PAD_SECONDS: f32 = 1.5;
 
 /// Minimum audio (samples) between two emitted snapshots when only the
 /// tentative text changed. Committed changes bypass the throttle. ~100 ms
@@ -403,9 +421,10 @@ impl SherpaEngine {
     /// (`redecode::RedecodeRunner`) and applies its result at a later
     /// feed; this in-feed variant remains for the case where the pass
     /// thread is unavailable (spawn refused) so re-decodes still happen.
-    /// The pass feeds the window plus [`TAIL_PAD_SECONDS`] of silence
-    /// before `input_finished()` — without ≥0.3 s of tail padding the
-    /// final words are lost (spike-verified; same reason finalize pads).
+    /// The pass feeds the window plus [`PASS_TAIL_PAD_SECONDS`] of silence
+    /// before `input_finished()` so the decode reaches the live edge (see
+    /// the constant's doc — a pad shorter than the encoder chunk T leaves
+    /// the trailing words to the encoder's 1.28 s chunk boundaries).
     /// It runs inline on the feed caller's thread, so it can never overlap
     /// a pass or the live decode. Returns true when `revise_window`
     /// changed anything (outcome != [`ReviseOutcome::NoChange`]) — the
@@ -416,7 +435,7 @@ impl SherpaEngine {
         }
         let scratch_stream = self.recognizer.create_stream();
         scratch_stream.accept_waveform(SAMPLE_RATE as i32, &self.scratch);
-        let pad = vec![0.0f32; (SAMPLE_RATE as f32 * TAIL_PAD_SECONDS) as usize];
+        let pad = vec![0.0f32; (SAMPLE_RATE as f32 * PASS_TAIL_PAD_SECONDS) as usize];
         scratch_stream.accept_waveform(SAMPLE_RATE as i32, &pad);
         scratch_stream.input_finished();
         while self.recognizer.is_ready(&scratch_stream) {
