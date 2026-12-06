@@ -1,5 +1,15 @@
 # Handy-Fork Learning Log
 
+## Switching live captions to "Same as main model" left zero captions until restart (2026-12-06)
+
+### Problem
+
+- User picked "Same as main transcription model" in Live Captions settings (stored `live_captions_model = ""`); captions went completely blank for the rest of the process lifetime. Same blank outcome for a store holding a non-streaming model id (a batch Parakeet was in her store until today).
+
+### Root Cause / Fix
+
+- Two construction-frozen flags. `CaptureControl.router_attached` was an immutable bool snapped at `AudioRecordingManager::new` from the then-current setting; switching to `""` left it TRUE, so the batch-fallback gate (`if capture.router_attached { return; }` in the `on_audio` seam) blocked ALL batch captions until restart. Second: `StreamingSeamState::use_live_model` was likewise frozen AND its resolved handles were cached in a `OnceLock`, so a branch flip could serve the other branch's TM/cancel flag (duplicate model load / wrong cancel flag). Fix (commits 932fa1d6, b9574715, 690fd1ca): `router_attached` is an AtomicBool with `AudioRecordingManager::set_router_attached()` (stores + `refresh_standing_capture()`, mirroring `set_streaming_enabled`); `change_live_captions_model_setting` syncs it BEFORE `recreate_recorder`; the seam derives its branch from that same atomic with a branch-aware handle cache; and a pure `should_attach_router(model_id, is_streaming)` makes the capability rule uniform (empty → main-model mode; non-empty+streaming → attach; non-empty+non-streaming → main-model mode with a `warn!`, no doomed pre-warm, no START-KICK). The dropdown now renders a non-streaming stored id honestly instead of faking Moonshine. Lesson: a per-frame gate flag derived from a setting must have exactly ONE runtime sync point that every settings-writer calls — and "which model owns captions" is a capability decision, not just an emptiness check.
+
 ## Live captions dropped the first ~1.2s of words while the model cold-loaded (2026-12-05)
 
 ### Problem
