@@ -56,16 +56,19 @@ const REVISION_HORIZON_MS: u64 = 15_000;
 /// Known transcript prefix (Kroko test wav; spike-verified).
 const EXPECTED_PREFIX: &str = "ask not what your country";
 /// Display-cadence budget: max fed-audio ms between consecutive tentative
-/// growth events. The pass cadence is ~300 ms (plus decode time); the
-/// encoder's chunk quantization bursts at ~1280 ms — anything past 900 ms
-/// means the display is following the encoder again.
-const MAX_GROWTH_GAP_MS: u64 = 900;
+/// growth events. Live-stream-primary: growth follows the LIVE stream's
+/// chunk cadence — ~1.28 s on Kroko, ~320 ms on the 2023-06-26 zipformer —
+/// so a bound of 2 s only trips when live growth actually stalls (the
+/// pre-fix pass-suppression symptom), not when cadence is quantized.
+const MAX_GROWTH_GAP_MS: u64 = 2_000;
 /// Minimum tentative growth events (after the cold-start skip) expected
-/// from continuous speech at the pass cadence.
-const MIN_GROWTH_EVENTS: usize = 6;
+/// from continuous speech at the live chunk cadence (Kroko: ~3 events over
+/// the wav's 3.85 s of speech; the 320 ms model produces many more).
+const MIN_GROWTH_EVENTS: usize = 2;
 /// Live-edge budget at a growth event: the newest tentative word must
-/// start within this many ms of the fed audio edge (passes decode
-/// through the live edge; staleness gate is 450 ms + word quantization).
+/// start within this many ms of the fed audio edge (live word starts sit
+/// behind the edge by the encoder's ~640 ms right-context plus word-span
+/// quantization).
 const MAX_LIVE_EDGE_LAG_MS: u64 = 1_200;
 /// Feed-loop pacing (session 1): sleep per 100 ms chunk so audio arrives
 /// at ~2.3× realtime. Production audio accumulates in real time, and the
@@ -314,11 +317,15 @@ fn sherpa_redecode_protocol() {
     }
     let feed_elapsed = feed_started.elapsed().as_secs_f64();
 
-    // ── Display cadence: growth follows the pass cadence, not encoder chunks ──
+    // ── Display cadence: growth follows the live chunk cadence ──────────
     // A growth event = the tentative word count increased vs the previous
     // emitted snapshot, measured in FED-AUDIO ms (feeds are 100 ms chunks
     // in a tight loop, so fed_ms is the honest cadence clock). The first
     // event is the encoder's cold-start window fill and is skipped.
+    // Live-stream-primary: the live stream owns the open segment, so the
+    // gaps between events are the model's chunk cadence (Kroko ~1.28 s,
+    // 320 ms zipformer ~320 ms) — the assertion only trips if live growth
+    // stalls outright (the pre-fix pass-suppression stall).
     let mut growth_events: Vec<(u64, Option<u64>)> = Vec::new();
     let mut prev_count = 0usize;
     for (fed_ms, count, last_start) in &snapshot_trace {
@@ -335,7 +342,7 @@ fn sherpa_redecode_protocol() {
     assert!(
         measured.len() >= MIN_GROWTH_EVENTS,
         "expected ≥ {} tentative growth events after the cold-start skip, got {} \
-         (all events: {:?}) — display still advances in encoder-chunk bursts",
+         (all events: {:?}) — live ingest produced no growth",
         MIN_GROWTH_EVENTS,
         measured.len(),
         growth_events
@@ -347,9 +354,8 @@ fn sherpa_redecode_protocol() {
         .unwrap_or(0);
     assert!(
         max_gap <= MAX_GROWTH_GAP_MS,
-        "max gap between tentative growth events {} ms > {} ms — display cadence \
-         is quantized to the encoder's ~1.28 s chunks instead of the ~300 ms pass \
-         cadence (events: {:?})",
+        "max gap between tentative growth events {} ms > {} ms — live growth \
+         stalled mid-speech (the pre-fix pass-suppression symptom; events: {:?})",
         max_gap,
         MAX_GROWTH_GAP_MS,
         growth_events
@@ -360,7 +366,7 @@ fn sherpa_redecode_protocol() {
             assert!(
                 lag <= MAX_LIVE_EDGE_LAG_MS,
                 "tentative lags the live edge at fed {} ms: newest word starts {} ms \
-                 (lag {} ms > {} ms) — passes are not decoding through the live edge \
+                 (lag {} ms > {} ms) — live ingest timing is broken \
                  (events: {:?})",
                 fed_ms,
                 start,
