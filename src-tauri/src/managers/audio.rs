@@ -2783,12 +2783,54 @@ impl AudioRecordingManager {
     /// Arm the shared capture state for a hotkey recording: per-recording
     /// counters reset, the batch buffer clears, the emergency backup starts,
     /// and the readiness sender is installed for the next armed chunk.
+    ///
+    /// Both coordinator arm sites (standing capture and fresh sink) route
+    /// through here, so the session-edge router reconcile runs before every
+    /// armed flip.
     fn arm_capture(&self, binding_id: &str, vad_policy: VadPolicy) {
+        // Clear stale parked router audio BEFORE the armed flip: this
+        // session's `open()` (START-KICK thread) must never replay a prior
+        // session's frames ahead of our own (see `reconcile_stream_session`).
+        self.reconcile_stream_session();
         *self.capture.policy.lock() = vad_policy;
         self.capture.arm(binding_id);
         self.batch_buffer.lock().clear();
         if let Some(backup) = crate::emergency_save::get_emergency_backup() {
             backup.start_recording(binding_id);
+        }
+    }
+
+    /// Best-effort clear of the StreamRouter's parked buffer at a session
+    /// edge (a new recording is arming). Two layers clear stale parked audio:
+    ///
+    /// 1. THIS reconcile, deterministically before the armed flip. It closes
+    ///    the review's hole: `open()` runs on the START-KICK thread and can
+    ///    win the race against the first armed frame, so without a clear here
+    ///    a fast `open()` would replay a prior session's parked audio into
+    ///    the new stream's live captions.
+    /// 2. The frame-driven rising-edge `begin_session()` in
+    ///    `raw_router_feed` — defense in depth for this try-lock's miss path.
+    ///
+    /// Strictly bounded and best-effort by design: this runs on the
+    /// coordinator thread, so the live TM's parking_lot mutex is only ever
+    /// taken with a short `try_lock_for`, and a miss silently skips (a
+    /// contended lock implies a prior live-model session is still finalizing
+    /// on that same mutex, and that stop flow's `finalize_stream` →
+    /// `router.take()` already clears its own parked audio). Failure here
+    /// never blocks or fails arming.
+    fn reconcile_stream_session(&self) {
+        let Some(live_tm) = self
+            .app_handle
+            .try_state::<LiveCaptionsTranscriptionManager>()
+        else {
+            return;
+        };
+        // Bind the guard to a local so its drop is ordered before
+        // `live_tm`'s (reverse declaration order); an `if let` temporary
+        // would outlive it and fail the borrow check.
+        let guard = live_tm.0.try_lock_for(Duration::from_millis(50));
+        if let Some(live) = guard {
+            live.stream_router().begin_session();
         }
     }
 
@@ -2989,7 +3031,24 @@ impl AudioRecordingManager {
     /// out by `capture.armed`, the armed rising edge clears anything parked
     /// from a prior session, and frames fed during the arm→`start_stream`
     /// window are parked by the router and replayed when the stream opens.
+    ///
+    /// Attachment gate (evaluated at sink-creation time, NOT per-frame):
+    /// returns `None` unless the same `should_attach_router` decision the
+    /// stream path uses holds — a dedicated streaming live-captions model is
+    /// configured. That decision is mirrored into `capture.router_attached`
+    /// at init (lib.rs), on live-model settings change, and before the
+    /// [START-KICK] (one capability source; see `set_router_attached`), so
+    /// gating on the flag here matches the exact condition in
+    /// actions/transcribe.rs instead of re-deriving it from settings. With
+    /// no live model the batch-fallback `on_audio` seam owns captions, and
+    /// frames must never reach the router: nothing parks on recordings that
+    /// will never open a stream, so no stale prior-session audio can
+    /// accumulate for a later-configured live model to replay. A config
+    /// change takes effect on the next sink (re)creation.
     fn raw_router_feed(&self) -> Option<AudioFrameCallback> {
+        if !self.capture.router_attached.load(Ordering::Acquire) {
+            return None;
+        }
         let router = self
             .app_handle
             .try_state::<LiveCaptionsTranscriptionManager>()
