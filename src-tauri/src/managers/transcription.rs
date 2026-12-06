@@ -3146,11 +3146,22 @@ fn emit_stream_text(
         .lock()
         .replace(Instant::now())
         .map(|prev| prev.elapsed().as_millis());
+    // C/O split of the `words` list (committed words first, per-word
+    // `tentative` flag): correlates a skipped emission against the sherpa
+    // per-pass lines (grep tag: [PASS-DIAG] in `sherpa/engine.rs`).
+    // 0+0 for transcribe-cpp streams (no timings).
+    let word_split = words.as_ref().map_or((0, 0), |list| {
+        (
+            list.iter().filter(|w| !w.tentative).count(),
+            list.iter().filter(|w| w.tentative).count(),
+        )
+    });
     debug!(
-        "[D4-TRACE] emit_stream_text committed={:?} tentative={:?} words={} t=+{}ms dt={}",
+        "[D4-TRACE] emit_stream_text committed={:?} tentative={:?} words={}+{} t=+{}ms dt={}",
         committed,
         tentative,
-        words.as_ref().map(|w| w.len()).unwrap_or(0),
+        word_split.0,
+        word_split.1,
         crate::logging::mono_ms(),
         match since_prev_ms {
             Some(delta) => delta.to_string(),

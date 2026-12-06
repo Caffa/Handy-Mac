@@ -47,7 +47,7 @@ use sherpa_onnx::{
 };
 
 use super::protocol::{
-    poll, ReviseOutcome, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot,
+    poll, ReviseOutcome, SegmentResult, SegmentSource, StreamProtocol, StreamSnapshot, WordTiming,
     ENDPOINT_RULE1_MIN_TRAILING_SILENCE, ENDPOINT_RULE2_MIN_TRAILING_SILENCE,
     ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
 };
@@ -121,6 +121,30 @@ const TOKENS_FILE: &str = "tokens.txt";
 struct SherpaSource<'a> {
     recognizer: &'a OnlineRecognizer,
     stream: &'a OnlineStream,
+}
+
+/// Identity fragment for the per-pass instrumentation (grep tag
+/// [PASS-DIAG]): the last two word texts — open-segment tail first, topped
+/// up from the committed tail when the open segment is short — joined and
+/// truncated to ~40 chars, so log lines stay scannable while still
+/// exposing whether consecutive passes produced the same words.
+fn pass_tail_text(committed: &[WordTiming], open: &[WordTiming]) -> String {
+    let mut tail: Vec<&str> = open.iter().rev().take(2).map(|w| w.text.as_str()).collect();
+    if tail.len() < 2 {
+        tail.extend(
+            committed
+                .iter()
+                .rev()
+                .take(2 - tail.len())
+                .map(|w| w.text.as_str()),
+        );
+    }
+    tail.reverse();
+    let joined = tail.join(" ");
+    match joined.char_indices().nth(40) {
+        Some((byte, _)) => joined[..byte].to_string(),
+        None => joined,
+    }
 }
 
 impl SegmentSource for SherpaSource<'_> {
@@ -419,7 +443,47 @@ impl SherpaEngine {
         };
         // Window samples → ms: ×1000/16000 (window_start_sample is absolute).
         let window_start_ms = result.window_start_sample * 1000 / SAMPLE_RATE as u64;
-        self.protocol.revise_window(segment, window_start_ms) != ReviseOutcome::NoChange
+        let outcome = self.protocol.revise_window(segment, window_start_ms);
+        let changed = outcome != ReviseOutcome::NoChange;
+        // Caption-cadence instrumentation (debug only, no control flow):
+        // WHAT the pass produced and WHETHER it differs from the last
+        // emitted text — correlates with the [D4-TRACE] emit lines in
+        // `managers/transcription.rs` to locate the stage swallowing pass
+        // growth. Grep tag: [PASS-DIAG].
+        let snapshot = self.protocol.snapshot();
+        let committed_count = snapshot.committed_words.len();
+        let open_count = snapshot.tentative_words.len();
+        let tail = pass_tail_text(&snapshot.committed_words, &snapshot.tentative_words);
+        debug!(
+            "sherpa pass applied: seq={} words={} tail={:?} committed={} open={} changed={} outcome={:?} t=+{}ms",
+            result.seq,
+            committed_count + open_count,
+            tail,
+            committed_count,
+            open_count,
+            changed,
+            outcome,
+            crate::logging::mono_ms()
+        );
+        // The key stall signal: the pass replaced the open half but the
+        // synthesized snapshot equals what was already emitted. Six of
+        // these in a row followed by a jump ⇒ the pass decode output
+        // stalled; growth here without a matching emit ⇒ the emit gating.
+        if changed
+            && matches!(
+                &self.last_emitted,
+                Some((last_committed, last_tentative)) if
+                    *last_committed == snapshot.committed && *last_tentative == snapshot.tentative
+            )
+        {
+            debug!(
+                "sherpa pass produced identical snapshot (no emit) seq={} tail={:?} t=+{}ms",
+                result.seq,
+                tail,
+                crate::logging::mono_ms()
+            );
+        }
+        changed
     }
 
     /// One authoritative re-decode pass over the rolling scratch window,
