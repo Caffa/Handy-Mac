@@ -16,8 +16,9 @@
 //!   and timings (minimal churn), the divergent tail takes candidate text
 //!   and timings.
 //! - Hysteresis ([`REVISION_STABLE_PASSES`]): a committed rewrite applies
-//!   only when the re-decode proposed the same reading on two consecutive
-//!   passes, and only when the region sits at least
+//!   only when the re-decode proposed the same COMMITTED REGION on two
+//!   consecutive passes (open-tail growth does not reset the streak), and
+//!   only when the region sits at least
 //!   [`REVISION_LIVE_EDGE_GUARD_MS`] behind the fed audio (the live edge
 //!   is still settling). Deletions (the re-decode concludes a committed
 //!   word never existed) are silent — matching Telegram.
@@ -53,8 +54,11 @@ pub enum ReviseOutcome {
 }
 
 /// The previous pass's re-decode proposal, kept for the hysteresis
-/// comparison. `streak` counts consecutive passes whose proposal was
-/// `texts`, including the pass that last stored it.
+/// comparison. `texts` is the normalized COMMITTED-REGION proposal only
+/// (`new_tail[..new_tail_committed_count]` — open words excluded, so
+/// tail growth between passes cannot reset the streak); `streak` counts
+/// consecutive passes whose committed-region proposal was `texts`,
+/// including the pass that last stored it.
 #[derive(Debug)]
 pub(super) struct PendingProposal {
     texts: Vec<String>,
@@ -221,7 +225,9 @@ impl StreamProtocol {
 
     /// Revision path: at least one committed word is inside the window, so
     /// the candidates align against committed-tail + open words and may
-    /// rewrite the committed part under the policy.
+    /// rewrite the committed part under the policy. The hysteresis streak
+    /// (gate c below) compares the proposed COMMITTED region only — the
+    /// open tail is not part of the proposal identity.
     fn revise_with_committed(
         &mut self,
         candidates: Vec<WordTiming>,
@@ -251,10 +257,6 @@ impl StreamProtocol {
                 agreement = retried;
             }
         }
-        let candidate_texts: Vec<String> = candidates
-            .iter()
-            .map(|word| normalize_word(&word.text))
-            .collect();
 
         // Construct the merged new tail (kept agreements + candidate words
         // for the divergent tail) with per-word committed classification,
@@ -316,20 +318,29 @@ impl StreamProtocol {
         let fed_ms = self.fed_samples * 1000 / 16_000;
         let live_edge_ok = fed_ms.saturating_sub(guard_word_start) >= REVISION_LIVE_EDGE_GUARD_MS;
 
-        // Policy gate (c): the same reading was proposed on the previous
-        // pass too.
+        // Policy gate (c): the same COMMITTED-REGION proposal was made on
+        // the previous pass too. The streak measures the committed region's
+        // stability — `new_tail[..new_tail_committed_count]`, computed
+        // AFTER the merge — never the whole reading: with the 1.5 s pass
+        // pad every pass's open tail grows into fresh live audio, and a
+        // whole-window comparison would pin the streak at 1 and starve
+        // mid-speech committed corrections.
         let stable = {
+            let committed_texts: Vec<String> = new_tail[..new_tail_committed_count]
+                .iter()
+                .map(|word| normalize_word(&word.text))
+                .collect();
             let matched = self
                 .pending_candidates
                 .as_ref()
-                .is_some_and(|pending| pending.texts == candidate_texts);
+                .is_some_and(|pending| pending.texts == committed_texts);
             let streak = if matched {
                 self.pending_candidates.as_ref().unwrap().streak + 1
             } else {
                 1
             };
             self.pending_candidates = Some(PendingProposal {
-                texts: candidate_texts,
+                texts: committed_texts,
                 streak,
             });
             streak >= REVISION_STABLE_PASSES
