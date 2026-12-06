@@ -3444,6 +3444,101 @@ mod tests {
         assert!(q.is_empty());
     }
 
+    /// Pull the next `Feed` payload off a router channel, failing the test on
+    /// anything else (Finalize/Cancel or a closed/empty channel).
+    fn expect_feed(rx: &mpsc::Receiver<StreamCmd>) -> Vec<f32> {
+        match rx.try_recv() {
+            Ok(StreamCmd::Feed(pcm)) => pcm,
+            Ok(_) => panic!("expected a Feed command"),
+            Err(e) => panic!("expected a Feed command, channel state: {e}"),
+        }
+    }
+
+    fn expect_empty(rx: &mpsc::Receiver<StreamCmd>) {
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "expected no further commands"
+        );
+    }
+
+    #[test]
+    fn stream_router_parks_closed_feeds_and_replays_them_first_on_open() {
+        let router = StreamRouter::new();
+        router.feed(&[0.0; 4]);
+        router.feed(&[1.0; 4]);
+        assert!(!router.is_open());
+
+        let rx = router.open();
+        assert_eq!(expect_feed(&rx), vec![0.0; 4]);
+        assert_eq!(expect_feed(&rx), vec![1.0; 4]);
+        expect_empty(&rx);
+
+        // A feed after open lands after the replay, never before it.
+        router.feed(&[2.0; 4]);
+        assert_eq!(expect_feed(&rx), vec![2.0; 4]);
+        expect_empty(&rx);
+    }
+
+    #[test]
+    fn stream_router_pre_buffer_drain_leads_replay_order() {
+        let router = StreamRouter::new();
+        // The arm-time pre-buffer drain is fed first, then the armed chunks'
+        // own frames — all while the channel is still closed.
+        router.feed(&[9.0; 8]);
+        router.feed(&[1.0; 4]);
+        router.feed(&[2.0; 4]);
+
+        let rx = router.open();
+        assert_eq!(expect_feed(&rx), vec![9.0; 8], "drain chunk replays first");
+        assert_eq!(expect_feed(&rx), vec![1.0; 4]);
+        assert_eq!(expect_feed(&rx), vec![2.0; 4]);
+        expect_empty(&rx);
+    }
+
+    #[test]
+    fn stream_router_begin_session_drops_stale_parked_audio() {
+        let router = StreamRouter::new();
+        // Session N frames park while the channel is closed.
+        router.feed(&[9.0; 8]);
+
+        // The next session arms: the parked audio from session N must die.
+        router.begin_session();
+        router.feed(&[1.0; 4]);
+        router.feed(&[2.0; 4]);
+
+        let rx = router.open();
+        assert_eq!(expect_feed(&rx), vec![1.0; 4]);
+        assert_eq!(expect_feed(&rx), vec![2.0; 4]);
+        expect_empty(&rx);
+    }
+
+    #[test]
+    fn stream_router_take_clears_parked_audio() {
+        let router = StreamRouter::new();
+        router.feed(&[0.0; 4]);
+        // Stopping before start_stream: no sender exists yet, and the parked
+        // audio must not survive into the next session's channel.
+        assert!(router.take().is_none());
+
+        router.feed(&[1.0; 4]);
+        router.begin_session();
+        let rx = router.open();
+        expect_empty(&rx);
+    }
+
+    #[test]
+    fn stream_router_parked_cap_drops_oldest() {
+        let router = StreamRouter::new();
+        // One chunk exactly at the cap, then one more sample: the whole
+        // oldest chunk is evicted (chunk-granular, like the worker's buffer).
+        router.feed(&[0.0; MAX_PENDING_STREAM_SAMPLES]);
+        router.feed(&[1.0]);
+
+        let rx = router.open();
+        assert_eq!(expect_feed(&rx), vec![1.0]);
+        expect_empty(&rx);
+    }
+
     #[test]
     fn resolve_stream_model_id_all_branches() {
         use StreamModelResolution::{Batch, RetryLoad, Stream};

@@ -344,22 +344,29 @@ fn real_vad_preroll_slice() {
 }
 
 /// The always-on pre-buffer must reach the live-captions raw seam at arm, in
-/// order: the drained standing lead-in is forwarded to `on_raw_frame` BEFORE
-/// the arming chunk's own frame. The StreamRouter worker consumes Feed
-/// commands in channel order, so an out-of-order forward would splice the
-/// utterance front — and a missing forward leaves streaming partials blind to
-/// the pre-hotkey lead (the final recording gets it via the drain either way).
+/// order, and survive the arm→`start_stream` race: the arming chunk typically
+/// arrives BEFORE the kick thread opens the router channel (the channel only
+/// opens on the START-KICK thread after a contended manager lock) — the
+/// router must park the drain and replay it first when the channel opens.
+/// The `on_raw_frame` closure below is a faithful mirror of the production
+/// seam (`AudioRecordingManager::raw_router_feed` + `StreamRouter`): armed
+/// gate + rising-edge session clear + park-while-closed + FIFO replay-on-open.
 #[test]
 fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
     for &frame_samples in &[FRAME_V4, FRAME_V6] {
         let control = Arc::new(CaptureControl::new(frame_samples * 4, true));
         *control.policy.lock() = VadPolicy::Offline;
         let raw_seen: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_for_cb = Arc::clone(&raw_seen);
-        // Mirror StreamRouter::feed: frames arriving while the channel is
-        // closed (standing mode) are dropped by the router, not buffered.
+        // Mirror of StreamRouter.parked: frames fed while the channel is
+        // closed (the arm→start_stream window) wait here for replay.
+        let parked: Arc<Mutex<Vec<Vec<f32>>>> = Arc::new(Mutex::new(Vec::new()));
         let channel_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prev_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let control_for_cb = Arc::clone(&control);
+        let seen_for_cb = Arc::clone(&raw_seen);
+        let parked_for_cb = Arc::clone(&parked);
         let open_for_cb = Arc::clone(&channel_open);
+        let prev_armed_for_cb = Arc::clone(&prev_armed);
         let mut sink = CaptureSink::new(
             handy_app_lib::audio_toolkit::audio::CaptureVad::new(
                 Box::new(ScriptedVad::new(4, frame_samples)),
@@ -370,8 +377,19 @@ fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
                 on_levels: Arc::new(|_| {}),
                 on_audio: Arc::new(|_| {}),
                 on_raw_frame: Some(Arc::new(move |frame: &[f32]| {
-                    if open_for_cb.load(Ordering::Relaxed) {
+                    // Armed gate: standing/idle frames never reach the router.
+                    if !control_for_cb.armed.load(Ordering::Acquire) {
+                        prev_armed_for_cb.store(false, Ordering::Release);
+                        return;
+                    }
+                    // Armed rising edge: a new session clears stale parked audio.
+                    if !prev_armed_for_cb.swap(true, Ordering::AcqRel) {
+                        parked_for_cb.lock().unwrap().clear();
+                    }
+                    if open_for_cb.load(Ordering::Acquire) {
                         seen_for_cb.lock().unwrap().extend_from_slice(frame);
+                    } else {
+                        parked_for_cb.lock().unwrap().push(frame.to_vec());
                     }
                 })),
                 noise_suppressor: None,
@@ -380,8 +398,13 @@ fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
             },
         );
 
-        // Standing window: the frame fills the rolling pre-buffer; the router
-        // (channel closed) never sees it — the reported bug's starting state.
+        // Stale audio from a prior session sits parked (session N never
+        // opened a channel, so its parked frames were never drained).
+        let stale = vec![9.0; frame_samples];
+        *parked.lock().unwrap() = vec![stale.clone()];
+
+        // Standing window: the frame fills the rolling pre-buffer; the armed
+        // gate keeps it away from the router entirely.
         let f0 = frame(0, 0.5, frame_samples);
         sink.process_chunk(chunk(&f0));
         assert_eq!(
@@ -389,35 +412,79 @@ fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
             frame_samples,
             "standing frame must sit in the pre-buffer"
         );
+        {
+            let parked = parked.lock().unwrap();
+            assert_eq!(
+                parked.len(),
+                1,
+                "standing frame must be gated out of the router"
+            );
+            assert_eq!(
+                parked[0], stale,
+                "only the stale prior-session chunk stays parked"
+            );
+        }
         assert!(
             raw_seen.lock().unwrap().is_empty(),
-            "closed router channel drops standing frames"
+            "worker view empty while the channel is closed"
         );
 
-        // Hotkey press: the kick thread's start_stream opens the router
-        // channel, then the first armed chunk arrives and begin_armed drains.
+        // Hotkey press: the coordinator arms the capture immediately, and the
+        // first armed chunk arrives BEFORE the kick thread opens the channel.
         control.arm("test-binding");
-        channel_open.store(true, Ordering::Relaxed);
         let f1 = frame(1, 0.5, frame_samples);
         sink.process_chunk(chunk(&f1));
+        // The armed rising edge cleared the stale chunk; the drain (f0) and
+        // the arming chunk's own frame (f1) park awaiting the channel.
+        {
+            let parked = parked.lock().unwrap();
+            assert_eq!(parked.len(), 2, "drain + arming chunk parked, stale gone");
+            assert_eq!(parked[0], f0, "drained pre-buffer parks first");
+            assert_eq!(parked[1], f1, "arming chunk's own frame parks second");
+        }
+        assert!(
+            raw_seen.lock().unwrap().is_empty(),
+            "worker view still empty before the channel opens"
+        );
 
-        // The worker must see the drained lead-in, then the arming chunk —
-        // the exact order of the final recording.
+        // The kick thread's start_stream opens the channel: parked frames
+        // replay first, then live feeds go straight through.
+        let replay = std::mem::take(&mut *parked.lock().unwrap());
+        {
+            let mut seen = raw_seen.lock().unwrap();
+            for parked_frame in replay {
+                seen.extend_from_slice(&parked_frame);
+            }
+        }
+        channel_open.store(true, Ordering::Relaxed);
+        let f2 = frame(2, 0.5, frame_samples);
+        sink.process_chunk(chunk(&f2));
+
         let raw = raw_seen.lock().unwrap().clone();
         assert_eq!(
             raw.len(),
-            2 * frame_samples,
-            "worker view: drained lead-in + arming chunk frame"
+            3 * frame_samples,
+            "worker view: drain + arming chunk + post-open frame"
         );
-        assert_eq!(&raw[..frame_samples], &f0[..], "drained pre-buffer first");
         assert_eq!(
-            &raw[frame_samples..],
+            &raw[..frame_samples],
+            &f0[..],
+            "drained pre-buffer first — replayed before the post-open frame"
+        );
+        assert_eq!(
+            &raw[frame_samples..2 * frame_samples],
             &f1[..],
             "arming chunk's own frame second"
         );
+        assert_eq!(&raw[2 * frame_samples..], &f2[..], "post-open frame last");
+        assert!(
+            !raw.windows(frame_samples).any(|w| w == &stale[..]),
+            "stale prior-session audio must never reach the worker"
+        );
 
         // The seam must match the final recording's opening (the drain also
-        // feeds processed/raw_samples).
+        // feeds processed/raw_samples) — the final path is untouched by the
+        // park/replay.
         let recorded = control.processed.lock().clone();
         assert_eq!(&recorded[..frame_samples], &f0[..]);
     }
