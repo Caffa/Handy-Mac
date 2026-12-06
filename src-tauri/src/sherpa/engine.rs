@@ -40,6 +40,13 @@ use super::protocol::{
 /// The router's fixed PCM rate (`audio_toolkit::constants::WHISPER_SAMPLE_RATE`).
 const SAMPLE_RATE: usize = 16_000;
 
+/// ORT intra-op thread pool size for the streaming recognizer. Sized for
+/// Apple Silicon performance cores: 4 threads keep the live engine responsive
+/// while the main batch model may be decoding concurrently on the same
+/// machine. The pool is shared by every stream created from this recognizer
+/// — live decode AND re-decode passes.
+const SHERPA_NUM_THREADS: i32 = 4;
+
 /// Tail padding (seconds of silence) before `input_finished()` on the final
 /// flush. Without ≥0.3 s the trailing words are lost (verified empirically,
 /// research doc §2.5); the C++ CLI pads 0.8 s. 0.5 s is mid-window.
@@ -156,7 +163,7 @@ impl SherpaEngine {
                     joiner: Some(joiner.display().to_string()),
                 },
                 tokens: Some(tokens.display().to_string()),
-                num_threads: 1,
+                num_threads: SHERPA_NUM_THREADS,
                 ..Default::default()
             },
             decoding_method: Some("greedy_search".into()),
