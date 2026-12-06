@@ -13,20 +13,26 @@
 //! harvest THEN `recognizer.reset(&stream)`. There is no `is_final()` on the
 //! transducer path; endpoints come from the rule engine only.
 //!
-//! M3 re-decode pass (implemented in [`SherpaEngine::feed`]/[`SherpaEngine::
-//! run_redecode_pass`]): every 300 ms of fed audio the ROLLING ≤15 s scratch
-//! window (drop-oldest, spanning sentence boundaries) is re-decoded on a
-//! fresh stream with 0.5 s tail padding and fed to
-//! `protocol::revise_window`: the tentative is replaced authoritatively and
-//! committed words INSIDE the window (the revision horizon — the last ~15 s
-//! of fed audio, frozen beyond) may be rewritten under the hysteresis policy
-//! (see `sherpa::revise`). A pass slower than its 300 ms budget skips the
-//! next slot; passes never overlap (single worker thread).
+//! M3 re-decode pass (implemented in [`SherpaEngine::feed`] +
+//! `sherpa::redecode`): every 300 ms of fed audio the ROLLING ≤15 s scratch
+//! window (drop-oldest, spanning sentence boundaries) is snapshotted and
+//! re-decoded OFF the feed path on a fresh stream with 0.5 s tail padding;
+//! its reading is applied at a later feed under the gates of
+//! `redecode::pass_decision` and fed to `protocol::revise_window`: the
+//! tentative is replaced authoritatively and committed words INSIDE the
+//! window (the revision horizon — the last ~15 s of fed audio, frozen
+//! beyond) may be rewritten under the hysteresis policy (see
+//! `sherpa::revise`). The pass thread serializes passes (one job at a
+//! time) and the engine launches at most one pass per session instant, so
+//! passes never overlap; a session's in-flight pass whose window went
+//! stale or crossed a harvest is dropped at completion.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use log::debug;
 use sherpa_onnx::{
     OnlineModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
     OnlineTransducerModelConfig,
@@ -38,8 +44,10 @@ use super::protocol::{
     ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
 };
 
+use super::redecode::{pass_decision, PassDecision, PassJob, PassResult, RedecodeRunner};
+
 /// The router's fixed PCM rate (`audio_toolkit::constants::WHISPER_SAMPLE_RATE`).
-const SAMPLE_RATE: usize = 16_000;
+pub(crate) const SAMPLE_RATE: usize = 16_000;
 
 /// ORT intra-op thread pool size for the streaming recognizer. Sized for
 /// Apple Silicon performance cores: 4 threads keep the live engine responsive
@@ -51,12 +59,18 @@ const SHERPA_NUM_THREADS: i32 = 4;
 /// Tail padding (seconds of silence) before `input_finished()` on the final
 /// flush. Without ≥0.3 s the trailing words are lost (verified empirically,
 /// research doc §2.5); the C++ CLI pads 0.8 s. 0.5 s is mid-window.
-const TAIL_PAD_SECONDS: f32 = 0.5;
+pub(crate) const TAIL_PAD_SECONDS: f32 = 0.5;
 
 /// Minimum audio (samples) between two emitted snapshots when only the
 /// tentative text changed. Committed changes bypass the throttle. ~100 ms
 /// keeps the live captions responsive without flooding the event channel.
 const EMIT_MIN_INTERVAL_SAMPLES: usize = 1_600;
+/// Wall-clock floor between tentative-only emits, ON TOP of the
+/// sample-space floor above (both must pass; committed changes bypass
+/// both). Off-thread re-decode passes land whenever their decode finishes —
+/// without a wall-clock term, a burst of completed passes could emit
+/// repeatedly for the same fed audio.
+const EMIT_MIN_WALL_INTERVAL_MS: u64 = 80;
 
 /// Re-decode cadence: run an authoritative full-context pass after this much
 /// newly fed audio (300 ms @ 16 kHz).
@@ -64,7 +78,7 @@ const REDECODE_INTERVAL_SAMPLES: usize = 4_800;
 /// Wall-clock budget for one re-decode pass; a pass slower than this skips
 /// the next scheduled slot (backoff — passes never overlap, the single
 /// worker thread serializes them).
-const REDECODE_INTERVAL_MS: u64 = 300;
+pub(crate) const REDECODE_INTERVAL_MS: u64 = 300;
 /// Rolling re-decode window cap (samples @ 16 kHz): keep at most 15 s of
 /// fed audio for re-decode, dropping the oldest beyond the cap. This is the
 /// revision horizon: the protocol may revise committed words whose audio
@@ -107,7 +121,7 @@ impl SegmentSource for SherpaSource<'_> {
 }
 
 pub struct SherpaEngine {
-    recognizer: OnlineRecognizer,
+    recognizer: Arc<OnlineRecognizer>,
     stream: OnlineStream,
     protocol: StreamProtocol,
     /// Audio fed since stream start (16 kHz samples) — the absolute clock
@@ -129,7 +143,28 @@ pub struct SherpaEngine {
     /// Audio fed since the last re-decode pass, for the cadence.
     samples_since_redecode: usize,
     /// Set when a pass overran its budget; skips the next scheduled pass.
+    /// Synchronous-fallback path only — the off-thread path gates launches
+    /// on `pass_in_flight` instead (in-flight gating subsumes the backoff).
     skip_next_redecode: bool,
+    /// Off-thread re-decode runner (pass thread + channels); see
+    /// [`RedecodeRunner`] / `sherpa::redecode`.
+    redecode: RedecodeRunner,
+    /// Monotonic launch counter for re-decode passes; NEVER reset across
+    /// recycles — late results from a pre-recycle pass must fail the seq
+    /// gate against the next session's launches.
+    pass_seq: u64,
+    /// Seq of the single pass currently decoding off-thread; `None` frees
+    /// the launch slot. One pass in flight at a time.
+    pass_in_flight: Option<u64>,
+    /// Last seq whose reading was applied to the protocol — the defensive
+    /// monotonic floor for [`pass_decision`].
+    last_applied_seq: u64,
+    /// An endpoint harvest happened since the in-flight pass launched: its
+    /// window no longer aligns with the rebased segment clock, so its
+    /// reading is dropped at completion (harvest gate).
+    harvested_since_launch: bool,
+    /// Wall-clock anchor for the tentative-only emit throttle.
+    last_emit_instant: Option<Instant>,
 }
 
 impl SherpaEngine {
@@ -176,13 +211,14 @@ impl SherpaEngine {
             rule3_min_utterance_length: ENDPOINT_RULE3_MIN_UTTERANCE_LENGTH,
             ..Default::default()
         };
-        let recognizer = OnlineRecognizer::create(&config).ok_or_else(|| {
+        let recognizer = Arc::new(OnlineRecognizer::create(&config).ok_or_else(|| {
             anyhow!(
                 "sherpa recognizer failed to load from {}",
                 model_dir.display()
             )
-        })?;
+        })?);
         let stream = recognizer.create_stream();
+        let redecode = RedecodeRunner::spawn(Arc::clone(&recognizer));
 
         Ok(Self {
             recognizer,
@@ -195,18 +231,29 @@ impl SherpaEngine {
             scratch_start_sample: 0,
             samples_since_redecode: 0,
             skip_next_redecode: false,
+            redecode,
+            pass_seq: 0,
+            pass_in_flight: None,
+            last_applied_seq: 0,
+            harvested_since_launch: false,
+            last_emit_instant: None,
         })
     }
 
-    /// Feed one 16 kHz mono PCM chunk, decode the live stream, run the
+    /// Feed one 16 kHz mono PCM chunk, decode the live stream, schedule the
     /// periodic authoritative re-decode pass, and drain the protocol. The
-    /// cycle order matches [`poll`]'s documented ordering (ingest live →
-    /// endpoint harvest → snapshot) with the re-decode slot between the live
-    /// decode drain and the poll. Returns a snapshot when there is something
-    /// new to show: any committed growth always emits; tentative-only
-    /// changes emit at most once per ~100 ms of audio so the event channel
-    /// stays light.
+    /// cycle order: harvest completed off-thread passes → ingest live →
+    /// endpoint harvest → snapshot, with the pass LAUNCH slot between the
+    /// live decode drain and the poll. Returns a snapshot when there is
+    /// something new to show: any committed growth always emits;
+    /// tentative-only changes emit at most once per ~100 ms of audio AND
+    /// ~80 ms of wall clock so the event channel stays light.
     pub fn feed(&mut self, pcm: &[f32]) -> Option<StreamSnapshot> {
+        // Completed off-thread passes are applied BEFORE this chunk's live
+        // decode, under the redecode gates: a revision and the chunk's
+        // fresh live tokens then land in strictly ordered protocol state.
+        let mut changed = self.poll_pass_results();
+
         self.stream.accept_waveform(SAMPLE_RATE as i32, pcm);
         self.protocol.on_audio(pcm.len());
         self.fed_samples += pcm.len() as u64;
@@ -226,18 +273,30 @@ impl SherpaEngine {
             self.recognizer.decode(&self.stream);
         }
 
-        // Periodic authoritative re-decode of the rolling window (M3): a
-        // full-context pass replaces the tentative and may revise the
-        // committed tail under the hysteresis policy. Backoff: a pass that
-        // overran its budget skips the next slot (passes never overlap —
-        // this single-worker thread runs them strictly sequentially).
+        // Periodic authoritative re-decode of the rolling window (M3), now
+        // OFF the feed path: a window snapshot (~60 KB memcpy) is handed to
+        // the pass thread and its reading is applied at a later feed. One
+        // pass in flight at a time: a slot due while one runs resets the
+        // cadence and waits (in-flight gating subsumes the old
+        // skip_next_redecode backoff). Pass-thread gone → sync fallback.
         self.samples_since_redecode += pcm.len();
-        let mut changed = false;
         if self.samples_since_redecode >= REDECODE_INTERVAL_SAMPLES {
-            if self.skip_next_redecode {
-                self.skip_next_redecode = false;
-            } else {
-                changed = self.run_redecode_pass();
+            if self.pass_in_flight.is_none() && !self.scratch.is_empty() {
+                self.pass_seq += 1;
+                let job = PassJob {
+                    seq: self.pass_seq,
+                    window: self.scratch.clone(),
+                    window_start_sample: self.scratch_start_sample,
+                };
+                if self.redecode.launch(job) {
+                    self.pass_in_flight = Some(self.pass_seq);
+                    self.harvested_since_launch = false;
+                } else {
+                    // Pass thread unavailable (spawn refused at engine
+                    // construction): degrade to the synchronous pass so
+                    // re-decodes still happen.
+                    changed = self.run_redecode_pass();
+                }
             }
             self.samples_since_redecode = 0;
         }
@@ -252,6 +311,12 @@ impl SherpaEngine {
             // tail must stay revisable); only the re-decode cadence resets.
             self.samples_since_redecode = 0;
             self.skip_next_redecode = false;
+            if self.pass_in_flight.is_some() {
+                // The harvest rebased the segment clock the in-flight
+                // pass's window was aligned against — drop its reading at
+                // completion (harvest gate).
+                self.harvested_since_launch = true;
+            }
         }
         // A re-decode pass mutates the protocol OUTSIDE poll's live-ingest
         // path (it also retires the ingest cursor), so poll alone can miss
@@ -267,26 +332,87 @@ impl SherpaEngine {
             Some((c, t)) => (&snapshot.committed != c, &snapshot.tentative != t),
             None => (true, true),
         };
-        let throttled = self.samples_since_emit < EMIT_MIN_INTERVAL_SAMPLES;
-        if !committed_changed && (!tentative_changed || throttled) {
+        // Tentative-only emissions need audio-space AND wall-clock room;
+        // committed changes bypass both throttles.
+        let sample_throttled = self.samples_since_emit < EMIT_MIN_INTERVAL_SAMPLES;
+        let wall_throttled = self
+            .last_emit_instant
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(EMIT_MIN_WALL_INTERVAL_MS));
+        if !committed_changed && (!tentative_changed || sample_throttled || wall_throttled) {
             return None;
         }
         self.samples_since_emit = 0;
+        self.last_emit_instant = Some(Instant::now());
         self.last_emitted = Some((snapshot.committed.clone(), snapshot.tentative.clone()));
         Some(snapshot)
     }
 
+    /// Poll for completed off-thread passes and apply/drop their readings
+    /// per [`pass_decision`]'s gates. Returns true when any applied reading
+    /// changed the protocol (snapshot synthesis must fire). Runs on the
+    /// feed caller's thread — the pass thread never touches
+    /// [`StreamProtocol`].
+    fn poll_pass_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(result) = self.redecode.try_recv_result() {
+            let window_end_sample = result.window_start_sample + result.window_len as u64;
+            let decision = pass_decision(
+                result.seq,
+                self.pass_in_flight,
+                self.last_applied_seq,
+                window_end_sample,
+                self.fed_samples,
+                self.harvested_since_launch,
+            );
+            match decision {
+                PassDecision::Apply => {
+                    debug!(
+                        "sherpa re-decode pass {} applied: {} ms (window {} samples)",
+                        result.seq, result.decode_ms, result.window_len
+                    );
+                    changed |= self.apply_pass_result(&result);
+                    self.pass_in_flight = None;
+                    self.last_applied_seq = result.seq;
+                }
+                PassDecision::Drop(reason) => {
+                    debug!("sherpa re-decode pass {} dropped: {}", result.seq, reason);
+                    // Free the launch slot when the dropped result WAS the
+                    // in-flight one, so future passes can still start.
+                    if Some(result.seq) == self.pass_in_flight {
+                        self.pass_in_flight = None;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Apply one completed pass's reading: the authoritative window
+    /// revision (`revise_window`), mirroring the synchronous pass's tail.
+    /// Returns true when the protocol changed.
+    fn apply_pass_result(&mut self, result: &PassResult) -> bool {
+        let Some(segment) = result.segment.as_ref() else {
+            return false;
+        };
+        // Window samples → ms: ×1000/16000 (window_start_sample is absolute).
+        let window_start_ms = result.window_start_sample * 1000 / SAMPLE_RATE as u64;
+        self.protocol.revise_window(segment, window_start_ms) != ReviseOutcome::NoChange
+    }
+
     /// One authoritative re-decode pass over the rolling scratch window,
     /// on a fresh `OnlineStream` from the same recognizer (official
-    /// `streaming_zipformer.rs` pattern). The pass feeds the window plus
-    /// [`TAIL_PAD_SECONDS`] of silence before `input_finished()` — without
-    /// ≥0.3 s of tail padding the final words are lost (spike-verified;
-    /// same reason finalize pads). Never overlaps the live stream: the
-    /// single worker thread runs passes strictly sequentially, and the
-    /// scratch stream is dropped before any protocol mutation. Returns true
-    /// when `revise_window` changed anything (outcome != [`ReviseOutcome::
-    /// NoChange`]) — the snapshot synthesis must fire for out-of-band
-    /// protocol mutations.
+    /// `streaming_zipformer.rs` pattern). SYNCHRONOUS FALLBACK ONLY: the
+    /// normal path hands this work to the off-thread pass runner
+    /// (`redecode::RedecodeRunner`) and applies its result at a later
+    /// feed; this in-feed variant remains for the case where the pass
+    /// thread is unavailable (spawn refused) so re-decodes still happen.
+    /// The pass feeds the window plus [`TAIL_PAD_SECONDS`] of silence
+    /// before `input_finished()` — without ≥0.3 s of tail padding the
+    /// final words are lost (spike-verified; same reason finalize pads).
+    /// It runs inline on the feed caller's thread, so it can never overlap
+    /// a pass or the live decode. Returns true when `revise_window`
+    /// changed anything (outcome != [`ReviseOutcome::NoChange`]) — the
+    /// snapshot synthesis must fire for out-of-band protocol mutations.
     fn run_redecode_pass(&mut self) -> bool {
         if self.scratch.is_empty() {
             return false;
@@ -350,7 +476,10 @@ impl SherpaEngine {
 
     /// Reset the engine for its next streaming session without dropping the
     /// recognizer (keep-warm): new stream, new protocol, zeroed state. The
-    /// recognizer owns the model; nothing here frees it.
+    /// recognizer owns the model; nothing here frees it. Pass bookkeeping
+    /// is partially cleared: the launch slot and harvest flag reset (any
+    /// late pre-recycle pass result fails the seq gate), while `pass_seq`
+    /// and `last_applied_seq` stay monotonic across sessions.
     fn recycle(&mut self) {
         self.stream = self.recognizer.create_stream();
         self.protocol = StreamProtocol::new();
@@ -361,5 +490,8 @@ impl SherpaEngine {
         self.scratch_start_sample = 0;
         self.samples_since_redecode = 0;
         self.skip_next_redecode = false;
+        self.pass_in_flight = None;
+        self.harvested_since_launch = false;
+        self.last_emit_instant = None;
     }
 }

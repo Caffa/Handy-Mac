@@ -24,9 +24,9 @@
 //! - tentative may shrink/regrow between re-decode passes (logged, not
 //!   asserted monotonic — re-decodes rewrite the tentative wholesale);
 //! - word start_ms values are non-decreasing across each snapshot's words;
-//! - per-feed wall time averages < 250 ms (RTF sanity incl. re-decodes);
-//!   individual feeds are logged so pass overruns are visible (backoff is
-//!   fine, the average carries the budget);
+//! - per-feed wall time: average < 250 ms (RTF sanity) and max single feed
+//!   < 150 ms — re-decode passes run OFF the feed path, so no single feed
+//!   may block on a full pass decode; the distribution is logged;
 //! - final committed text is non-empty and matches the spike's known
 //!   transcript prefix;
 //! - after finalize, feeding again behaves like a fresh session (keep-warm
@@ -320,6 +320,19 @@ fn sherpa_redecode_protocol() {
         "avg feed wall {} ms ≥ budget {} ms — re-decode passes too slow",
         avg_feed_ms,
         FEED_BUDGET_MS
+    );
+    // Off-thread re-decode: no single feed may block on a full pass decode
+    // (synchronous passes measured ~500 ms; the feed path now only does the
+    // live decode, ~120 ms worst case on this machine).
+    assert!(
+        max_feed_ms < 150,
+        "max single-feed wall {} ms ≥ 150 ms — a pass blocked the feed path",
+        max_feed_ms
+    );
+    println!(
+        "protocol: pass-duration distribution — feeds > half-budget: {}, max {} ms (off-thread passes land async; see runner debug logs)",
+        slow_feeds.len(),
+        max_feed_ms
     );
     assert!(
         !final_snapshot.committed.trim().is_empty(),

@@ -10,6 +10,9 @@
 //!   turns fed PCM into committed/tentative snapshots with word timings.
 //! - [`protocol`] — pure committed/tentative state machine (no ONNX), so the
 //!   endpoint-harvest-reset bookkeeping is unit-testable without a model.
+//! - [`redecode`] — the off-thread re-decode pass runner (job/result
+//!   channels + pass thread) and the pure apply/drop gates every completed
+//!   pass must clear before its reading touches the protocol.
 //!
 //! Live captions finalize text stays display-only (the batch path is unchanged
 //! by design; see `actions/transcribe.rs`). The periodic full-context
@@ -22,6 +25,8 @@
 pub mod engine;
 #[cfg(target_os = "macos")]
 pub mod protocol;
+#[cfg(target_os = "macos")]
+pub mod redecode;
 
 /// Whether the sherpa streaming engine is compiled in. Placeholder gate for
 /// future settings toggles — always true while the macOS-only module is built.
