@@ -1,5 +1,15 @@
 # Handy-Fork Learning Log
 
+## Live captions intermittently lost the pre-buffer lead-in at recording start (2026-12-06)
+
+### Problem
+
+- Captions sometimes started mid-utterance: the pre-buffer (`pre_recording_buffer_ms`) and the earliest armed frames reached the final batch transcription (always correct — same drain feeds `processed`/`raw_samples`) but never reached the live-captions stream, so the stream view lost the utterance's lead-in. Intermittent by design: it depended on which thread won a race.
+
+### Root Cause / Fix
+
+- Unordered cross-thread race at the live-captions seam. `CaptureSink::begin_armed` forwards the pre-buffer drain via `on_raw_frame` (→ `AudioRecordingManager::raw_router_feed` → `StreamRouter::feed`), but `feed` dropped EVERY frame while the channel was closed (`if !open { return }`), and `open` was only set inside `TranscriptionManager::start_stream` — reached by the START-KICK thread only after a contended `try_lock_for(2s)` on the manager mutex plus a blocking live-TM lock, while the coordinator thread armed the capture immediately. The drain routinely landed before `open()` and was silently dropped. Fix: `StreamRouter` now PARKS closed-channel feeds (`parked: Mutex<VecDeque<Vec<f32>>>`, capped at `MAX_PENDING_STREAM_SAMPLES` drop-oldest via `ring_push` — same as the worker's during-load buffer) and replays them FIFO in `open()` before flipping the open flag; `take()`/`clear()` clear the parked queue; a new `begin_session()` (called by `raw_router_feed` on the `capture.armed` rising edge — standing/idle frames are now gated out entirely) drops anything parked from a prior session so stale audio can never lead the next stream. Lesson: a race window that drops inputs needs a bounded buffer at the drop point — and a hot-callback buffer needs an explicit session-edge clear, or it becomes a stale-audio time capsule.
+
 ## Switching live captions to "Same as main model" left zero captions until restart (2026-12-06)
 
 ### Problem
