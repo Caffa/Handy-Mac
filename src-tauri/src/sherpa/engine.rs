@@ -115,6 +115,61 @@ const DECODER_FILE: &str = "decoder.onnx";
 const JOINER_FILE: &str = "joiner.onnx";
 const TOKENS_FILE: &str = "tokens.txt";
 
+/// Resolve one model-bundle file inside `model_dir`: the canonical name
+/// first, else a UNIQUE `<stem>*<ext>` prefix match in the directory.
+///
+/// The fallback exists because HF repos may ship long epoch-named files
+/// (e.g. `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` has
+/// `encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx`, no canonical
+/// `encoder.onnx`), while `ModelManager::get_model_path` hands the engine
+/// the HF-cache DIRECTORY holding whatever files that repo declares. Only
+/// `.onnx` files get the fallback — `tokens.txt` is exact in every
+/// supported repo, and a prefix match on it could grab a tokenizer
+/// variant. A match must be unique: 0 or ≥2 candidates is a load error,
+/// never a guess (the wrong encoder variant would silently mis-decode).
+fn resolve_model_file(model_dir: &Path, canonical: &str) -> Result<PathBuf> {
+    let missing = || {
+        anyhow!(
+            "sherpa model bundle missing {} at {}",
+            canonical,
+            model_dir.display()
+        )
+    };
+    let canonical_path = model_dir.join(canonical);
+    if canonical_path.is_file() {
+        return Ok(canonical_path);
+    }
+    let Some(ext) = canonical.rsplit_once('.').map(|(_, ext)| ext) else {
+        return Err(missing());
+    };
+    if ext != "onnx" {
+        // No fallback for non-model files (tokens.txt et al).
+        return Err(missing());
+    }
+    let stem = &canonical[..canonical.len() - ext.len() - 1];
+    let mut matches: Vec<PathBuf> = Vec::new();
+    let entries = model_dir.read_dir().map_err(|_| missing())?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(stem) && name.ends_with(ext) {
+            matches.push(entry.path());
+        }
+    }
+    match matches.as_slice() {
+        [path] => Ok(path.clone()),
+        _ => Err(anyhow!(
+            "sherpa model bundle missing {} (no unique {}*.{} match, \
+             found {} candidates) at {}",
+            canonical,
+            stem,
+            ext,
+            matches.len(),
+            model_dir.display()
+        )),
+    }
+}
+
 /// Borrowed decoder view implementing [`SegmentSource`], so the shared
 /// [`poll`] ordering runs against the real recognizer.
 struct SherpaSource<'a> {
@@ -212,27 +267,18 @@ pub struct SherpaEngine {
 
 impl SherpaEngine {
     /// Build a recognizer from a bundle directory holding `encoder.onnx`,
-    /// `decoder.onnx`, `joiner.onnx`, and `tokens.txt` (the layout
-    /// `ModelManager` downloads for bundle models). Greedy decoding with
-    /// endpoint rules at the C-API defaults (2.4/1.2/20 s — Rust-side 0.0
-    /// values are substituted via `SHERPA_ONNX_OR`, verified safe).
+    /// `decoder.onnx`, `joiner.onnx`, and `tokens.txt` — canonical names
+    /// first, else a unique `<stem>*.onnx` prefix match
+    /// ([`resolve_model_file`]; HF repos with long epoch-named files). This
+    /// is the layout `ModelManager` downloads for bundle models. Greedy
+    /// decoding with endpoint rules at the C-API defaults (2.4/1.2/20 s —
+    /// Rust-side 0.0 values are substituted via `SHERPA_ONNX_OR`, verified
+    /// safe).
     pub fn new(model_dir: &Path) -> Result<Self> {
-        let resolve = |name: &str| -> Result<PathBuf> {
-            let path = model_dir.join(name);
-            if path.is_file() {
-                Ok(path)
-            } else {
-                Err(anyhow!(
-                    "sherpa model bundle missing {} at {}",
-                    name,
-                    path.display()
-                ))
-            }
-        };
-        let encoder = resolve(ENCODER_FILE)?;
-        let decoder = resolve(DECODER_FILE)?;
-        let joiner = resolve(JOINER_FILE)?;
-        let tokens = resolve(TOKENS_FILE)?;
+        let encoder = resolve_model_file(model_dir, ENCODER_FILE)?;
+        let decoder = resolve_model_file(model_dir, DECODER_FILE)?;
+        let joiner = resolve_model_file(model_dir, JOINER_FILE)?;
+        let tokens = resolve_model_file(model_dir, TOKENS_FILE)?;
 
         let config = OnlineRecognizerConfig {
             model_config: OnlineModelConfig {
@@ -583,4 +629,11 @@ impl SherpaEngine {
         self.harvested_since_launch = false;
         self.last_emit_instant = None;
     }
+}
+
+// Resolver tests are in a separate file to keep this module lean (repo
+// precedent: `include!`-style test modules). Pure path logic — no ONNX.
+#[cfg(test)]
+mod tests {
+    include!("engine_resolve_tests.rs");
 }

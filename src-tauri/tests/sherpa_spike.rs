@@ -19,13 +19,16 @@
 //!
 //! Asserts: non-empty final text, per-segment timestamps non-decreasing, and
 //! committed text growing monotonically (prefix-extension) across
-//! endpoint harvest+reset cycles. Prints RTF and per-chunk decode timings.
+//! endpoint harvest+reset cycles. Prints RTF, per-chunk decode timings, and
+//! the median inter-emission gap (the model's live chunk cadence).
+//! Additionally, when `HANDY_SHERPA_MAX_CADENCE_MS` is set, the median
+//! inter-emission must meet it (the Zipformer EN 320 ms model run sets 400).
 
 #![cfg(target_os = "macos")]
 // (gated: sherpa-onnx is a macOS-target dependency — the file must not
 // compile on other targets, independently of the env-var runtime gate)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hound::WavReader;
@@ -73,15 +76,73 @@ fn required_env(name: &str) -> Option<String> {
     }
 }
 
+/// Resolve a bundle file in `model_dir` the same way the production engine
+/// does (`sherpa::engine::resolve_model_file`): canonical name first, else
+/// a UNIQUE `<stem>*<ext>` prefix match. Duplicated here because the spike
+/// deliberately exercises the raw `sherpa_onnx` API (not the handy lib),
+/// while the model dirs it is pointed at may be HF caches with long
+/// epoch-named files (Zipformer EN 320 ms model).
+fn resolve_bundle_file(model_dir: &Path, canonical: &str) -> PathBuf {
+    let canonical_path = model_dir.join(canonical);
+    if canonical_path.is_file() {
+        return canonical_path;
+    }
+    let (stem, ext) = canonical
+        .rsplit_once('.')
+        .unwrap_or_else(|| panic!("{canonical} has no extension"));
+    if ext != "onnx" {
+        panic!(
+            "sherpa bundle missing {} at {}",
+            canonical,
+            canonical_path.display()
+        );
+    }
+    let matches: Vec<PathBuf> = std::fs::read_dir(model_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", model_dir.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with(stem) && n.ends_with(ext)
+            })
+        })
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected a unique {stem}*.{ext} in {}: {:?}",
+        model_dir.display(),
+        matches
+    );
+    matches.into_iter().next().unwrap()
+}
+
 fn build_recognizer(model_dir: &Path) -> OnlineRecognizer {
     let cfg = OnlineRecognizerConfig {
         model_config: sherpa_onnx::OnlineModelConfig {
             transducer: OnlineTransducerModelConfig {
-                encoder: Some(model_dir.join("encoder.onnx").display().to_string()),
-                decoder: Some(model_dir.join("decoder.onnx").display().to_string()),
-                joiner: Some(model_dir.join("joiner.onnx").display().to_string()),
+                encoder: Some(
+                    resolve_bundle_file(model_dir, "encoder.onnx")
+                        .display()
+                        .to_string(),
+                ),
+                decoder: Some(
+                    resolve_bundle_file(model_dir, "decoder.onnx")
+                        .display()
+                        .to_string(),
+                ),
+                joiner: Some(
+                    resolve_bundle_file(model_dir, "joiner.onnx")
+                        .display()
+                        .to_string(),
+                ),
             },
-            tokens: Some(model_dir.join("tokens.txt").display().to_string()),
+            tokens: Some(
+                resolve_bundle_file(model_dir, "tokens.txt")
+                    .display()
+                    .to_string(),
+            ),
             num_threads: 1,
             ..Default::default()
         },
@@ -97,18 +158,22 @@ fn build_recognizer(model_dir: &Path) -> OnlineRecognizer {
 
 /// The full streaming protocol under test: chunked feed → decode → partial
 /// read → endpoint harvest + reset, then the padded final flush.
-/// Returns (committed_segments, final_text, all_absolute_token_times_ms).
+/// Returns (committed_segments, final_text, all_absolute_token_times_ms,
+/// emission_times_ms) — the last entry records the fed-audio time (ms) at
+/// which NEW tokens first appeared in the cumulative hypothesis, i.e. the
+/// live emission cadence the model's chunking produces.
 /// Panics (test failure) on any protocol invariant violation.
 #[allow(clippy::too_many_arguments)]
 fn run_stream(
     recognizer: &OnlineRecognizer,
     samples: &[f32],
     sample_rate: u32,
-) -> (String, String, Vec<u64>) {
+) -> (String, String, Vec<u64>, Vec<u64>) {
     let stream = recognizer.create_stream();
     let chunk_len = (sample_rate / 1000 * CHUNK_MS) as usize;
     let mut committed: String = String::new();
     let mut absolute_ms: Vec<u64> = Vec::new();
+    let mut emission_times_ms: Vec<u64> = Vec::new();
     let mut decode_ms_total = 0.0f64;
     let mut chunk_count = 0usize;
     // App-side audio clock: total samples fed, and the per-segment offset
@@ -151,11 +216,19 @@ fn run_stream(
                 tokens_recorded,
                 &mut absolute_ms,
             );
-            tokens_recorded = result
+            let recorded = result
                 .timestamps
                 .as_ref()
                 .map(|t| t.len())
                 .unwrap_or(tokens_recorded);
+            if recorded > tokens_recorded {
+                // New tokens appeared on this chunk: an emission. The gap
+                // between consecutive emissions is the model's live chunk
+                // cadence (~320 ms for the 2023-06-26 zipformer, ~1.28 s
+                // for Kroko).
+                emission_times_ms.push(fed_samples * 1000 / sample_rate as u64);
+            }
+            tokens_recorded = recorded;
             if let Some(last) = absolute_ms.last() {
                 last_absolute_ms = *last;
             }
@@ -219,7 +292,7 @@ fn run_stream(
             0.0
         }
     );
-    (committed, final_text, absolute_ms)
+    (committed, final_text, absolute_ms, emission_times_ms)
 }
 
 /// Absolute token time = app-side segment offset + timestamps[i] — ONLY the
@@ -295,7 +368,8 @@ fn kroko_streaming_spike() {
     );
 
     let decode_started = Instant::now();
-    let (committed, final_text, absolute_ms) = run_stream(&recognizer, &samples, sample_rate);
+    let (committed, final_text, absolute_ms, emission_times_ms) =
+        run_stream(&recognizer, &samples, sample_rate);
     let decode_elapsed = decode_started.elapsed().as_secs_f64();
     let rtf = decode_elapsed / duration_s;
     println!("spike: committed segments: {:?}", committed.trim());
@@ -310,6 +384,39 @@ fn kroko_streaming_spike() {
         absolute_ms.first().copied().unwrap_or(0),
         absolute_ms.last().copied().unwrap_or(0)
     );
+
+    // Emission cadence: the gaps between successive new-token appearances
+    // ARE the model's live chunk cadence. Median is robust to endpoint
+    // silences (which stretch one gap by design). When
+    // HANDY_SHERPA_MAX_CADENCE_MS is set, the median must meet it — the
+    // 320 ms model run sets 400; unset (Kroko regression, CI) only prints.
+    let mut gaps: Vec<u64> = emission_times_ms
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    gaps.sort_unstable();
+    let median_gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+    println!(
+        "spike: {} emissions, median inter-emission {} ms",
+        emission_times_ms.len(),
+        median_gap
+    );
+    if let Ok(max_cadence) = std::env::var("HANDY_SHERPA_MAX_CADENCE_MS") {
+        let max_cadence: u64 = max_cadence
+            .parse()
+            .expect("HANDY_SHERPA_MAX_CADENCE_MS must be a number (ms)");
+        assert!(
+            emission_times_ms.len() >= 4,
+            "expected several live emissions, got {}",
+            emission_times_ms.len()
+        );
+        assert!(
+            median_gap <= max_cadence,
+            "median inter-emission {} ms exceeds the expected live cadence {} ms",
+            median_gap,
+            max_cadence
+        );
+    }
 
     // 1. The model must produce real text for this speech sample.
     let combined = format!("{}{}", committed.trim(), final_text.trim());
