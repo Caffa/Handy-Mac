@@ -33,6 +33,10 @@
 //! land post-harvest via the committed revision path once the live stream
 //! has committed them (the Telegram model).
 
+// The parent protocol's harvest-rebase latency const (chunk-16 right
+// context): shared here for the boundary-straddler addition guard — never
+// duplicate the value.
+use super::CHUNK_LATENCY_MS;
 use super::{SegmentResult, StreamProtocol, WordTiming};
 
 /// A committed-word rewrite applies only when the re-decode proposed the
@@ -266,10 +270,26 @@ impl StreamProtocol {
             } else {
                 // Addition beyond the old tail: the segment boundary is
                 // the anchor (committed content predates the open
-                // segment). An open-classified addition is DROPPED: it
-                // describes audio the live stream owns and is already
-                // displaying (or will display at its own cadence).
+                // segment). An open-classified addition (start at/after
+                // the boundary) is DROPPED — it describes audio the live
+                // stream owns and is already displaying.
+                //
+                // Boundary-straddler guard: an addition starting within
+                // the last [`CHUNK_LATENCY_MS`] before the boundary is
+                // DROPPED even though its audio genuinely predates the
+                // boundary. At a rule3 mid-speech cut (every 15 s, no
+                // silence requirement) the old segment never emitted a
+                // word straddling the decoded edge; after the harvest the
+                // live stream re-decodes it in the NEW segment (start ≈
+                // boundary → open), so a pass copy installed here would
+                // duplicate it on the display until the next harvest (deep
+                // review `research/live-primary-deep-review.md` §1A). An
+                // EMITTED committed word can never be an addition (it
+                // would agree positionally), so the guard only defers
+                // genuine boundary-adjacent pass-splits by one segment —
+                // the accepted delayed-correction model.
                 candidate.start_ms < self.segment_offset_ms
+                    && candidate.start_ms <= self.segment_offset_ms.saturating_sub(CHUNK_LATENCY_MS)
             };
             if !is_committed {
                 continue;

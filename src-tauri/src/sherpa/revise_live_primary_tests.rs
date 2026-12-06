@@ -115,6 +115,73 @@ fn open_classified_pass_additions_are_dropped_not_queued() {
 }
 
 #[test]
+fn boundary_straddler_addition_is_dropped_no_duplicate() {
+    // Deep-review §1A (rule3 mid-speech cut): a word straddling the
+    // decoded edge at harvest is re-emitted by the live stream in the NEW
+    // segment (start ≈ boundary → open). The pass's copy of the same word
+    // starts genuinely BEFORE the boundary (committed-classified), but
+    // installing it as an ADDITION would duplicate the live copy on the
+    // display until the next harvest. The straddler guard drops additions
+    // within CHUNK_LATENCY_MS (640 ms) before the boundary; the correction
+    // of the existing committed word still applies.
+    let mut protocol = StreamProtocol::new();
+    protocol.on_audio(16_000 * 3);
+    protocol.ingest(Some(&seg(&["▁first", "▁second"], &[0.1, 0.3])));
+    protocol.harvest(); // first@100, second@300, segment offset 2360
+
+    // Full agreement + a committed correction + a straddler addition at
+    // 2100 ms (within 2360 − 640 = 1720 .. 2360 → guard-dropped).
+    let proposal = seg(
+        &["▁first", "▁sekond", "▁straddle"],
+        &[0.1, 0.3, 2.1],
+    );
+    assert_eq!(
+        protocol.revise_window(&proposal, 0),
+        ReviseOutcome::NoChange
+    );
+    assert_eq!(
+        protocol.revise_window(&proposal, 0),
+        ReviseOutcome::CommittedRevised
+    );
+    let snapshot = protocol.snapshot();
+    // The correction landed; the straddler addition did NOT — no
+    // duplicate word awaiting the live re-emit.
+    assert_eq!(snapshot.committed, "first sekond");
+    assert_eq!(snapshot.tentative, "");
+    assert_monotonic(&snapshot);
+    assert_join_invariant(&snapshot);
+}
+
+#[test]
+fn mid_segment_pass_split_addition_still_installs() {
+    // Control for the straddler guard: a genuine pass-split addition whose
+    // audio sits well before the boundary (> CHUNK_LATENCY_MS) is real
+    // committed content the live stream will never re-emit — it must still
+    // install.
+    let mut protocol = StreamProtocol::new();
+    protocol.on_audio(16_000 * 3);
+    protocol.ingest(Some(&seg(&["▁first", "▁second"], &[0.1, 0.3])));
+    protocol.harvest(); // first@100, second@300, segment offset 2360
+
+    // Same shape as the straddler test, but the addition starts at 1500 ms
+    // (≤ 2360 − 640 = 1720 → beyond the guard's reach of the boundary).
+    let proposal = seg(&["▁first", "▁sekond", "▁split"], &[0.1, 0.3, 1.5]);
+    assert_eq!(
+        protocol.revise_window(&proposal, 0),
+        ReviseOutcome::NoChange
+    );
+    assert_eq!(
+        protocol.revise_window(&proposal, 0),
+        ReviseOutcome::CommittedRevised
+    );
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.committed, "first sekond split");
+    assert_eq!(snapshot.tentative, "");
+    assert_monotonic(&snapshot);
+    assert_join_invariant(&snapshot);
+}
+
+#[test]
 fn deferred_pass_changes_nothing_and_ingest_stays_alive() {
     // A committed correction that clears the text gate but not yet the
     // hysteresis streak changes nothing display-wise — and the live ingest
