@@ -4,7 +4,8 @@
 //! One `SherpaEngine` per streaming session. Ownership IS the lifetime: the
 //! engine owns the recognizer + stream, and dropping it (e.g. the session's
 //! engine slot being cleared) frees the native decoder — that drop is the
-//! cancel path. `finalize` consumes the engine.
+//! cancel path. `finalize` recycles the engine IN PLACE (fresh stream +
+//! zeroed protocol state) so the model stays warm for the next session.
 //!
 //! Decode loop — the exact ordering verified by `tests/sherpa_spike.rs` and
 //! `research/sherpa-onnx-api-and-models.md` §2.3:
@@ -322,10 +323,12 @@ impl SherpaEngine {
 
     /// Flush and finish the stream: pad trailing silence (without it the
     /// last words are lost — spike-verified), signal EOF, drain the decoder,
-    /// and fold the open segment into the committed prefix. Consumes the
-    /// engine (the recognizer drops with it — the model reload runs through
-    /// the normal `load_model` path before the next session).
-    pub fn finalize(mut self) -> StreamSnapshot {
+    /// and fold the open segment into the committed prefix. Returns the
+    /// final snapshot and then recycles the engine IN PLACE — a fresh
+    /// `OnlineStream` from the still-loaded recognizer plus zeroed protocol
+    /// and bookkeeping state, so the next session starts exactly like a
+    /// freshly constructed engine but skips the ~1 s model reload.
+    pub fn finalize(&mut self) -> StreamSnapshot {
         let pad = (SAMPLE_RATE as f32 * TAIL_PAD_SECONDS) as usize;
         self.stream
             .accept_waveform(SAMPLE_RATE as i32, &vec![0.0; pad]);
@@ -340,6 +343,23 @@ impl SherpaEngine {
         };
         self.protocol.ingest(source.segment().as_ref());
         self.protocol.drain_open_into_committed();
-        self.protocol.snapshot()
+        let snapshot = self.protocol.snapshot();
+        self.recycle();
+        snapshot
+    }
+
+    /// Reset the engine for its next streaming session without dropping the
+    /// recognizer (keep-warm): new stream, new protocol, zeroed state. The
+    /// recognizer owns the model; nothing here frees it.
+    fn recycle(&mut self) {
+        self.stream = self.recognizer.create_stream();
+        self.protocol = StreamProtocol::new();
+        self.fed_samples = 0;
+        self.samples_since_emit = 0;
+        self.last_emitted = None;
+        self.scratch = Vec::new();
+        self.scratch_start_sample = 0;
+        self.samples_since_redecode = 0;
+        self.skip_next_redecode = false;
     }
 }

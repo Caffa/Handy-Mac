@@ -28,7 +28,9 @@
 //!   individual feeds are logged so pass overruns are visible (backoff is
 //!   fine, the average carries the budget);
 //! - final committed text is non-empty and matches the spike's known
-//!   transcript prefix.
+//!   transcript prefix;
+//! - after finalize, feeding again behaves like a fresh session (keep-warm
+//!   recycle): committed starts empty and word start times restart near 0.
 
 #![cfg(target_os = "macos")]
 
@@ -333,4 +335,75 @@ fn sherpa_redecode_protocol() {
         EXPECTED_PREFIX
     );
     assert!(rtf < 1.0, "stream RTF {} ≥ 1.0 — cannot keep up", rtf);
+
+    // ── Keep-warm recycle: finalize() must leave the engine usable in place ──
+    // Feeding again after finalize must behave like a fresh session: the
+    // committed prefix starts EMPTY (a failed recycle would carry session 1's
+    // committed text over as a ghost "append") and word timings restart near
+    // 0 on the reset sample clock.
+    let session1_end_ms = state.fed_ms;
+    let mut state2 = TestState {
+        last_committed: String::new(),
+        last_committed_words: Vec::new(),
+        last_tentative_words: 0,
+        tentative_shrinks: 0,
+        fed_ms: 0,
+        last_fed_ms: 0,
+        commit_events: 0,
+        revisions: 0,
+        revised_words: 0,
+        revision_words_log: Vec::new(),
+    };
+    let mut first_recycled_snapshot: Option<StreamSnapshot> = None;
+    let mut recycled_min_word_ms = u64::MAX;
+    for chunk in samples.chunks(CHUNK_SAMPLES) {
+        state2.fed_ms = (state2.fed_ms + chunk.len() as u64 * 1000 / 16_000).min(u64::MAX - 1);
+        if let Some(snapshot) = engine.feed(chunk) {
+            if first_recycled_snapshot.is_none() {
+                first_recycled_snapshot = Some(snapshot.clone());
+            }
+            for word in snapshot
+                .committed_words
+                .iter()
+                .chain(&snapshot.tentative_words)
+            {
+                recycled_min_word_ms = recycled_min_word_ms.min(word.start_ms);
+            }
+            check_snapshot(&snapshot, &mut state2, "recycled feed");
+        }
+    }
+    let final2 = engine.finalize();
+    check_snapshot(&final2, &mut state2, "recycled finalize");
+    for word in final2.committed_words.iter().chain(&final2.tentative_words) {
+        recycled_min_word_ms = recycled_min_word_ms.min(word.start_ms);
+    }
+
+    assert!(
+        !final2.committed.trim().is_empty(),
+        "recycled engine produced no committed text in session 2"
+    );
+    assert!(
+        final2.committed.to_lowercase().contains(EXPECTED_PREFIX),
+        "recycled engine session 2 committed {:?} missing known transcript prefix {:?}",
+        final2.committed,
+        EXPECTED_PREFIX
+    );
+    let first_recycled =
+        first_recycled_snapshot.expect("recycled engine produced no snapshot in session 2");
+    assert!(
+        first_recycled.committed_words.is_empty(),
+        "recycled session did not start fresh: its first snapshot carried {} committed word(s) over from session 1",
+        first_recycled.committed_words.len()
+    );
+    assert!(
+        recycled_min_word_ms < 2_000,
+        "recycled session word times did not restart near 0: min start_ms {} (session 1 ended at {} ms)",
+        recycled_min_word_ms,
+        session1_end_ms
+    );
+    println!(
+        "protocol: recycled session 2 OK — {} commit events, {} revisions, \
+         first snapshot committed empty, min word {} ms",
+        state2.commit_events, state2.revisions, recycled_min_word_ms
+    );
 }

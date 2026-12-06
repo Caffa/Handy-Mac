@@ -46,6 +46,14 @@ const MAX_PENDING_STREAM_SAMPLES: usize = 30 * 16000;
 /// within ~100ms.
 const LIVE_STREAM_RELOAD_WAIT: Duration = Duration::from_secs(10);
 
+/// How long `start_stream` waits for a previous session's closing worker to
+/// clear the `active_stream_worker` flag. With detached finalize the worker
+/// no longer exits promptly at stop — it finishes the flush on its own
+/// thread while the next recording may already be arming. The sherpa flush
+/// is bounded by the engine's buffered audio, so 2 s covers the realistic
+/// exit window without holding up a genuine start.
+const CLOSING_STREAM_WORKER_WAIT: Duration = Duration::from_secs(2);
+
 /// Maximum time a caller will wait for an in-progress transcription to finish
 /// before declaring the slot busy. The watchdog below is independent and much
 /// larger to avoid killing legitimate long transcriptions.
@@ -616,7 +624,8 @@ impl TranscriptionManager {
         // A transcribe-cpp model stays loaded (in its worker) while it is
         // busy, so a batch run or stream in progress never reads as
         // "unloaded". The sherpa slot counts too: its engine sits in-process
-        // until finalize consumes it (see `run_sherpa_stream_worker`).
+        // across sessions — finalize recycles it in place and returns it to
+        // the slot warm (see `run_sherpa_stream_worker`).
         self.engine.loaded().is_some() || self.sherpa_loaded()
     }
 
@@ -1347,9 +1356,30 @@ impl TranscriptionManager {
     /// `None` so the caller falls back to batch transcription. Frames sent
     /// before the stream begins queue on the channel and are not lost.
     pub fn start_stream(&self) {
-        if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
+        if self.router.is_open() {
             warn!("start_stream called while a stream worker is already active");
             return;
+        }
+        if self.active_stream_worker.load(Ordering::Acquire) != 0 {
+            // Router closed but the previous session's worker is still
+            // exiting (finalizing/returning the engine). Wait (bounded) for
+            // it to clear the flag instead of silently dropping this
+            // session's captions — the START-KICK thread blocks on the
+            // manager lock upstream, so a silent return here loses the whole
+            // recording's live captions.
+            let deadline = Instant::now() + CLOSING_STREAM_WORKER_WAIT;
+            while self.active_stream_worker.load(Ordering::Acquire) != 0
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if self.active_stream_worker.load(Ordering::Acquire) != 0 {
+                warn!(
+                    "start_stream: previous stream worker still active after {:?}; dropping this session's captions",
+                    CLOSING_STREAM_WORKER_WAIT
+                );
+                return;
+            }
         }
         let worker_id = self.next_stream_worker_id.fetch_add(1, Ordering::Relaxed);
         if self
@@ -1691,9 +1721,10 @@ impl TranscriptionManager {
 
     /// Stream a sherpa bundle model through the in-process engine. Takes the
     /// engine out of the slot for the session so a concurrent unload can't
-    /// drop it mid-stream. Finalize consumes the engine (`SherpaEngine::
-    /// finalize`); cancel returns it to the slot so the model stays loaded.
-    /// Emissions reuse the Moonshine preview pipeline (Chinese-script
+    /// drop it mid-stream. Finalize recycles the engine in place
+    /// (`SherpaEngine::finalize`) and returns it to the slot so the next
+    /// session reuses the warm model; cancel likewise returns it. Emissions
+    /// reuse the Moonshine preview pipeline (Chinese-script
     /// conversion + `emit_stream_text`), attaching word timings only when
     /// voice-insert tokens are inactive. Text is display-only — the final
     /// paste path is the caller's unchanged batch flow.
@@ -1765,7 +1796,7 @@ impl TranscriptionManager {
                     // that prefix now holds the full text.
                     let text = snapshot.committed;
                     info!(
-                        "Live sherpa stream finalized ({} chars); next session loads fresh",
+                        "Live sherpa stream finalized ({} chars); engine recycled in place, model stays warm",
                         text.chars().count()
                     );
                     let _ = reply.send(Ok(Some(FinalizedStreamText {
@@ -1777,9 +1808,11 @@ impl TranscriptionManager {
                         // non-vocabulary transcribe-cpp models.
                         custom_words_prompted: false,
                     })));
-                    // `finalize` consumed the engine — the slot stays empty
-                    // and the next sherpa session reloads in the background
-                    // (init ≈1 s, off the recording hot path).
+                    // `finalize` recycled the engine in place — return it to
+                    // the slot so the next session skips the ~1 s reload
+                    // (never resurrecting it over an unload/model switch
+                    // that won the race).
+                    self.reinsert_sherpa_engine(engine, model_id);
                     return;
                 }
                 // Cancel: the engine is still loaded — return it to the
@@ -1848,6 +1881,18 @@ impl TranscriptionManager {
         drain_until_finalize(rx);
     }
 
+    /// Take the finalize handshake off the router: close the channel to new
+    /// feeds, send `Finalize`, and return the reply receiver. `None` when no
+    /// stream is active or the worker already exited (send fails).
+    fn begin_finalize(&self) -> Option<mpsc::Receiver<StreamFinalizeReply>> {
+        let tx = self.router.take()?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx.send(StreamCmd::Finalize(reply_tx)).is_err() {
+            return None;
+        }
+        Some(reply_rx)
+    }
+
     /// Flush the active stream and return its final, post-filtered text.
     ///
     /// `Ok(None)` means no usable stream result exists and the caller should
@@ -1857,13 +1902,9 @@ impl TranscriptionManager {
     /// itself by the audio it still has to decode (a hung worker is killed at
     /// that deadline and reported as no result).
     pub fn finalize_stream(&self) -> Result<Option<String>> {
-        let Some(tx) = self.router.take() else {
+        let Some(reply_rx) = self.begin_finalize() else {
             return Ok(None);
         };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(StreamCmd::Finalize(reply_tx)).is_err() {
-            return Ok(None);
-        }
         let finalized = match reply_rx.recv() {
             Ok(Ok(Some(finalized))) => finalized,
             Ok(Ok(None)) | Err(_) => return Ok(None),
@@ -1882,6 +1923,55 @@ impl TranscriptionManager {
 
         self.maybe_unload_immediately("streaming transcription");
         Ok(Some(filtered))
+    }
+
+    /// Fire-and-forget finalize for the recording stop flow: hand the flush
+    /// to a detached waiter and return immediately, so the batch
+    /// transcription (the paste path) is never queued behind the live
+    /// stream's finalize. The live-captions text is display-only; the waiter
+    /// runs the same post-process + unload tail as [`Self::finalize_stream`]
+    /// on a manager CLONE — no outer manager mutex is held while waiting on
+    /// the reply (re-blocking that lock would stall the next session's
+    /// START-KICK). The wait is bounded by [`LIVE_STREAM_RELOAD_WAIT`]; on
+    /// timeout the waiter gives up while the worker completes on its own.
+    pub fn detach_finalize_stream(&self) {
+        let Some(reply_rx) = self.begin_finalize() else {
+            return;
+        };
+        let manager = self.clone();
+        thread::spawn(
+            move || match reply_rx.recv_timeout(LIVE_STREAM_RELOAD_WAIT) {
+                Ok(Ok(Some(finalized))) => {
+                    let settings = get_settings(&manager.app_handle);
+                    // Skip fuzzy correction if the model already got the words.
+                    let filtered = post_process_transcription_text(
+                        finalized.text,
+                        &settings,
+                        finalized.custom_words_prompted,
+                        &finalized.output_language,
+                        &finalized.supported_languages,
+                    );
+                    debug!(
+                        "Live captions stream finalized in background ({} chars)",
+                        filtered.chars().count()
+                    );
+                    manager.maybe_unload_immediately("streaming transcription");
+                }
+                Ok(Ok(None)) => {
+                    debug!("No live captions stream result (background finalize)");
+                }
+                Ok(Err(e)) => {
+                    warn!("Live captions stream background finalize failed: {}", e);
+                }
+                Err(_) => {
+                    warn!(
+                        "Live captions stream background finalize timed out after {:?} \
+                     (the worker completes on its own)",
+                        LIVE_STREAM_RELOAD_WAIT
+                    );
+                }
+            },
+        );
     }
 
     /// Abandon any active stream without producing text (e.g. on cancel).

@@ -470,33 +470,22 @@ impl super::ShortcutAction for TranscribeAction {
                 recording_result.is_some()
             );
 
-            // Finalize any live captions stream before running the main model's
-            // batch transcription. The live captions text is only for display:
-            // the authoritative final transcription always comes from the main
-            // selected_model below. We ignore the result here, but finalize
-            // flushes remaining buffered audio through the live captions model.
+            // Finalize the live captions stream WITHOUT blocking the paste
+            // path. The live-captions text is display-only: the authoritative
+            // final transcription always comes from the main selected_model
+            // below. `detach_finalize_stream` hands the flush to a detached
+            // waiter (post-process + unload run there; bounded by the
+            // manager's LIVE_STREAM_RELOAD_WAIT), so the batch transcription
+            // starts immediately instead of waiting behind the flush.
             if live_captions_enabled {
                 if let Some(ref live_tm) = live_captions_tm {
-                    let live = live_tm.clone();
-                    let finalize_result = tauri::async_runtime::spawn_blocking(move || {
-                        let guard = live.lock();
-                        guard.finalize_stream()
-                    })
-                    .await;
-                    match finalize_result {
-                        Ok(Ok(Some(_text))) => {
-                            debug!("Live captions stream finalized successfully");
-                        }
-                        Ok(Ok(None)) => {
-                            debug!("No live captions stream was active");
-                        }
-                        Ok(Err(e)) => {
-                            warn!("Live captions stream finalize failed: {}", e);
-                        }
-                        Err(e) => {
-                            warn!("Live captions stream finalize task panicked: {}", e);
-                        }
-                    }
+                    // Brief lock: only to grab a manager clone — no outer
+                    // mutex is held while the background waiter waits on the
+                    // finalize reply.
+                    let guard = live_tm.lock();
+                    guard.detach_finalize_stream();
+                    drop(guard);
+                    debug!("Live captions stream finalize detached to background");
                 }
             }
 

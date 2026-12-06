@@ -207,6 +207,9 @@ impl TranscriptionManager {
         Ok(None)
     }
 
+    /// No-op in CI mock (finalize is display-only; nothing to detach).
+    pub fn detach_finalize_stream(&self) {}
+
     pub fn cancel_stream(&self) {}
 
     pub fn emit_stream_working(&self, _kind: StreamWorkKind) {}
