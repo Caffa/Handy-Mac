@@ -87,6 +87,9 @@ impl StreamRouter {
     /// No-op in the mock.
     pub fn feed(&self, _frame: &[f32]) {}
 
+    /// No-op in the mock.
+    pub fn begin_session(&self) {}
+
     /// No stream is ever pending or active in the mock.
     pub fn is_open(&self) -> bool {
         false

@@ -245,6 +245,11 @@ enum StreamCmd {
 /// per-frame callback (feeds frames). The recorder holds an `Arc<StreamRouter>`
 /// directly, so a frame with no stream pending costs a single relaxed atomic
 /// load — no Tauri state lookup, no mutex lock.
+///
+/// Lock protocol: `parked` is the outer lock; wherever both are held, the
+/// order is parked → tx (no path locks tx → parked, so no AB-BA cycle). The
+/// `open` flag transitions false↔true ONLY while holding `parked`, and
+/// `feed` re-checks `open` under `parked`.
 pub struct StreamRouter {
     /// Command channel to the active streaming worker, present from
     /// `start_stream` until `finalize_stream`/`cancel_stream`.
@@ -252,6 +257,12 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Frames fed while the channel was closed (the arm→`start_stream` window:
+    /// the capture arms immediately while the channel only opens on the
+    /// START-KICK thread after a contended manager lock). Parked here and
+    /// replayed in FIFO order by `open()`, capped drop-oldest like the stream
+    /// worker's `pending` buffer.
+    parked: Mutex<VecDeque<Vec<f32>>>,
 }
 
 impl StreamRouter {
@@ -259,42 +270,86 @@ impl StreamRouter {
         Self {
             tx: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            parked: Mutex::new(VecDeque::new()),
         }
     }
 
     /// Open a fresh command channel for a new streaming session, returning the
-    /// receiver the worker should drain. Caller must ensure no prior channel is
-    /// still open.
+    /// receiver the worker should drain. Frames parked while the channel was
+    /// closed are replayed into it first, in feed order. Caller must ensure no
+    /// prior channel is still open.
     fn open(&self) -> mpsc::Receiver<StreamCmd> {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
-        *self.tx.lock().unwrap() = Some(tx);
-        self.open.store(true, Ordering::Relaxed);
+        let mut parked = self.parked.lock().unwrap();
+        let replay: Vec<Vec<f32>> = parked.drain(..).collect();
+        if !replay.is_empty() {
+            debug!(
+                "Live preview: replaying {} parked sample(s) fed before the stream opened",
+                replay.iter().map(|c| c.len()).sum::<usize>()
+            );
+        }
+        // Hold the slot while replaying so a fast-path feed that already read
+        // `open == true` blocks on this lock and lands after the replay.
+        let mut slot = self.tx.lock().unwrap();
+        *slot = Some(tx);
+        for frame in replay {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(StreamCmd::Feed(frame));
+            }
+        }
+        self.open.store(true, Ordering::Release);
         rx
     }
 
     /// Take the sender out (closing the channel to new feeds). Returns the
     /// sender so the caller can send the final `Finalize`/`Cancel` command.
+    /// Any parked audio dies with the session (stop-before-`start_stream`,
+    /// cancels, worker early-exits).
     fn take(&self) -> Option<mpsc::Sender<StreamCmd>> {
-        self.open.store(false, Ordering::Relaxed);
+        let mut parked = self.parked.lock().unwrap();
+        self.open.store(false, Ordering::Release);
+        parked.clear();
         self.tx.lock().unwrap().take()
     }
 
     /// Drop the channel and mark closed without sending a final command (used
-    /// when the worker exits without a finalize/cancel handshake).
+    /// when the worker exits without a finalize/cancel handshake). Any parked
+    /// audio dies with the session.
     fn clear(&self) {
-        self.open.store(false, Ordering::Relaxed);
+        let mut parked = self.parked.lock().unwrap();
+        self.open.store(false, Ordering::Release);
+        parked.clear();
         *self.tx.lock().unwrap() = None;
     }
 
-    /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
-    /// single relaxed atomic load) when no stream is pending.
+    /// A recording session is starting (the capture just armed). Discard
+    /// anything parked from a prior session so stale audio can never lead the
+    /// next stream.
+    pub fn begin_session(&self) {
+        self.parked.lock().unwrap().clear();
+    }
+
+    /// Forward a 16 kHz frame to the active streaming worker. While no stream
+    /// is pending (the arm→`start_stream` window) the frame parks in `parked`
+    /// and is replayed by `open()` instead of being dropped.
     pub fn feed(&self, frame: &[f32]) {
-        if !self.open.load(Ordering::Relaxed) {
+        if self.open.load(Ordering::Relaxed) {
+            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
+            }
             return;
         }
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
+        let mut parked = self.parked.lock().unwrap();
+        if self.open.load(Ordering::Acquire) {
+            // open() ran between the unlocked check and this lock; our frame is
+            // chronologically after everything replayed (single feeder thread)
+            // — send directly.
+            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
+            }
+            return;
         }
+        ring_push(&mut parked, frame.to_vec(), MAX_PENDING_STREAM_SAMPLES);
     }
 
     /// Whether a stream is pending or active.

@@ -2389,9 +2389,10 @@ impl AudioRecordingManager {
             CaptureSinkConfig {
                 on_levels: Arc::clone(&self.on_levels),
                 on_audio: Arc::clone(&self.on_audio),
-                // The raw router seam runs on standing captures too —
-                // StreamRouter::feed() no-ops while no stream is open, so
-                // idle feeding is free.
+                // The raw router seam runs on standing captures too, but the
+                // feed itself is armed-gated: standing/idle frames never
+                // reach the StreamRouter (armed gate + parked buffering for
+                // session frames while the channel is closed).
                 on_raw_frame: self.raw_router_feed(),
                 noise_suppressor: self.noise_suppressor(),
                 control: Arc::clone(&self.capture),
@@ -2983,13 +2984,31 @@ impl AudioRecordingManager {
         })
     }
 
-    /// The raw pre-VAD frame feed for a dedicated live-captions model.
+    /// The raw pre-VAD frame feed for a dedicated live-captions model. The
+    /// router only sees armed/session frames: standing/idle frames are gated
+    /// out by `capture.armed`, the armed rising edge clears anything parked
+    /// from a prior session, and frames fed during the arm→`start_stream`
+    /// window are parked by the router and replayed when the stream opens.
     fn raw_router_feed(&self) -> Option<AudioFrameCallback> {
         let router = self
             .app_handle
             .try_state::<LiveCaptionsTranscriptionManager>()
             .map(|tm| tm.0.lock().stream_router())?;
-        Some(Arc::new(move |frame: &[f32]| router.feed(frame)))
+        let capture = Arc::clone(&self.capture);
+        let prev_armed = Arc::new(AtomicBool::new(false));
+        Some(Arc::new(move |frame: &[f32]| {
+            let armed = capture.armed.load(Ordering::Acquire);
+            if !armed {
+                prev_armed.store(false, Ordering::Release);
+                return;
+            }
+            if !prev_armed.swap(true, Ordering::AcqRel) {
+                // Armed rising edge: a new session is starting; the router
+                // drops anything parked from a prior session.
+                router.begin_session();
+            }
+            router.feed(frame);
+        }))
     }
 
     /// Replace the VAD implementation while idle. If the microphone stream is
