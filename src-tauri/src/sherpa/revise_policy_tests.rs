@@ -166,9 +166,13 @@ fn monotonic_starts_and_end_rebuild_across_revised_boundary() {
     // Window 200 ms: hello frozen; [world(committed), again(open)]
     // revisable. The proposal rewrites "world" → "now" (committed part)
     // and reapplies the open part; the frozen word stays untouched and the
-    // ends are rebuilt across the revised boundary.
+    // ends are rebuilt across the revised boundary. "again" is re-timed to
+    // 200 + 1460 = 1660 ms — agreeing with the live clock (1360 + 300) —
+    // because the reach-bounded install only replaces open words INSIDE
+    // the reading's coverage: the old artificial cross-clock disagreement
+    // (800 ms) would now sit beyond the reading's reach and be retained.
     protocol.on_audio(16_000 * 2);
-    let proposal = seg(&["▁now", "▁again"], &[0.4, 0.6]);
+    let proposal = seg(&["▁now", "▁again"], &[0.4, 1.46]);
     assert_eq!(
         protocol.revise_window(&proposal, 200),
         ReviseOutcome::TentativeReplaced
@@ -182,9 +186,9 @@ fn monotonic_starts_and_end_rebuild_across_revised_boundary() {
     assert_eq!(snapshot.committed, "hello now");
     assert_eq!(
         snapshot.committed_words,
-        vec![word("hello", 100, Some(600)), word("now", 600, Some(800))]
+        vec![word("hello", 100, Some(600)), word("now", 600, Some(1_660))]
     );
-    assert_eq!(snapshot.tentative_words, vec![word("again", 800, None)]);
+    assert_eq!(snapshot.tentative_words, vec![word("again", 1_660, None)]);
     assert_monotonic(&snapshot);
     assert_join_invariant(&snapshot);
 }

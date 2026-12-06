@@ -1,5 +1,26 @@
 # Architecture Decisions
 
+## 2026-12-07: Reach-bounded open-word install for re-decode passes
+
+### Status
+
+**Accepted**
+
+### Context
+
+On Dec 6 live captions silently deleted freshly-spoken words ("managed", "hungry"): a pass reading that reached LESS far than the live ingest had already displayed wiped those words. Root cause: both install sites (`replace_tentative_only` and `revise_with_committed` in `sherpa::revise`) replaced the whole tentative word list UNGATED, and a pass reading's reach legitimately lags the live display edge — live ingest emits on the Kroko chunk burst (~1.41 s of buffered audio), while a pass's reading ends where its decode reached, up to a chunk behind. The staleness gate could not catch this: the pass was fresh (its window end trailed the live edge within tolerance), it simply decoded less deeply than the display edge. Wholesale replacement was safe in the equal-reach world but wrong the moment pass reach and live display edge diverge.
+
+### Decision
+
+- **Install is reach-bounded** (commit this ADR): both pass-install sites replace only open words within the reading's coverage — `[base, last candidate word start + REVISION_REACH_TOLERANCE_MS (250 ms)]` — and retain open words beyond the reach limit. Retention is recomputed per pass; a later pass with longer reach (or the covering pass at the new 1.5 s tail pad) replaces the retained words when its reading covers them. The tolerance absorbs timing skew between the pass clock and the live word clock; `rebuild_tail_ends` heals the two splice junctions (ends are derived data, starts are the invariant).
+- **Total ingest retirement is deliberately kept** (`tokens_consumed = usize::MAX` at install): the live cumulative hypothesis is NOT append-only (sherpa can rescore or rewrite already-ingested words), so folding live tokens on top of installed pass words risks duplication; beyond-reach retention already preserves the words retirement would have deleted, and pass cadence (~300 ms) drives display freshness.
+- **The contract is pinned by tests**: `revise_reach_tests.rs` covers the subsumption and revision paths — beyond-reach retention, junction healing, reach-limit boundary (word start at/beyond the limit), empty-reading no-op, and committed-region interaction.
+
+### Reconsider when
+
+- A model with a larger encoder chunk ships: reach lag grows with chunk size, so `REVISION_REACH_TOLERANCE_MS` must be re-derived against the new chunk burst (the invariant is "tolerance ≥ one worst-case pass-behind-display gap", not the 250 ms constant).
+- Cross-clock skew > 250 ms between pass readings and live word times is observed. The failure signature is DIFFERENT from the deletion bug: too much tolerance duplicates words at the splice junction (a retained word overlapping the reading's last word), never silently deletes.
+
 ## 2026-12-07: Re-decode pass owns display cadence; pass tail pad ≥ encoder ChunkSize (T)
 
 ### Status

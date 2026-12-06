@@ -109,7 +109,8 @@ const CHUNK_LATENCY_MS: u64 = 640;
 #[derive(Debug, Default)]
 pub struct StreamProtocol {
     committed_words: Vec<WordTiming>,
-    /// Words of the open (un-harvested) segment.
+    /// Words of the open (un-harvested) segment. Words beyond a pass
+    /// reading's reach are retained on install — see `revise`.
     open_words: Vec<WordTiming>,
     /// Absolute-ms offset of the open segment on the audio timeline.
     segment_offset_ms: u64,

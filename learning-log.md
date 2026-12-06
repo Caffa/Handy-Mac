@@ -1,5 +1,16 @@
 # Handy-Fork Learning Log
 
+## Reach-bounded install: re-decode passes deleted words beyond their decode reach (2026-12-07)
+
+### Problem
+
+- Live captions silently deleted freshly-spoken words mid-speech ("managed", "hungry" on Dec 6): words appeared, then vanished one feed later with no error.
+
+### Root Cause / Fix
+
+- Both pass-install sites (`replace_tentative_only`, `revise_with_committed` in `sherpa/revise.rs`) replaced the whole tentative word list UNGATED, but a pass reading's reach legitimately lags the live display edge: live ingest emits on the Kroko chunk burst (~1.41 s buffered) while a pass's reading ends where its decode reached (0.5 s pad era, ≤ 1 chunk behind). The staleness gate can't catch this — the pass is fresh, just shallower than the display edge. Fix: reach-bounded merge with 250 ms tolerance (`REVISION_REACH_TOLERANCE_MS`) — passes replace only `[base, reach + tolerance]` and retain beyond; retention recomputed per pass, the covering pass replaces retained words later. Total ingest retirement (`tokens_consumed = usize::MAX`) is KEPT: the live cumulative hypothesis is not append-only (sherpa rescoring can rewrite ingested words), so folding live tokens on top of installed pass words would risk duplication.
+- Lesson: wholesale replacement of live display state by a lagging reader needs a coverage bound — "the reader saw less than the display shows" is a normal condition, not an error. And ends are derived data (`rebuild_tail_ends` heals the splice junctions); word starts are the invariant to preserve.
+
 ## Kroko live captions updated in ~1.28 s word bursts: encoder chunk quantization, pass pad, hysteresis scope (2026-12-07)
 
 ### Problem
