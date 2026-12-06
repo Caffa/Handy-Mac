@@ -1,5 +1,18 @@
 # Handy-Fork Learning Log
 
+## Kroko live captions updated in ~1.28 s word bursts: encoder chunk quantization, pass pad, hysteresis scope (2026-12-07)
+
+### Problem
+
+- Kroko EN streaming live captions advanced in bursts of 4-6 words every ~1.28 s with visible lag; the 300 ms re-decode passes fixed errors but never made the display move faster. Full analysis: `research/kroko-live-caption-cadence-investigation.md`.
+
+### Root Cause / Fix
+
+- (1) DOMINANT: the Kroko encoder ONNX ships `T = 141` / `decode_chunk_len = 128` (10 ms frames → a decode needs 1.41 s buffered, advances the cursor 1.28 s), and the re-decode pass's 0.5 s tail pad let a pass decode through the live edge for only ~29% of block alignments (`IsReady` needs `frames_ready > last_block_start + ChunkSize`; the pad must exceed the full encoder chunk + feature-window margin). Pass readings ended at the live decoder's last chunk, so display cadence stayed quantized to the encoder's 1.28 s steps. Fix (dfb03d89): `PASS_TAIL_PAD_SECONDS = 1.5` — every pass decodes through the live edge and the ~300 ms pass cadence drives display. Measured on the test wav (env-gated `sherpa_protocol`, now paced ≈ realtime — a tight loop outruns pass decodes ~50x and drops EVERY pass at the 450 ms audio-space freshness gate, i.e. the pass path had never been exercised in CI): pre-fix 1 tentative growth event total (cold-start burst at fed 1500 ms); post-fix 9 post-cold-start events, first word displayed at fed 400 ms (was 1500), max gap 600 ms, RTF 0.83.
+- (2) The revision hysteresis compared ALL candidate texts across passes (whole window, including the growing open tail), so with the 1.5 s pad every pass's tail grew and the streak was pinned at 1 — committed corrections starved forever mid-speech. Fix (08373531): the streak compares the proposed COMMITTED region only (`new_tail[..new_tail_committed_count]`, computed after the merge); open-tail growth no longer resets it. Lesson: a stability counter must measure the thing it gates (the committed rewrite), not a superset that changes every pass.
+- (3) handy.log timestamps are second-resolution, hiding sub-second cadence. Fix (f51add14): `logging::mono_ms()`; `[D4-TRACE] emit_stream_text` gained `t=+…ms dt=…ms`, pass applied/dropped lines gained `t=+…ms`.
+- Lesson: a full-context re-decode can only refresh the display up to where its decode REACHES — pad it past the model's internal chunking (T), or its cadence silently degenerates to the model's. And an integration test with a tight feed loop can skip the async path it claims to cover (0 passes applied across the pass feature's whole history); pace test input arrival to production rates.
+
 ## D4 joined words root cause: standalone ▁ marker dropped in token folding (2026-12-06)
 
 ### Problem

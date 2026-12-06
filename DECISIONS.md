@@ -1,5 +1,30 @@
 # Architecture Decisions
 
+## 2026-12-07: Re-decode pass owns display cadence; pass tail pad ≥ encoder ChunkSize (T)
+
+### Status
+
+**Accepted**
+
+### Context
+
+The Kroko EN streaming encoder ships `T = 141` frames / `decode_chunk_len = 128` frames at a 10 ms frame shift: a decode only fires while `frames_ready > last_block_start + ChunkSize` (~1.41 s buffered) and each decode advances the cursor by 1.28 s of new audio (`online-recognizer-transducer-impl.h`, sherpa-onnx v2.0.3). The live decoder therefore yields new tokens in one burst per ~1.28 s of speech. The M3 re-decode pass (300 ms cadence, authoritative full-context reading of the ≤15 s rolling window applied via `revise_window`) was supposed to smooth this, but its tail pad was 0.5 s — sized for finalize-style "don't lose the last words", not for decoding THROUGH the live edge: at the worst mod-128 block alignment a pass needs pad ≥ ChunkSize (T ≈ 1410 ms) + feature-window margin, and 0.5 s covered only ~29% of alignments, so pass readings mostly ended at the live decoder's last chunk and display cadence stayed quantized to the encoder's steps (measured: exactly one tentative growth event on the 3.85 s test wav). Second finding: the revision hysteresis compared whole-window candidate texts across passes; with a live-edge-reaching pad every pass's open tail grows, which pinned the streak at 1 and starved mid-speech committed corrections. Analysis: `research/kroko-live-caption-cadence-investigation.md`.
+
+### Decision
+
+- **The re-decode pass owns display cadence.** `PASS_TAIL_PAD_SECONDS = 1.5` (commit dfb03d89) tails every pass (threaded and sync fallback): pad ≥ encoder ChunkSize (T) + margin, so every pass decodes through the live edge and display advances at the pass cadence (~300 ms + decode) regardless of the model's internal chunking. Finalize keeps its own `TAIL_PAD_SECONDS = 0.5` — it is paste-adjacent and display-only, not cadence-bearing.
+- **Hysteresis measures committed-region stability** (commit 08373531): the `REVISION_STABLE_PASSES` streak compares the proposed committed region only (`new_tail[..new_tail_committed_count]`), never the whole reading — open-tail growth between passes must not reset it.
+- **The contract is pinned by tests** (commit a1ac65b8): unit tests for the hysteresis scope; integration cadence assertions (≥ 6 post-cold-start tentative growth events, max fed-audio gap ≤ 900 ms, live-edge lag ≤ 1200 ms). The integration feed loop is paced ≈ realtime because the pass freshness gate is audio-space — a tight loop outruns pass decodes ~50× and drops every pass as stale, silently skipping the pass path (which is what happened across the pass feature's whole test history: 0 passes applied per run).
+- **Traceability** (commit f51add14): `logging::mono_ms()` stamps stream emissions (`t=+…ms dt=…ms`) and pass applies/drops with sub-second precision, since file log timestamps are second-resolution.
+
+Measured (Kroko test wav, env-gated `sherpa_protocol`): pre-fix 1 tentative growth event (encoder cold-start burst at fed 1500 ms, first word shown ≈ 1500 ms late); post-fix 9 post-cold-start growth events, max gap 600 ms, first word displayed at fed ≈ 400 ms, live-edge lag ≈ 0 ms, stream RTF 0.83, with all prior legality/feed-budget/prefix/recycle assertions unchanged.
+
+### Reconsider when
+
+- A model with different encoder geometry ships (different T, decode_chunk_len, or frame shift): re-derive the pad bound — the invariant is `pad > ChunkSize (T) + feature-window margin`, not the 1.5 s constant. A smaller-T Kroko export (typical streaming zipformer2 exports use T = 32 / shift = 8 → 80 ms steps) would let the pad shrink, shortening passes and tightening the freshness margin.
+- Pass decode wall time grows so ~2× decode staleness routinely exceeds `PASS_STALENESS_TOLERANCE_MS` (450 ms): most passes would drop and cadence degrades back toward burst behavior — lengthen the tolerance or shrink `SCRATCH_CAP_SAMPLES`.
+- Real-dictation churn complaints from the faster display (the pass now rewrites the tentative every ~300 ms): raise `EMIT_MIN_WALL_INTERVAL_MS` or emit only when a pass actually changed text more than the throttle floor.
+
 ## 2026-12-06: Off-thread sherpa re-decode passes with gated result application
 
 ### Status
