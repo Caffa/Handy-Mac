@@ -51,6 +51,7 @@ use specta_typescript::{BigIntExportBehavior, Typescript};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
 use env_filter::Builder as EnvFilterBuilder;
+use managers::audio::should_attach_router;
 use managers::audio::AudioRecordingManager;
 use managers::history::HistoryManager;
 use managers::model::ModelManager;
@@ -324,6 +325,23 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(recording_manager.clone());
     app_handle.manage(recording_manager.usb_watchdog.clone());
     app_handle.manage(model_manager.clone());
+
+    // Re-sync the live-captions router gate with the authoritative registry
+    // capability source. The constructor's snapshot could only consult the
+    // bundled static catalog (ModelManager is not managed yet during
+    // AudioRecordingManager::new), so a registry-capable custom GGUF id
+    // absent from the catalog would otherwise start with router_attached =
+    // false while the [START-KICK] path opens the live router stream —
+    // concurrent double partial captions. Safe here: no recording is active
+    // and the mic stream is not open yet, so the refresh_standing_capture
+    // inside set_router_attached early-returns; the standing capture is
+    // created by start_microphone_stream on its way out. With this, ONE
+    // capability source (the registry) governs router attachment across
+    // init (provisional snapshot → corrected), settings change, and kick.
+    recording_manager.set_router_attached(should_attach_router(
+        &settings::get_settings(app_handle).live_captions_model,
+        |id| model_manager.model_supports_streaming(id),
+    ));
     // Store the streaming cancel flag separately so it can be accessed without
     // acquiring the TranscriptionManager mutex. This prevents blocking when:
     // 1. Streaming callback holds TM lock during transcription (seconds)

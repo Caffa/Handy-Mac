@@ -1051,11 +1051,17 @@ impl AudioRecordingManager {
         // targets the right transcription manager. Both seams are always
         // built so the runtime toggle never needs a stream recreation.
         let live_captions_model = settings.live_captions_model.clone();
-        // Capability-aware at construction too. The ModelManager registry is
-        // not managed yet this early (lib.rs constructs it after this
-        // manager), so the bundled catalog is the available source; custom
-        // ids absent from the catalog start in main-model mode, which is
-        // the safe direction (batch captions work) versus a doomed stream.
+        // Capability-aware at construction, but PROVISIONAL: the
+        // ModelManager registry is not managed yet this early (lib.rs
+        // constructs it after this manager), so only the bundled catalog is
+        // consulted here and catalog-absent ids start in main-model mode.
+        // lib.rs re-syncs this flag via set_router_attached with the
+        // registry-based source right after managing both managers, so the
+        // registry governs every config before any event flows. One
+        // capability source across init (provisional → corrected), the
+        // settings-change command, and [START-KICK]: divergent sources made
+        // custom streaming models run batch gate + live router at once
+        // (double partial captions).
         let router_attached = should_attach_router(
             &live_captions_model,
             crate::catalog::catalog_supports_streaming,
@@ -3817,6 +3823,19 @@ mod tests {
         // A stored batch-only id (e.g. Parakeet) must not attach a doomed
         // stream — captions fall back to the main model instead.
         assert!(!should_attach_router("parakeet-v3", |_| false));
+    }
+
+    #[test]
+    fn should_attach_router_registry_source_governs_catalog_absent_id() {
+        // A custom GGUF id absent from the bundled catalog but
+        // streaming-capable per the ModelManager registry (GGUF probe):
+        // the registry source governs the post-init re-sync, so the router
+        // attaches — while the catalog-only construction snapshot (second
+        // assert) is the provisional value that re-sync corrects. The two
+        // sources must never diverge in effect: the registry wins.
+        let custom_id = "custom/my-streaming-model.gguf";
+        assert!(should_attach_router(custom_id, |id| id == custom_id));
+        assert!(!should_attach_router(custom_id, |_| false));
     }
 
     #[test]
