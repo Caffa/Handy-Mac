@@ -22,10 +22,16 @@
 //! tentative is replaced authoritatively and committed words INSIDE the
 //! window (the revision horizon — the last ~15 s of fed audio, frozen
 //! beyond) may be rewritten under the hysteresis policy (see
-//! `sherpa::revise`). The pass thread serializes passes (one job at a
-//! time) and the engine launches at most one pass per session instant, so
-//! passes never overlap; a session's in-flight pass whose window went
-//! stale or crossed a harvest is dropped at completion.
+//! `sherpa::revise`).
+//!
+//! Pass-serialization invariant: ONE session-lifetime pass thread processes
+//! jobs strictly sequentially, and the engine launches at most one pass per
+//! instant (`pass_in_flight`) — passes never overlap each other or the live
+//! decode. `StreamProtocol` is only mutated on the feed caller's thread. A
+//! completed pass applies only when it is the in-flight seq, its window is
+//! still fresh (`PASS_STALENESS_TOLERANCE_MS`), and no harvest happened
+//! since launch — everything else drops by design (stale application would
+//! delete live words).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,9 +148,8 @@ pub struct SherpaEngine {
     scratch_start_sample: u64,
     /// Audio fed since the last re-decode pass, for the cadence.
     samples_since_redecode: usize,
-    /// Set when a pass overran its budget; skips the next scheduled pass.
-    /// Synchronous-fallback path only — the off-thread path gates launches
-    /// on `pass_in_flight` instead (in-flight gating subsumes the backoff).
+    /// Set when a sync-fallback pass overran its budget; skips the next
+    /// slot (off-thread path gates launches on `pass_in_flight` instead).
     skip_next_redecode: bool,
     /// Off-thread re-decode runner (pass thread + channels); see
     /// [`RedecodeRunner`] / `sherpa::redecode`.
@@ -241,17 +246,16 @@ impl SherpaEngine {
     }
 
     /// Feed one 16 kHz mono PCM chunk, decode the live stream, schedule the
-    /// periodic authoritative re-decode pass, and drain the protocol. The
-    /// cycle order: harvest completed off-thread passes → ingest live →
-    /// endpoint harvest → snapshot, with the pass LAUNCH slot between the
-    /// live decode drain and the poll. Returns a snapshot when there is
-    /// something new to show: any committed growth always emits;
-    /// tentative-only changes emit at most once per ~100 ms of audio AND
-    /// ~80 ms of wall clock so the event channel stays light.
+    /// periodic authoritative re-decode pass, and drain the protocol. Cycle
+    /// order: harvest completed off-thread passes → ingest live → endpoint
+    /// harvest → snapshot, with the pass LAUNCH slot between the live decode
+    /// drain and the poll. Returns a snapshot when there is something new to
+    /// show: any committed growth always emits; tentative-only changes emit
+    /// at most once per ~100 ms of audio AND ~80 ms of wall clock so the
+    /// event channel stays light.
     pub fn feed(&mut self, pcm: &[f32]) -> Option<StreamSnapshot> {
-        // Completed off-thread passes are applied BEFORE this chunk's live
-        // decode, under the redecode gates: a revision and the chunk's
-        // fresh live tokens then land in strictly ordered protocol state.
+        // Completed off-thread passes apply BEFORE this chunk's live decode
+        // (redecode gates): revision and fresh live tokens land ordered.
         let mut changed = self.poll_pass_results();
 
         self.stream.accept_waveform(SAMPLE_RATE as i32, pcm);
@@ -348,10 +352,9 @@ impl SherpaEngine {
     }
 
     /// Poll for completed off-thread passes and apply/drop their readings
-    /// per [`pass_decision`]'s gates. Returns true when any applied reading
-    /// changed the protocol (snapshot synthesis must fire). Runs on the
-    /// feed caller's thread — the pass thread never touches
-    /// [`StreamProtocol`].
+    /// per [`pass_decision`]'s gates (feed caller's thread only — the pass
+    /// thread never touches [`StreamProtocol`]). Returns true when any
+    /// applied reading changed the protocol (snapshot synthesis must fire).
     fn poll_pass_results(&mut self) -> bool {
         let mut changed = false;
         while let Some(result) = self.redecode.try_recv_result() {
@@ -387,9 +390,8 @@ impl SherpaEngine {
         changed
     }
 
-    /// Apply one completed pass's reading: the authoritative window
-    /// revision (`revise_window`), mirroring the synchronous pass's tail.
-    /// Returns true when the protocol changed.
+    /// Apply one completed pass's reading: `revise_window`, mirroring the
+    /// synchronous pass's tail. Returns true when the protocol changed.
     fn apply_pass_result(&mut self, result: &PassResult) -> bool {
         let Some(segment) = result.segment.as_ref() else {
             return false;

@@ -1,5 +1,35 @@
 # Architecture Decisions
 
+## 2026-12-06: Off-thread sherpa re-decode passes with gated result application
+
+### Status
+
+**Accepted**
+
+### Context
+
+The 2026-12-05 sherpa ADR ran the periodic full-context re-decode pass synchronously inside `SherpaEngine::feed`: every 300 ms of fed audio, the feed thread decoded a ≤15 s window before returning. On the Kroko EN model that blocked a feed for up to ~500 ms (1 ORT thread), starving live-caption ingest mid-sentence — visible as captions freezing in bursts. Raising the intra-op thread pool (`SHERPA_NUM_THREADS = 4`, commit eab263f2) shrank but did not remove the stall (122 ms max). Moving the decode off the feed path creates the classic async-revision hazards: results arrive late (possibly after the window's audio has aged past the live edge), arrive after a session recycle, and arrive after an endpoint harvest has rebased the segment clock.
+
+### Decision
+
+`SherpaEngine` hands window snapshots to a session-lifetime pass thread (`sherpa::redecode::RedecodeRunner`) and applies completed readings at a later feed under pure `pass_decision` gates (commit ef714d8d):
+
+- **State ownership**: the pass thread owns ONLY an `Arc<OnlineRecognizer>` clone plus job/result channels — it produces a raw `SegmentResult` and never touches `StreamProtocol`. All protocol mutation (revise + snapshot synthesis) happens on the feed caller's thread, so the protocol stays single-threaded by construction. The engine owns the `Arc`; the thread's clone keeps the model alive only until the engine drops and the channel closes (bounded by one in-flight pass's decode), preserving the drop-as-cancel path.
+- **Versioning rules**: every job carries a monotonic `seq` from `pass_seq`, which is NEVER reset across session recycles. Exactly one pass is in flight (`pass_in_flight`); a completed result applies only when `seq == pass_in_flight` and `seq > last_applied_seq` (defensive floor), so pre-recycle leftovers and duplicates are dropped by construction. In-flight gating subsumed the old `skip_next_redecode` budget backoff: a cadence slot due while a pass runs resets the counter and waits instead of skipping.
+- **Freshness gate** (`PASS_STALENESS_TOLERANCE_MS = 450`): a result whose window end trails the live fed-sample edge by more than the tolerance is dropped. This is load-bearing, not cosmetic: `revise_window` replaces the tentative wholesale assuming the pass saw audio up to the live edge, so a stale application DELETES words spoken after the snapshot and leaves live ingest retired until the next pass — visible flicker. Slow passes are dropped and re-launched, never applied late.
+- **Harvest gate**: an endpoint harvest since launch rebased the segment clock the reading was aligned against; its result is dropped (`harvested_since_launch`).
+- **Emit throttle**: tentative-only emissions now need both the sample-space floor (~100 ms of audio) and an 80 ms wall-clock floor (`EMIT_MIN_WALL_INTERVAL_MS`), so a completed pass cannot burst-emit for already-fed audio; committed changes bypass both.
+- **Fallback**: if the pass thread could not spawn (or died), `launch` fails on send and the engine degrades to the kept synchronous `run_redecode_pass` — re-decodes still happen, just blocking.
+- Keep-warm interplay: finalize recycles the engine in place (commit d16a9a19); recycle clears the launch slot and harvest flag but keeps `pass_seq`/`last_applied_seq` monotonic across sessions.
+
+Measured on the Kroko test wav: average feed wall 21 ms → 1 ms, max single feed 122 ms → 30 ms; integration test asserts max single-feed < 150 ms.
+
+### Reconsider when
+
+- Pass wall time grows past `PASS_STALENESS_TOLERANCE_MS` (450 ms) routinely on longer windows — most passes would be dropped and re-launched, wasting the pass thread; raise the tolerance (accepting more flicker risk), shrink `SCRATCH_CAP_SAMPLES`, or move the apply gating to per-window diffing instead of wholesale replacement.
+- Drops become the dominant outcome in real dictation (watch the `sherpa re-decode pass N dropped` debug logs): the freshness/harvest gates firing constantly means the 300 ms cadence is unrealistic for the machine — lengthen `REDECODE_INTERVAL_SAMPLES` or gate launches on measured pass duration.
+- A second concurrent session ever shares one recognizer (not possible today: one engine per session slot) — the single-in-flight rule and the `Arc` handshake must be re-audited.
+
 ## 2026-12-05: In-process sherpa-onnx streaming engine behind the live-captions seam
 
 ### Status

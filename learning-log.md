@@ -1,5 +1,17 @@
 # Handy-Fork Learning Log
 
+## Live-captions paste latency: awaited display-only finalize + sync re-decodes + single-thread sherpa decode (2026-12-06)
+
+### Problem
+
+- Three compounding latency sources around the sherpa live-captions engine. (1) At stop, `TranscribeAction::stop` AWAITED the live stream's finalize before starting the batch transcription, so the final paste queued behind a display-only flush. (2) Every ~300 ms of audio, one feed blocked on a synchronous full-context re-decode pass — up to ~500 ms with 1 ORT thread, 122 ms max even after raising thread count. (3) The recognizer ran with `num_threads: 1`, starving both the live decode and every pass on Apple Silicon.
+
+### Root Cause / Fix
+
+- (1) The stop flow treated a display-only side channel as if the paste depended on it. Fix (commits d16a9a19, ef714d8d): `SherpaEngine::finalize` now takes `&mut self` and RECYCLES the engine in place (fresh stream + zeroed protocol state) instead of consuming it — the model stays warm across sessions; `TranscriptionManager::begin_finalize` extracts the take+send handshake, `finalize_stream` keeps its exact sync semantics, and the new `detach_finalize_stream` hands the flush to a detached waiter running the old post-process tail on a manager CLONE (bounded by `LIVE_STREAM_RELOAD_WAIT`) so NO outer manager mutex is held while waiting — re-blocking that lock would stall the next session's START-KICK. Because the worker no longer exits promptly at stop, `start_stream` gained a bounded (2 s) wait for a closing worker when the router is already closed — without it, quick restarts silently lost all captions. Lesson: a display-only result must never sit on the critical path, and any wait you detach creates a new exit race one layer later — bound it at the entry point (`start_stream`), not just at the waiter.
+- (2) The re-decode pass decoded a ≤15 s window on the FEED thread. Fix (ef714d8d): `sherpa::redecode::RedecodeRunner` owns a session-lifetime pass thread holding an `Arc<OnlineRecognizer>`; feed() snapshots the rolling window (~60 KB memcpy) into a `PassJob` and applies completed `PassResult`s at a later feed under pure `pass_decision` gates — MONOTONIC (only the single launched seq applies; `pass_seq` never resets across recycles), FRESHNESS (450 ms `PASS_STALENESS_TOLERANCE_MS`: a stale window would DELETE words spoken after its snapshot, because `revise_window` replaces the tentative wholesale and retires live ingest until the next pass — visible flicker), HARVEST (an endpoint harvest rebased the segment clock; the reading can no longer map onto it). Protocol state is touched only on the feed thread; in-flight gating replaced the old `skip_next_redecode` backoff; a dead pass thread degrades to the kept synchronous pass. Measured: avg feed 21 ms → 1 ms, max 122 ms → 30 ms. Lesson: wholesale-replacement revisions need a staleness gate with a hard timeout — an off-thread result applied late is worse than dropped.
+- (3) `OnlineModelConfig::num_threads` defaulted to 1. Fix (eab263f2): `SHERPA_NUM_THREADS = 4` (Apple Silicon performance cores; the ORT intra-op pool is shared by live decode AND passes). Lesson: profile the whole engine budget (live + batch model + passes sharing one machine) before picking thread counts, not the pass in isolation.
+
 ## Live captions intermittently lost the pre-buffer lead-in at recording start (2026-12-06)
 
 ### Problem
