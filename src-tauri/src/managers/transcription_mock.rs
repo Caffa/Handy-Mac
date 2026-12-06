@@ -18,6 +18,7 @@
 use crate::engine_supervisor::EngineSupervisor;
 use crate::errors::AppResult;
 use crate::managers::model::ModelManager;
+use crate::voice_insert::splice::ChunkTimeline;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -36,6 +37,12 @@ pub struct TranscriptionOutput {
     pub text: String,
     /// The model ID that produced this transcription (e.g. "turbo", "parakeet-tdt-0.6b-v2").
     pub model_id: String,
+    /// Chunk audio↔char spans of the run that produced `text`: the splice
+    /// anchor map voice-insert presses map through. `#[serde(skip)]`, so it
+    /// never enters event payloads. Mirrors the real manager's field; the
+    /// mock always yields `None` (CI never exercises transcription).
+    #[serde(skip)]
+    pub chunk_timeline: Option<ChunkTimeline>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -237,6 +244,7 @@ impl TranscriptionManager {
         TranscriptionOutput {
             text: String::new(),
             model_id: String::new(),
+            chunk_timeline: None,
         }
     }
 }

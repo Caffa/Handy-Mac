@@ -2815,9 +2815,9 @@ impl AudioRecordingManager {
     /// coordinator thread, so the live TM's parking_lot mutex is only ever
     /// taken with a short `try_lock_for`, and a miss silently skips (a
     /// contended lock implies a prior live-model session is still finalizing
-    /// on that same mutex, and that stop flow's `finalize_stream` →
-    /// `router.take()` already clears its own parked audio). Failure here
-    /// never blocks or fails arming.
+    /// on that same mutex, and that stop flow's detached finalize
+    /// (`detach_finalize_stream` → `router.take()`) already clears its own
+    /// parked audio). Failure here never blocks or fails arming.
     fn reconcile_stream_session(&self) {
         let Some(live_tm) = self
             .app_handle
