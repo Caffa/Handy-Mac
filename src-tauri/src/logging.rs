@@ -27,6 +27,19 @@ pub fn new_session_id() -> SessionId {
     format!("s-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"))
 }
 
+/// Milliseconds on the monotonic clock since this process's first
+/// `mono_ms()` call (the lazily-initialized epoch is effectively process
+/// start for the long-running app). Log FILE timestamps are
+/// second-resolution only, so `t=+{mono_ms}ms` markers on emission/trace
+/// lines are the only way to measure sub-second gaps (emit cadence,
+/// pass latency) from the log.
+pub fn mono_ms() -> u128 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
 // ── Structured event types ─────────────────────────────────────────
 
 /// Structured event types that matter for diagnostics.

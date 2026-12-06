@@ -3138,11 +3138,24 @@ fn emit_stream_text(
     // D4 diagnosis: escaped reprs of exactly what the engines produced,
     // before any voice-insert splicing. Lazy format — costs nothing unless
     // debug logging is on. Grep tag: [D4-TRACE].
+    // `t`/`dt`: file log timestamps are second-resolution, so sub-second
+    // emit gaps (the cadence this trace exists to diagnose) are otherwise
+    // unmeasurable from the log.
+    static LAST_STREAM_EMIT: ParkingLotMutex<Option<Instant>> = ParkingLotMutex::new(None);
+    let since_prev_ms = LAST_STREAM_EMIT
+        .lock()
+        .replace(Instant::now())
+        .map(|prev| prev.elapsed().as_millis());
     debug!(
-        "[D4-TRACE] emit_stream_text committed={:?} tentative={:?} words={}",
+        "[D4-TRACE] emit_stream_text committed={:?} tentative={:?} words={} t=+{}ms dt={}",
         committed,
         tentative,
-        words.as_ref().map(|w| w.len()).unwrap_or(0)
+        words.as_ref().map(|w| w.len()).unwrap_or(0),
+        crate::logging::mono_ms(),
+        match since_prev_ms {
+            Some(delta) => delta.to_string(),
+            None => "first".to_string(),
+        }
     );
     // Voice insert: feed the display meter and splice submitted tokens into
     // the committed prefix. Tentative text is untouched. Anchors are display

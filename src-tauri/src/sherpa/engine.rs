@@ -383,15 +383,23 @@ impl SherpaEngine {
             match decision {
                 PassDecision::Apply => {
                     debug!(
-                        "sherpa re-decode pass {} applied: {} ms (window {} samples)",
-                        result.seq, result.decode_ms, result.window_len
+                        "sherpa re-decode pass {} applied: {} ms (window {} samples) t=+{}ms",
+                        result.seq,
+                        result.decode_ms,
+                        result.window_len,
+                        crate::logging::mono_ms()
                     );
                     changed |= self.apply_pass_result(&result);
                     self.pass_in_flight = None;
                     self.last_applied_seq = result.seq;
                 }
                 PassDecision::Drop(reason) => {
-                    debug!("sherpa re-decode pass {} dropped: {}", result.seq, reason);
+                    debug!(
+                        "sherpa re-decode pass {} dropped: {} t=+{}ms",
+                        result.seq,
+                        reason,
+                        crate::logging::mono_ms()
+                    );
                     // Free the launch slot when the dropped result WAS the
                     // in-flight one, so future passes can still start.
                     if Some(result.seq) == self.pass_in_flight {
