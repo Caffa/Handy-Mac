@@ -334,6 +334,60 @@ fn revision_updates_last_word_ms_for_rebase() {
 }
 
 #[test]
+fn open_tail_growth_does_not_reset_revision_hysteresis() {
+    // With the 1.5 s pass pad every pass's open tail grows into freshly
+    // fed audio; the hysteresis streak must measure the COMMITTED
+    // region's stability, so a longer open tail on the second pass must
+    // not reset it. Pre-fix (whole-window comparison) pass B landed as
+    // TentativeReplaced — the correction starved forever mid-speech.
+    let mut protocol = committed_misspelling();
+    // Pass A: the committed correction plus a SHORT open tail ("and" at
+    // 1800 ms is inside the open segment: ≥ offset 1360 ms).
+    let pass_a = seg(&["▁steady", "▁and"], &[0.1, 1.8]);
+    assert_eq!(
+        protocol.revise_window(&pass_a, 0),
+        ReviseOutcome::TentativeReplaced
+    );
+    assert_eq!(protocol.snapshot().committed, "stedy");
+    // Feed advances between passes (mirrors the real ~300 ms pass
+    // cadence, compressed): 2.2 s more audio so pass B's added tail word
+    // sits far enough behind the live edge for the revision guard.
+    protocol.on_audio(16_000 * 22 / 10); // fed 2000 → 4200 ms
+    // Pass B: the SAME committed correction, now with a LONGER open tail.
+    let pass_b = seg(&["▁steady", "▁and", "▁more"], &[0.1, 1.8, 2.2]);
+    assert_eq!(
+        protocol.revise_window(&pass_b, 0),
+        ReviseOutcome::CommittedRevised,
+        "open-tail growth must not reset the hysteresis streak"
+    );
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.committed, "steady");
+    assert_eq!(snapshot.tentative, "and more");
+    assert_monotonic(&snapshot);
+    assert_join_invariant(&snapshot);
+}
+
+#[test]
+fn committed_region_change_still_resets_hysteresis() {
+    // A DIFFERENT committed-region proposal must still restart the
+    // streak: committed corrections need two consecutive passes agreeing
+    // on the region (open tails matching or not does not matter).
+    let mut protocol = committed_misspelling();
+    let pass_a = seg(&["▁steady", "▁and"], &[0.1, 1.8]);
+    assert_eq!(
+        protocol.revise_window(&pass_a, 0),
+        ReviseOutcome::TentativeReplaced
+    );
+    let pass_b = seg(&["▁sturdy", "▁and"], &[0.1, 1.8]);
+    assert_eq!(
+        protocol.revise_window(&pass_b, 0),
+        ReviseOutcome::TentativeReplaced,
+        "a changed committed region restarts the streak"
+    );
+    assert_eq!(protocol.snapshot().committed, "stedy");
+}
+
+#[test]
 fn deletion_of_committed_word_is_silent_after_hysteresis() {
     let mut protocol = StreamProtocol::new();
     protocol.on_audio(16_000 * 2);

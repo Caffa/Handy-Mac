@@ -24,6 +24,11 @@
 //! - tentative may shrink/regrow between re-decode passes (logged, not
 //!   asserted monotonic — re-decodes rewrite the tentative wholesale);
 //! - word start_ms values are non-decreasing across each snapshot's words;
+//! - display cadence: the tentative word count must GROW roughly at the
+//!   re-decode pass cadence (~300 ms), not in the encoder's ~1.28 s chunk
+//!   bursts — measured in FED-AUDIO ms, with a cold-start skip; and at
+//!   every growth event the newest tentative word must sit within 1.2 s
+//!   of the live edge (passes decode through the live edge);
 //! - per-feed wall time: average < 250 ms (RTF sanity) and max single feed
 //!   < 150 ms — re-decode passes run OFF the feed path, so no single feed
 //!   may block on a full pass decode; the distribution is logged;
@@ -35,7 +40,7 @@
 #![cfg(target_os = "macos")]
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use handy_app_lib::sherpa::engine::SherpaEngine;
 use handy_app_lib::sherpa::protocol::{StreamSnapshot, WordTiming};
@@ -50,6 +55,26 @@ const FEED_BUDGET_MS: u128 = 250;
 const REVISION_HORIZON_MS: u64 = 15_000;
 /// Known transcript prefix (Kroko test wav; spike-verified).
 const EXPECTED_PREFIX: &str = "ask not what your country";
+/// Display-cadence budget: max fed-audio ms between consecutive tentative
+/// growth events. The pass cadence is ~300 ms (plus decode time); the
+/// encoder's chunk quantization bursts at ~1280 ms — anything past 900 ms
+/// means the display is following the encoder again.
+const MAX_GROWTH_GAP_MS: u64 = 900;
+/// Minimum tentative growth events (after the cold-start skip) expected
+/// from continuous speech at the pass cadence.
+const MIN_GROWTH_EVENTS: usize = 6;
+/// Live-edge budget at a growth event: the newest tentative word must
+/// start within this many ms of the fed audio edge (passes decode
+/// through the live edge; staleness gate is 450 ms + word quantization).
+const MAX_LIVE_EDGE_LAG_MS: u64 = 1_200;
+/// Feed-loop pacing (session 1): sleep per 100 ms chunk so audio arrives
+/// at ~2.3× realtime. Production audio accumulates in real time, and the
+/// pass freshness gate is AUDIO-space (`PASS_STALENESS_TOLERANCE_MS` = 450
+/// ms of fed audio) — a fully tight loop outruns pass decodes ~50× and
+/// drops every pass as stale, so the pass path would never be exercised.
+/// At this pace a pass's audio-space staleness ≈ ~2.3× its wall decode
+/// (~40-160 ms here), inside the gate, and stream RTF stays ≈ 0.75.
+const PACING_SLEEP_MS: u64 = 40;
 
 fn required_env(name: &str) -> Option<String> {
     match std::env::var(name) {
@@ -252,6 +277,9 @@ fn sherpa_redecode_protocol() {
     let mut snapshots = 0usize;
     let mut slow_feeds: Vec<(usize, u128)> = Vec::new();
     let mut max_feed_ms: u128 = 0;
+    // Display-cadence evidence: (fed_ms, tentative word count, newest
+    // tentative word start_ms) per emitted snapshot, session 1 only.
+    let mut snapshot_trace: Vec<(u64, usize, Option<u64>)> = Vec::new();
 
     // 3 s of trailing silence after the wav so the endpoint rules actually
     // fire mid-stream and a real harvest+reset cycle happens.
@@ -272,10 +300,87 @@ fn sherpa_redecode_protocol() {
         }
         if let Some(snapshot) = result {
             snapshots += 1;
+            snapshot_trace.push((
+                state.fed_ms,
+                snapshot.tentative_words.len(),
+                snapshot.tentative_words.last().map(|w| w.start_ms),
+            ));
             check_snapshot(&snapshot, &mut state, "feed");
         }
+        // Session-1 pacing only (see `PACING_SLEEP_MS`): session 2's
+        // recycle assertions do not depend on pass application and stay
+        // tight-looped.
+        std::thread::sleep(Duration::from_millis(PACING_SLEEP_MS));
     }
     let feed_elapsed = feed_started.elapsed().as_secs_f64();
+
+    // ── Display cadence: growth follows the pass cadence, not encoder chunks ──
+    // A growth event = the tentative word count increased vs the previous
+    // emitted snapshot, measured in FED-AUDIO ms (feeds are 100 ms chunks
+    // in a tight loop, so fed_ms is the honest cadence clock). The first
+    // event is the encoder's cold-start window fill and is skipped.
+    let mut growth_events: Vec<(u64, Option<u64>)> = Vec::new();
+    let mut prev_count = 0usize;
+    for (fed_ms, count, last_start) in &snapshot_trace {
+        if *count > prev_count {
+            growth_events.push((*fed_ms, *last_start));
+        }
+        prev_count = *count;
+    }
+    let measured = &growth_events[growth_events.len().min(1)..];
+    println!(
+        "protocol: display cadence — growth events (fed_ms, last_start_ms): {:?}",
+        growth_events
+    );
+    assert!(
+        measured.len() >= MIN_GROWTH_EVENTS,
+        "expected ≥ {} tentative growth events after the cold-start skip, got {} \
+         (all events: {:?}) — display still advances in encoder-chunk bursts",
+        MIN_GROWTH_EVENTS,
+        measured.len(),
+        growth_events
+    );
+    let max_gap = measured
+        .windows(2)
+        .map(|p| p[1].0 - p[0].0)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_gap <= MAX_GROWTH_GAP_MS,
+        "max gap between tentative growth events {} ms > {} ms — display cadence \
+         is quantized to the encoder's ~1.28 s chunks instead of the ~300 ms pass \
+         cadence (events: {:?})",
+        max_gap,
+        MAX_GROWTH_GAP_MS,
+        growth_events
+    );
+    for (fed_ms, last_start) in measured {
+        if let Some(start) = last_start {
+            let lag = fed_ms.saturating_sub(*start);
+            assert!(
+                lag <= MAX_LIVE_EDGE_LAG_MS,
+                "tentative lags the live edge at fed {} ms: newest word starts {} ms \
+                 (lag {} ms > {} ms) — passes are not decoding through the live edge \
+                 (events: {:?})",
+                fed_ms,
+                start,
+                lag,
+                MAX_LIVE_EDGE_LAG_MS,
+                growth_events
+            );
+        }
+    }
+    println!(
+        "protocol: display cadence OK — {} post-cold-start growth events, max gap {} ms, \
+         live-edge lag ≤ {} ms",
+        measured.len(),
+        max_gap,
+        measured
+            .iter()
+            .filter_map(|(f, s)| s.map(|s| f.saturating_sub(s)))
+            .max()
+            .unwrap_or(0)
+    );
 
     // Finalize folds the open segment into committed — the last commit
     // event may land here (an append, not a revision). `fed_ms` already
