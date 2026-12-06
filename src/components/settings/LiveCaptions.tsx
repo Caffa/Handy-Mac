@@ -9,6 +9,10 @@ import { useSettings } from "../../hooks/useSettings";
 import { useModelStore } from "../../stores/modelStore";
 import { commands } from "@/bindings";
 import type { ModelInfo } from "@/bindings";
+import {
+  nonStreamingModelLabel,
+  storedModelDisplay,
+} from "./liveCaptionsModelDisplay";
 
 interface LiveCaptionsProps {
   descriptionMode?: "inline" | "tooltip";
@@ -21,9 +25,12 @@ const MOONSHINE_SMALL_DEFAULT_ID =
 export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
   ({ descriptionMode = "tooltip", grouped = false }) => {
     const { t } = useTranslation();
-    const { getSetting, updateSetting, isUpdating, refreshSettings } = useSettings();
+    const { getSetting, updateSetting, isUpdating, refreshSettings } =
+      useSettings();
     const enabled = getSetting("live_captions_enabled") ?? false;
-    const currentModelId = getSetting("live_captions_model") as string | undefined;
+    const currentModelId = getSetting("live_captions_model") as
+      | string
+      | undefined;
 
     const [models, setModels] = useState<ModelInfo[]>([]);
     const [loadingModels, setLoadingModels] = useState(true);
@@ -105,12 +112,35 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
       }
     };
 
-    // Build dropdown options: "Same as main transcription model" first, then streaming models
+    // Build dropdown options: "Same as main transcription model" first, then
+    // streaming models, then — if the stored model id is not streaming-
+    // capable — the stored id itself, explicitly marked, so the dropdown
+    // reflects reality instead of silently swapping in a default.
+    const streamingIds = models.map((m) => m.id);
+    const listResolved = !loadingModels && modelError === null;
+    const storedDisplay = storedModelDisplay(
+      currentModelId,
+      streamingIds,
+      listResolved,
+    );
+    const nonStreamingOption: DropdownOption | null =
+      storedDisplay.kind === "non-streaming"
+        ? {
+            value: storedDisplay.modelId,
+            label: nonStreamingModelLabel(storedDisplay.modelId, t),
+            tooltip: t(
+              "settings.advanced.liveCaptions.nonStreamingModelDescription",
+            ),
+          }
+        : null;
+
     const modelOptions: DropdownOption[] = [
       {
         value: "",
         label: t("settings.advanced.liveCaptions.modelUseMainModel"),
-        tooltip: t("settings.advanced.liveCaptions.modelUseMainModelDescription"),
+        tooltip: t(
+          "settings.advanced.liveCaptions.modelUseMainModelDescription",
+        ),
       },
       ...models.map((m) => {
         let label = `${m.name} (${m.size_mb} MB)`;
@@ -126,18 +156,19 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
           tooltip: m.description,
         };
       }),
+      ...(nonStreamingOption ? [nonStreamingOption] : []),
     ];
 
     // Determine selected value:
     // - "" (empty) → "Same as main transcription model" option
-    // - matches a model option → that model
-    // - non-empty but unknown → show Moonshine default as placeholder (preserves existing intent)
+    // - known streaming id or honest non-streaming entry → that option
+    // - unresolved (list still loading / failed) → Moonshine default placeholder
     const selectedValue =
-      currentModelId !== undefined && currentModelId.length > 0
-        ? modelOptions.some((opt) => opt.value === currentModelId)
-          ? currentModelId
-          : MOONSHINE_SMALL_DEFAULT_ID
-        : "";
+      storedDisplay.kind === "main-model"
+        ? ""
+        : storedDisplay.kind === "unresolved"
+          ? MOONSHINE_SMALL_DEFAULT_ID
+          : storedDisplay.modelId;
 
     const isModelUpdating = isUpdating("live_captions_model");
 
@@ -167,7 +198,9 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
             layout="horizontal"
           >
             {loadingModels ? (
-              <span className="text-sm text-mid-gray">{t("common.loading")}</span>
+              <span className="text-sm text-mid-gray">
+                {t("common.loading")}
+              </span>
             ) : modelError ? (
               <span className="text-sm text-red-500">{modelError}</span>
             ) : modelOptions.length === 0 ? (
@@ -180,7 +213,9 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
                 selectedValue={selectedValue}
                 onSelect={handleModelChange}
                 disabled={isModelUpdating}
-                placeholder={t("settings.advanced.liveCaptions.modelPlaceholder")}
+                placeholder={t(
+                  "settings.advanced.liveCaptions.modelPlaceholder",
+                )}
               />
             )}
           </SettingContainer>
