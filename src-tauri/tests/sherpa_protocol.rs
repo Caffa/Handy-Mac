@@ -58,13 +58,19 @@ const EXPECTED_PREFIX: &str = "ask not what your country";
 /// Display-cadence budget: max fed-audio ms between consecutive tentative
 /// growth events. Live-stream-primary: growth follows the LIVE stream's
 /// chunk cadence — ~1.28 s on Kroko, ~320 ms on the 2023-06-26 zipformer —
-/// so a bound of 2 s only trips when live growth actually stalls (the
-/// pre-fix pass-suppression symptom), not when cadence is quantized.
-const MAX_GROWTH_GAP_MS: u64 = 2_000;
+/// so a bound of 3 s only trips when live growth actually stalls (the
+/// pre-fix pass-suppression symptom), not when cadence is quantized. The
+/// 3 s headroom (vs the measured 1.2-1.3 s Kroko gaps) absorbs an empty
+/// emission: a chunk whose decode yields no new tokens legitimately
+/// stretches one gap to ~2.56 s on Kroko.
+const MAX_GROWTH_GAP_MS: u64 = 3_000;
 /// Minimum tentative growth events (after the cold-start skip) expected
-/// from continuous speech at the live chunk cadence (Kroko: ~3 events over
-/// the wav's 3.85 s of speech; the 320 ms model produces many more).
-const MIN_GROWTH_EVENTS: usize = 2;
+/// from continuous speech at the live chunk cadence. 1: Kroko measured
+/// exactly 2 post-cold-start events on the 3.85 s wav (chunk cadence),
+/// leaving zero headroom for a run with one fewer — the assertion must
+/// catch a total stall, not a slightly slower wav. The 320 ms model
+/// produces ~10 events, far above the floor.
+const MIN_GROWTH_EVENTS: usize = 1;
 /// Live-edge budget at a growth event: the newest tentative word must
 /// start within this many ms of the fed audio edge (live word starts sit
 /// behind the edge by the encoder's ~640 ms right-context plus word-span
