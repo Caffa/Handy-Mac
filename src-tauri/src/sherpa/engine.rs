@@ -148,9 +148,6 @@ pub struct SherpaEngine {
     scratch_start_sample: u64,
     /// Audio fed since the last re-decode pass, for the cadence.
     samples_since_redecode: usize,
-    /// Set when a sync-fallback pass overran its budget; skips the next
-    /// slot (off-thread path gates launches on `pass_in_flight` instead).
-    skip_next_redecode: bool,
     /// Off-thread re-decode runner (pass thread + channels); see
     /// [`RedecodeRunner`] / `sherpa::redecode`.
     redecode: RedecodeRunner,
@@ -235,7 +232,6 @@ impl SherpaEngine {
             scratch: Vec::new(),
             scratch_start_sample: 0,
             samples_since_redecode: 0,
-            skip_next_redecode: false,
             redecode,
             pass_seq: 0,
             pass_in_flight: None,
@@ -281,8 +277,8 @@ impl SherpaEngine {
         // OFF the feed path: a window snapshot (~60 KB memcpy) is handed to
         // the pass thread and its reading is applied at a later feed. One
         // pass in flight at a time: a slot due while one runs resets the
-        // cadence and waits (in-flight gating subsumes the old
-        // skip_next_redecode backoff). Pass-thread gone → sync fallback.
+        // cadence and waits for its result. Pass-thread gone → sync
+        // fallback.
         self.samples_since_redecode += pcm.len();
         if self.samples_since_redecode >= REDECODE_INTERVAL_SAMPLES {
             if self.pass_in_flight.is_none() && !self.scratch.is_empty() {
@@ -314,7 +310,6 @@ impl SherpaEngine {
             // New sentence: the rolling window is NOT cleared (the committed
             // tail must stay revisable); only the re-decode cadence resets.
             self.samples_since_redecode = 0;
-            self.skip_next_redecode = false;
             if self.pass_in_flight.is_some() {
                 // The harvest rebased the segment clock the in-flight
                 // pass's window was aligned against — drop its reading at
@@ -419,7 +414,6 @@ impl SherpaEngine {
         if self.scratch.is_empty() {
             return false;
         }
-        let started = Instant::now();
         let scratch_stream = self.recognizer.create_stream();
         scratch_stream.accept_waveform(SAMPLE_RATE as i32, &self.scratch);
         let pad = vec![0.0f32; (SAMPLE_RATE as f32 * TAIL_PAD_SECONDS) as usize];
@@ -445,7 +439,9 @@ impl SherpaEngine {
             changed =
                 self.protocol.revise_window(&segment, window_start_ms) != ReviseOutcome::NoChange;
         }
-        self.skip_next_redecode = started.elapsed() >= Duration::from_millis(REDECODE_INTERVAL_MS);
+        // Deliberately NO overrun backoff here: this fallback only runs
+        // when the pass thread died, where skipping the next slot would
+        // just further starve an already-degraded session.
         changed
     }
 
@@ -491,7 +487,6 @@ impl SherpaEngine {
         self.scratch = Vec::new();
         self.scratch_start_sample = 0;
         self.samples_since_redecode = 0;
-        self.skip_next_redecode = false;
         self.pass_in_flight = None;
         self.harvested_since_launch = false;
         self.last_emit_instant = None;

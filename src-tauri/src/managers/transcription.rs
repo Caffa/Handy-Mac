@@ -1735,6 +1735,11 @@ impl TranscriptionManager {
         model_id: &str,
         mut pending: VecDeque<Vec<f32>>,
     ) {
+        // Blind take is safe: the slot+id pair is written together by
+        // `load_sherpa_model` (slot first), and we only get here after
+        // `resolve_stream_model_id` confirmed current == configured and
+        // loaded — so the engine found (if any) belongs to `model_id`. An
+        // empty slot means an unload/switch raced us: batch fallback below.
         let mut engine = match self.sherpa_engine.lock().unwrap().take() {
             Some(engine) => engine,
             None => {
@@ -1845,11 +1850,17 @@ impl TranscriptionManager {
     /// (the id guard drops before the slot guard is acquired); these two
     /// locks are never nested anywhere else, so no cycle is possible.
     ///
-    /// Residual race: the model id could flip between the id check and the
-    /// slot insert (the guards are not held simultaneously). That window
-    /// degrades to the old unconditional-overwrite behavior (a stale engine
-    /// may overwrite a just-inserted one, which the next stream's `take`
-    /// discards anyway); accepted rather than holding both locks.
+    /// Safety invariant: `load_sherpa_model` writes the slot BEFORE
+    /// `current_model_id`, and `resolve_stream_model_id` only reaches the
+    /// Stream branch when `current == Some(configured)` and the model is
+    /// loaded — so a session that resolved `model_id` can only find in the
+    /// slot an engine built for exactly that model (the engine carries no
+    /// model identity of its own; the id+slot pair written together is the
+    /// identity). Reinserting only into an EMPTY slot while the id is
+    /// unchanged can therefore never overwrite a just-inserted newer
+    /// engine, and an unload/switch that lands after the insert clears or
+    /// overwrites the slot unconditionally — stale resurrection is
+    /// impossible without holding both locks.
     #[cfg(target_os = "macos")]
     fn reinsert_sherpa_engine(&self, engine: SherpaStreamEngine, model_id: &str) {
         let model_still_current =
@@ -1934,6 +1945,14 @@ impl TranscriptionManager {
     /// the reply (re-blocking that lock would stall the next session's
     /// START-KICK). The wait is bounded by [`LIVE_STREAM_RELOAD_WAIT`]; on
     /// timeout the waiter gives up while the worker completes on its own.
+    ///
+    /// Accepted race (by design, documented): with
+    /// `model_unload_timeout == Immediately`, the waiter's
+    /// `maybe_unload_immediately` can land while a rapid stop→restart of
+    /// the next session is already using the warm engine — the unload wins,
+    /// that next session degrades gracefully to batch captions and pays a
+    /// model reload on its following use. Trading one degraded rapid
+    /// restart for never blocking the paste path is deliberate.
     pub fn detach_finalize_stream(&self) {
         let Some(reply_rx) = self.begin_finalize() else {
             return;
