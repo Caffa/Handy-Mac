@@ -1,5 +1,29 @@
 # Architecture Decisions
 
+## 2026-12-07: Live-stream-primary display; re-decode passes revise committed only
+
+### Status
+
+**Accepted** — supersedes "Reach-bounded open-word install for re-decode passes" and "Re-decode pass owns display cadence; pass tail pad ≥ encoder ChunkSize" (both 2026-12-07, below). The 1.5 s pass tail pad stays (passes must still decode through the live edge to see settled committed audio); what changes is WHO owns the open segment.
+
+### Context
+
+Despite the reach-bounded install, mid-speech captions still advanced only at harvests ([PASS-DIAG] traces: identical-snapshot runs, commit-clustered 2-6 word jumps, 2.1-2.4 s emission dt). Verified root cause (plan §1, `research/pass-stall-and-model-swap-plan.md`): the pass-primary design made display growth depend on pass merges. (i) The retire rule (`tokens_consumed = usize::MAX` between first pass and next harvest) silenced live ingest, so the display was 100% pass-driven between harvests. (ii) Additions were classified committed by comparing PASS-clock times against the frozen LIVE-clock boundary `segment_offset_ms`. (iii) The hysteresis streak structurally starved while speech continued: each pass added another committed-classified addition to the proposed COMMITTED REGION, the region text never stabilized, `stable` stayed false, and deferred passes dropped the committed-classified part of `new_tail` on install.
+
+### Decision
+
+- **The live stream owns the open segment** (commit 902e811c): `ingest()` folds tokens at the model's chunk cadence; `tokens_consumed` is never retired by a pass. Display cadence = model chunk cadence (~1.28 s Kroko, ~320 ms on the new Zipformer EN 320 ms model). The Kroko-cadence trade is accepted: between commits, Kroko's display steps at ~1.28 s instead of the pass-smoothed ~300 ms — the 320 ms model is the cadence fix, not a Kroko retune.
+- **A pass is a committed-territory reviser only**: `revise_window` aligns candidates against the committed window words alone; open-classified candidates (start ≥ `segment_offset_ms`) are dropped, never installed or deferred. Hysteresis (2-pass streak), live-edge guard (1.5 s), silent deletion, and the straddler retry are unchanged for committed rewrites. Deferred passes touch nothing.
+- **`ReviseOutcome::TentativeReplaced` is deleted** (no frontend consumers): a pass that does not revise committed words is `NoChange`.
+- **The cross-clock boundary stays approximate by design** (fed−640 clamp, plan §4.3): a boundary word's worst case is keeping its live reading until a post-harvest revision — suppression is structurally impossible. Do not retune the clocks in this design.
+- **Contract re-pinned by tests**: `revise_live_primary_tests.rs` (open words verbatim under covering passes, live growth continues between passes, open-classified additions dropped), flipped `revise_tests`/`revise_policy_tests`, and the env-gated `sherpa_protocol` cadence gates re-paced to chunk cadence (commit 958e7739; verified both models: Kroko 2 events/1200 ms gaps, Zipformer 10 events/400 ms gaps). The [PASS-DIAG] instrumentation stays as the post-fix acceptance harness: identical-snapshot lines should sit at ≈0 in real sessions.
+
+### Reconsider when
+
+- A real post-fix session still shows identical-snapshot runs or stalled growth: the next suspect is live-stream rescore instability (the live cumulative hypothesis rewriting already-folded words — the original retire rationale); add a [LIVE-DIAG] log of `ingest()` fold counts before touching the design.
+- The ~1.28 s Kroko between-commit cadence is judged unacceptable in practice: revisit a pass-driven smoothing mode for Kroko specifically (open question in the plan), or steer users to the 320 ms model.
+- Committed-revision streaks of `CommittedRevised` pile up in real logs (boundary misclassification batches): re-derive the 640 ms `CHUNK_LATENCY_MS` approximation against the misbehaving model.
+
 ## 2026-12-07: Reach-bounded open-word install for re-decode passes
 
 ### Status
