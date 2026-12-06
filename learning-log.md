@@ -1,5 +1,15 @@
 # Handy-Fork Learning Log
 
+## D4 joined words root cause: standalone ▁ marker dropped in token folding (2026-12-06)
+
+### Problem
+
+- Live captions joined words at vocab gaps ("ajewelry").
+
+### Root Cause / Fix
+
+- Kroko tiles "a jewelry" as `▁a` + standalone `▁` marker + bare pieces (the vocab lacks word-initial pieces for many words: no `▁j`, no `jewel*`, no `chunk*`); both token→word folding sites — `StreamProtocol::ingest` (`sherpa/protocol.rs`) and `parse_candidates` (`sherpa/revise.rs`) — dropped the standalone `▁` and glued the bare pieces onto the previous word. Fix: pending-word-start rule in ingest + parse_candidates (earliest marker wins, materialize a new word on the next bare piece, cleared at harvest/revise retirement); 5 regression tests. Lesson: test fixtures must cover the vocab's actual tile shapes, not just `▁`-prefixed tokens.
+
 ## Live-captions paste latency: awaited display-only finalize + sync re-decodes + single-thread sherpa decode (2026-12-06)
 
 ### Problem

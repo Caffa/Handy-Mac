@@ -72,21 +72,31 @@ fn normalize_word(text: &str) -> String {
 }
 
 /// Parse a re-decode reading into words (the same token→word rules as the
-/// live ingest), with `base` as the absolute-ms time of segment-second 0.
-/// Returns `None` for readings without usable parallel timestamps.
+/// live ingest, including the standalone-marker rule — see
+/// [`super::StreamProtocol::ingest`]), with `base` as the absolute-ms time
+/// of segment-second 0. Returns `None` for readings without usable
+/// parallel timestamps.
 fn parse_candidates(segment: &SegmentResult, base: u64) -> Option<Vec<WordTiming>> {
     let timestamps = segment.timestamps.as_ref()?;
     if segment.tokens.len() > timestamps.len() {
         return None;
     }
     let mut words: Vec<WordTiming> = Vec::with_capacity(segment.tokens.len());
+    let mut pending_start: Option<u64> = None;
     for (token, ts) in segment.tokens.iter().zip(timestamps.iter()) {
         let start_ms = base.saturating_add((*ts * 1000.0).round().max(0.0) as u64);
         match token.strip_prefix('▁').or_else(|| token.strip_prefix(' ')) {
             Some(rest) => {
                 if rest.is_empty() {
+                    // Standalone `▁`/space marker: it carries no word
+                    // itself, but the bare pieces that follow belong to a
+                    // NEW word starting here. `get_or_insert` keeps the
+                    // EARLIEST marker on a double marker.
+                    pending_start.get_or_insert(start_ms);
                     continue;
                 }
+                // Word-initial piece: supersedes any pending marker.
+                pending_start = None;
                 if let Some(previous) = words.last_mut() {
                     if previous.end_ms.is_none() {
                         previous.end_ms = Some(start_ms);
@@ -98,10 +108,24 @@ fn parse_candidates(segment: &SegmentResult, base: u64) -> Option<Vec<WordTiming
                     end_ms: None,
                 });
             }
-            // Continuation piece: append to the word being built (or open
-            // one if the pass somehow starts mid-word).
+            // Continuation piece: a pending marker (see the standalone
+            // arm above) means it opens a NEW word at the marker's start
+            // rather than appending to the previous one; otherwise append
+            // to the word being built (or open one if the pass somehow
+            // starts mid-word).
             None => {
-                if let Some(word) = words.last_mut() {
+                if let Some(start) = pending_start.take() {
+                    if let Some(previous) = words.last_mut() {
+                        if previous.end_ms.is_none() {
+                            previous.end_ms = Some(start);
+                        }
+                    }
+                    words.push(WordTiming {
+                        text: token.clone(),
+                        start_ms: start,
+                        end_ms: None,
+                    });
+                } else if let Some(word) = words.last_mut() {
                     word.text.push_str(token);
                 } else {
                     words.push(WordTiming {
@@ -189,6 +213,9 @@ impl StreamProtocol {
         // Retire the live ingest cursor for this segment: further
         // live-segment readings must not fold on top of the pass's words.
         self.tokens_consumed = usize::MAX;
+        // The pass wholesale-replaced the tentative, so a live-ingest
+        // pending marker is meaningless.
+        self.pending_word_start_ms = None;
         ReviseOutcome::TentativeReplaced
     }
 
@@ -323,6 +350,9 @@ impl StreamProtocol {
             self.open_words = open_words;
         }
         self.tokens_consumed = usize::MAX;
+        // The pass wholesale-replaced the tentative, so a live-ingest
+        // pending marker is meaningless.
+        self.pending_word_start_ms = None;
         self.rebuild_tail_ends(first_revisable);
 
         let all_max = self

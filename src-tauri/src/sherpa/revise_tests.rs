@@ -226,3 +226,88 @@ fn revise_without_timestamps_is_ignored() {
     );
     assert_eq!(protocol.snapshot(), before);
 }
+
+#[test]
+fn revise_folds_standalone_marker_pieces() {
+    // The revision pass parses candidates with the same standalone-marker
+    // rule as the live ingest: bare pieces after a `▁` marker open a NEW
+    // word ("a jewelry", not "ajewelry").
+    let mut protocol = StreamProtocol::new();
+    protocol.on_audio(4_800); // 300 ms fed
+    let pass = seg(
+        &[
+            "▁We",
+            "▁passed",
+            "▁by",
+            "▁a",
+            "▁",
+            "j",
+            "e",
+            "w",
+            "el",
+            "ry",
+            "▁shop",
+        ],
+        &[
+            0.10, 0.30, 0.45, 0.60, 0.65, 0.66, 0.68, 0.70, 0.72, 0.74, 0.90,
+        ],
+    );
+    assert_eq!(
+        protocol.revise_window(&pass, 0),
+        ReviseOutcome::TentativeReplaced
+    );
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.committed, "");
+    assert_eq!(snapshot.tentative, "We passed by a jewelry shop");
+    assert_eq!(
+        snapshot.tentative_words,
+        vec![
+            word("We", 100, Some(300)),
+            word("passed", 300, Some(450)),
+            word("by", 450, Some(600)),
+            word("a", 600, Some(650)),
+            word("jewelry", 650, Some(900)),
+            word("shop", 900, None),
+        ]
+    );
+    // A second identical pass proposes the same split words again.
+    assert_eq!(
+        protocol.revise_window(&pass, 0),
+        ReviseOutcome::TentativeReplaced
+    );
+    assert_monotonic(&snapshot);
+    assert_join_invariant(&snapshot);
+}
+
+#[test]
+fn revise_with_committed_applies_marker_split_words() {
+    // A committed misspelling plus a marker-split correction: the second
+    // pass revises committed, and the bare pieces fold into "jib" —
+    // never "steadyjib" glue.
+    let mut protocol = committed_misspelling();
+    let correction = seg(
+        &["▁steady", "▁", "j", "i", "b"],
+        &[0.1, 0.5, 0.55, 0.57, 0.59],
+    );
+    assert_eq!(
+        protocol.revise_window(&correction, 0),
+        ReviseOutcome::TentativeReplaced,
+        "first pass cannot apply yet (hysteresis)"
+    );
+    assert_eq!(
+        protocol.revise_window(&correction, 0),
+        ReviseOutcome::CommittedRevised
+    );
+    let snapshot = protocol.snapshot();
+    // Key assertion: the marker-split words stay separate words.
+    assert_eq!(snapshot.committed, "steady jib");
+    assert_eq!(
+        snapshot.committed_words,
+        vec![word("steady", 100, Some(500)), word("jib", 500, None)]
+    );
+    // Candidates before the segment offset (1360 ms) classified as
+    // committed, so the tentative half is empty.
+    assert_eq!(snapshot.tentative, "");
+    assert_monotonic(&snapshot);
+    assert_join_invariant(&snapshot);
+}

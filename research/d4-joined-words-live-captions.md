@@ -1,6 +1,6 @@
 # D4 — Joined words in live captions: investigation state
 
-**Status:** UNSOLVED (instrumented; clean repro; VAD hypothesis open)
+**Status:** SOLVED (2026-12-06)
 **Date:** 2026-12-05
 **Related:** `learning-log.md` (D4 entry, 2026-12-05), `research/sherpa-onnx-api-and-models.md`, `research/telegram-live-dictation-mechanism.md`
 
@@ -50,3 +50,29 @@ be merged by the model's decoder. This machine has no Parakeet GGUF
 installed (only `ggml-small.bin`), so the hypothesis could not be
 exercised. To test: install the Parakeet model, replay a two-clause WAV
 with VAD on/off, compare the batch text reprs.
+
+## Root cause (confirmed 2026-12-06)
+
+**Kroko vocab lacks word-initial pieces for many words** (no `▁j`, no
+`jewel*`, no `chunk*`), so "a jewelry" tiles as `▁a` + a standalone `▁`
+marker (token id 13) + bare pieces. Both token→word folding sites —
+`StreamProtocol::ingest` (`sherpa/protocol.rs`) and `parse_candidates`
+(`sherpa/revise.rs`) — dropped the standalone `▁` and glued the bare
+pieces onto the previous word → "ajewelry". Deterministic: joins occur
+exactly at words whose first piece lacks a `▁` variant. Finals stayed
+clean (separate Parakeet batch path).
+
+Evidence: recording 59944 `[D4-TRACE]` logs (2026-12-06 15:28 UTC) —
+tentative `"We passed by ajewelry shop and"` while the final passthrough
+was clean; "giveschunks" and "girlfriendjewelry" in the same window.
+
+Fix: the standalone `▁` now records a pending word start (earliest wins)
+in both folding sites; the next bare piece materializes a new WordTiming
+at the marker ts; a word-initial piece supersedes it; cleared at harvest
++ both revise retirement sites, NOT on NoChange paths. 5 regression tests
+added (incl. the exact jewelry token sequence).
+
+The old "VAD silence stripping" hypothesis above was wrong — retired.
+
+Note for future: prior repro/tests were clean because every fixture used
+`▁`-prefixed tokens only; the standalone-`▁` spelling never appeared.

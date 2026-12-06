@@ -230,6 +230,86 @@ fn leading_continuation_token_starts_a_word() {
     assert_eq!(snapshot.tentative_words[0].text, ".");
 }
 
+#[test]
+fn standalone_marker_pieces_start_new_word() {
+    // The Kroko vocab lacks word-initial pieces for many words: "a
+    // jewelry" tiles as `▁a` + a standalone `▁` marker + bare pieces.
+    // The bare pieces must open a NEW word at the marker's start, not
+    // glue onto the previous word ("ajewelry").
+    let mut protocol = StreamProtocol::new();
+    protocol.ingest(Some(&seg(
+        &[
+            "▁We",
+            "▁passed",
+            "▁by",
+            "▁a",
+            "▁",
+            "j",
+            "e",
+            "w",
+            "el",
+            "ry",
+            "▁shop",
+        ],
+        &[
+            0.10, 0.30, 0.45, 0.60, 0.65, 0.66, 0.68, 0.70, 0.72, 0.74, 0.90,
+        ],
+    )));
+
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.tentative, "We passed by a jewelry shop");
+    assert_eq!(
+        snapshot.tentative_words,
+        vec![
+            word("We", 100, Some(300)),
+            word("passed", 300, Some(450)),
+            word("by", 450, Some(600)),
+            word("a", 600, Some(650)),
+            word("jewelry", 650, Some(900)),
+            word("shop", 900, None),
+        ]
+    );
+    assert_monotonic(&snapshot);
+}
+
+#[test]
+fn marker_pending_survives_across_ingest_readings() {
+    // The pending marker lives on the protocol (a field), not a local:
+    // the bare pieces arrive in a LATER cumulative reading, after the
+    // ingest of the marker-bearing reading has already returned.
+    let mut protocol = StreamProtocol::new();
+    protocol.ingest(Some(&seg(&["▁a", "▁"], &[0.60, 0.65])));
+    assert_eq!(protocol.snapshot().tentative, "a");
+
+    let extended = seg(
+        &["▁a", "▁", "j", "e", "w", "el", "ry"],
+        &[0.60, 0.65, 0.66, 0.68, 0.70, 0.72, 0.74],
+    );
+    assert!(protocol.ingest(Some(&extended)));
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.tentative, "a jewelry");
+    assert_eq!(
+        snapshot.tentative_words,
+        vec![word("a", 600, Some(650)), word("jewelry", 650, None)]
+    );
+    assert_monotonic(&snapshot);
+}
+
+#[test]
+fn marker_superseded_by_word_initial_piece() {
+    // A word-initial piece right after a standalone marker supersedes
+    // the pending marker (the marker must not produce a phantom word).
+    let mut protocol = StreamProtocol::new();
+    protocol.ingest(Some(&seg(&["▁a", "▁", "▁shop"], &[0.60, 0.65, 0.70])));
+    let snapshot = protocol.snapshot();
+    assert_eq!(snapshot.tentative, "a shop");
+    assert_eq!(
+        snapshot.tentative_words,
+        vec![word("a", 600, Some(700)), word("shop", 700, None)]
+    );
+    assert_monotonic(&snapshot);
+}
+
 // The re-decode/revision protocol tests live in revise_tests.rs (included
 // from revise.rs): they exercise `revise_window`, which subsumed the old
 // `replace_tentative`.

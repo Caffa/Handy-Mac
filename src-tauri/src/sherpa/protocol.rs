@@ -16,7 +16,12 @@
 //! Token → word grouping (verified against the Kroko `tokens.txt`): a token
 //! starting with `▁` (sentencepiece) or a literal space starts a new word;
 //! every other token (bare continuations like `s`, punctuation like `.`)
-//! appends to the current word. Word `end_ms` is the next word's start; the
+//! appends to the current word. A standalone `▁`/space marker carries no
+//! word itself but records a pending start: the bare pieces that follow
+//! belong to a NEW word starting there (the Kroko vocab lacks word-initial
+//! pieces for many words, so "a jewelry" tiles as `▁a` + `▁` + bare
+//! pieces — the revision pass applies the same rule, see
+//! `revise::parse_candidates`). Word `end_ms` is the next word's start; the
 //! last open word keeps `None`.
 
 // Window-scoped revision machinery for the re-decode pass (committed-word
@@ -116,6 +121,13 @@ pub struct StreamProtocol {
     tokens_consumed: usize,
     /// Start (ms) of the most recent word known — the monotonicity floor.
     last_word_ms: u64,
+    /// Start recorded at a standalone `▁`/space marker; the bare pieces
+    /// that follow belong to a NEW word starting there (Kroko vocab lacks
+    /// word-initial pieces for many words, so "a jewelry" tiles as `▁a` +
+    /// standalone `▁` (marker, token id 13) + bare pieces). Cleared on
+    /// materialization, on a word-initial piece, at harvest, and when a
+    /// revise pass retires the ingest.
+    pending_word_start_ms: Option<u64>,
     /// The previous re-decode pass's proposal, for the revision hysteresis:
     /// a committed rewrite applies only when two consecutive passes propose
     /// the same reading. Cleared on apply and at harvest (see `revise`).
@@ -157,36 +169,58 @@ impl StreamProtocol {
         {
             let word_start_ms = self.word_start_ms(*ts);
             match token.strip_prefix('▁').or_else(|| token.strip_prefix(' ')) {
-                // Word-initial piece: close the previous open word (its end
-                // is this word's start) and start a new one.
-                Some(rest) => {
-                    if !rest.is_empty() {
-                        self.close_open_word(word_start_ms);
-                        self.open_words.push(WordTiming {
-                            text: rest.to_string(),
-                            start_ms: word_start_ms,
-                            end_ms: None,
-                        });
-                        self.last_word_ms = self.last_word_ms.max(word_start_ms);
-                        changed = true;
-                    }
-                    // A bare `▁`/space marker carries no word.
+                // Word-initial piece: it supersedes any pending standalone
+                // marker, closes the previous open word (its end is this
+                // word's start), and starts a new one.
+                Some(rest) if !rest.is_empty() => {
+                    self.pending_word_start_ms = None;
+                    self.close_open_word(word_start_ms);
+                    self.open_words.push(WordTiming {
+                        text: rest.to_string(),
+                        start_ms: word_start_ms,
+                        end_ms: None,
+                    });
+                    self.last_word_ms = self.last_word_ms.max(word_start_ms);
+                    changed = true;
+                }
+                Some(_) => {
+                    // A standalone `▁`/space marker carries no word itself,
+                    // but the bare pieces that follow belong to a NEW word
+                    // starting here (the Kroko vocab lacks word-initial
+                    // pieces for many words). `get_or_insert` keeps the
+                    // EARLIEST marker on a double marker.
+                    self.pending_word_start_ms.get_or_insert(word_start_ms);
                 }
                 None => {
                     // Continuation piece (bare letters, punctuation):
-                    // append to the current word, or start one if this is
-                    // the stream's very first token.
-                    if let Some(word) = self.open_words.last_mut() {
+                    // materialize the pending marker's word, append to the
+                    // current word, or start one if this is the stream's
+                    // very first token.
+                    if let Some(start) = self.pending_word_start_ms.take() {
+                        // A standalone marker preceded: this piece opens a
+                        // NEW word at the marker's start, not a continuation
+                        // of the previous one.
+                        self.close_open_word(start);
+                        self.open_words.push(WordTiming {
+                            text: token.clone(),
+                            start_ms: start,
+                            end_ms: None,
+                        });
+                        self.last_word_ms = self.last_word_ms.max(start);
+                        changed = true;
+                    } else if let Some(word) = self.open_words.last_mut() {
                         word.text.push_str(token);
+                        self.last_word_ms = self.last_word_ms.max(word_start_ms);
+                        changed = true;
                     } else {
                         self.open_words.push(WordTiming {
                             text: token.clone(),
                             start_ms: word_start_ms,
                             end_ms: None,
                         });
+                        self.last_word_ms = self.last_word_ms.max(word_start_ms);
+                        changed = true;
                     }
-                    self.last_word_ms = self.last_word_ms.max(word_start_ms);
-                    changed = true;
                 }
             }
             self.tokens_consumed += 1;
@@ -235,6 +269,9 @@ impl StreamProtocol {
         self.committed_words.append(&mut self.open_words);
         self.tokens_consumed = 0;
         self.pending_candidates = None;
+        // Segment boundary: a pending marker must not leak into the next
+        // segment.
+        self.pending_word_start_ms = None;
     }
 
     /// Current display state. `committed` holds the frozen prefix plus the
