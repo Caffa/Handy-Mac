@@ -24,7 +24,7 @@ use specta::Type;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -805,6 +805,18 @@ struct SeamHandles {
     router: Option<Arc<crate::managers::transcription::StreamRouter>>,
 }
 
+/// Pure decision: does the configured live-captions model select the
+/// dedicated live-model streaming branch (`true`) or the main
+/// transcription model's batch fallback (`false`)?
+///
+/// An empty `live_captions_model` setting is the stored form of "Same as
+/// main transcription model". The runtime branch flag
+/// (`capture.router_attached`) is kept in sync with this mapping by
+/// `set_router_attached`; this helper is the construction-time source.
+fn derive_use_live_model(configured_live_model: &str) -> bool {
+    !configured_live_model.is_empty()
+}
+
 /// Lazily-resolved handles for the live-captions streaming seam.
 ///
 /// Regression (1f03472b, 2026-10-20): `AudioRecordingManager::new` used to
@@ -816,23 +828,30 @@ struct SeamHandles {
 /// resolved to `None` forever and every speech frame was silently dropped.
 ///
 /// This helper resolves the managed state on the first delivered frame,
-/// caches the result in a `OnceLock`, and retries on transient failures so
+/// caches the result per branch, and retries on transient failures so
 /// startup ordering never matters. The handles are only cached once all
 /// required state is present; until then frames are dropped with a rate-limited
 /// warning.
 struct StreamingSeamState {
-    use_live_model: bool,
+    /// Shared capture gates. The branch is re-read from `router_attached` on
+    /// every resolve, so the seam can never pick a branch the frame gate
+    /// disagrees with, and a runtime live-captions model switch re-routes
+    /// the fallback without an app restart.
+    capture: Arc<CaptureControl>,
     app_handle: tauri::AppHandle,
-    resolved: OnceLock<SeamHandles>,
+    /// Handles cached per branch: `(use_live_model, handles)`. A branch flip
+    /// (model set or cleared at runtime) re-resolves instead of serving the
+    /// other branch's transcription manager and cancel flag.
+    resolved: Mutex<Option<(bool, SeamHandles)>>,
     last_fail_log_ms: AtomicU64,
 }
 
 impl StreamingSeamState {
-    fn new(app_handle: tauri::AppHandle, use_live_model: bool) -> Self {
+    fn new(app_handle: tauri::AppHandle, capture: Arc<CaptureControl>) -> Self {
         Self {
-            use_live_model,
+            capture,
             app_handle,
-            resolved: OnceLock::new(),
+            resolved: Mutex::new(None),
             last_fail_log_ms: AtomicU64::new(0),
         }
     }
@@ -851,12 +870,18 @@ impl StreamingSeamState {
     /// thread never blocks.
     #[inline]
     fn resolve(&self) -> Option<SeamHandles> {
-        // Cached hit: return the already-resolved handles.
-        if let Some(handles) = self.resolved.get() {
-            return Some(handles.clone());
+        // Branch decision: the same `router_attached` flag the frame gate
+        // reads, re-read per resolve rather than frozen at construction.
+        let use_live_model = self.capture.router_attached.load(Ordering::Acquire);
+
+        // Cached hit for this branch: return the already-resolved handles.
+        if let Some((cached_branch, handles)) = self.resolved.lock().as_ref() {
+            if *cached_branch == use_live_model {
+                return Some(handles.clone());
+            }
         }
 
-        let (cancel_flag, tm, router) = if self.use_live_model {
+        let (cancel_flag, tm, router) = if use_live_model {
             let cancel_flag = self
                 .app_handle
                 .try_state::<crate::LiveCaptionsStreamingCancelFlag>()
@@ -892,7 +917,7 @@ impl StreamingSeamState {
             return None;
         };
 
-        let branch_name = if self.use_live_model {
+        let branch_name = if use_live_model {
             "live-model"
         } else {
             "batch-fallback"
@@ -910,7 +935,7 @@ impl StreamingSeamState {
 
         // Ignore a set race: another frame may have won and already cached
         // equivalent handles.
-        let _ = self.resolved.set(handles.clone());
+        *self.resolved.lock() = Some((use_live_model, handles.clone()));
         Some(handles)
     }
 
@@ -1022,7 +1047,7 @@ impl AudioRecordingManager {
         // targets the right transcription manager. Both seams are always
         // built so the runtime toggle never needs a stream recreation.
         let live_captions_model = settings.live_captions_model.clone();
-        let use_live_captions_model = !live_captions_model.is_empty();
+        let use_live_captions_model = derive_use_live_model(&live_captions_model);
         let router_attached = use_live_captions_model;
 
         let pre_buffer_max_samples = (settings.pre_recording_buffer_ms.saturating_mul(16)) as usize;
@@ -1053,7 +1078,7 @@ impl AudioRecordingManager {
             let app_handle = app.clone();
             let seam = Arc::new(StreamingSeamState::new(
                 app_handle.clone(),
-                use_live_captions_model,
+                Arc::clone(&capture),
             ));
 
             Arc::new(move |frame| {
@@ -3763,6 +3788,17 @@ fn window_tail(buffer: &[f32], window: usize, pad: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derive_use_live_model_empty_setting_means_main_model_mode() {
+        // Stored form of "Same as main transcription model".
+        assert!(!derive_use_live_model(""));
+    }
+
+    #[test]
+    fn derive_use_live_model_configured_model_means_live_model_mode() {
+        assert!(derive_use_live_model("moonshine-base"));
+    }
 
     #[test]
     fn window_tail_short_buffer_is_unchanged() {
