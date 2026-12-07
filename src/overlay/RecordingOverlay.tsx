@@ -436,7 +436,12 @@ const RecordingOverlay: React.FC = () => {
 
           <div className="overlay-right">
             {backendState.appState.state === "Recording" && (
-              <div className="cancel-button" onClick={handleCancel}>
+              <div
+                className="cancel-button"
+                onClick={handleCancel}
+                role="button"
+                aria-label={t("tray.cancel")}
+              >
                 <CancelIcon
                   width={33}
                   height={33}
