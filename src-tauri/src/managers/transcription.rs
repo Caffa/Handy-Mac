@@ -2,7 +2,7 @@ use crate::audio_toolkit::{
     chunking::{join_transcripts_with_spans, Chunker},
     constants, detect_output_language, process_transcription_text, OutputLanguageEvidence,
 };
-use crate::chinese_script::{convert_chinese_script, ChineseVariety};
+use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
     CancelMark, DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
     StreamProgress, Unloading,
@@ -1752,9 +1752,8 @@ impl TranscriptionManager {
         let on_progress = {
             let perf = Arc::clone(&perf);
             let app_handle = self.app_handle.clone();
-            let languages = languages.clone();
             let router = Arc::clone(&self.router);
-            let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+            let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
             move |progress: StreamProgress| {
                 let mut perf = lock_perf(&perf);
                 perf.record_compute(progress.elapsed);
@@ -1768,7 +1767,7 @@ impl TranscriptionManager {
                     if router.is_open() {
                         perf.record_emit();
                         let (committed, tentative) =
-                            preview_script.convert(&text.committed, &text.tentative, &languages);
+                            preview_script.convert(&text.committed, &text.tentative);
                         // Transcribe-cpp streams carry no word timings.
                         emit_stream_text(&app_handle, &committed, &tentative, None);
                     }
@@ -1927,7 +1926,7 @@ impl TranscriptionManager {
         // hint — the same evidence the Moonshine path derives for
         // monolingual models.
         let output_language = resolve_output_language_evidence(&settings, None, &languages, false);
-        let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+        let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
 
         self.stream_active.store(true, Ordering::Release);
         self.touch_activity();
@@ -1942,9 +1941,8 @@ impl TranscriptionManager {
             self.touch_activity();
             sherpa_feed_and_emit(
                 &mut engine,
-                &mut preview_script,
+                &preview_script,
                 &self.app_handle,
-                &languages,
                 &pcm,
                 self.router.is_open(),
             );
@@ -1956,9 +1954,8 @@ impl TranscriptionManager {
                     self.touch_activity();
                     sherpa_feed_and_emit(
                         &mut engine,
-                        &mut preview_script,
+                        &preview_script,
                         &self.app_handle,
-                        &languages,
                         &pcm,
                         self.router.is_open(),
                     );
@@ -2108,7 +2105,7 @@ impl TranscriptionManager {
         // hint — the same evidence the Moonshine path derives for
         // monolingual models.
         let output_language = resolve_output_language_evidence(&settings, None, &languages, false);
-        let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+        let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
 
         self.stream_active.store(true, Ordering::Release);
         self.touch_activity();
@@ -2144,9 +2141,8 @@ impl TranscriptionManager {
             tinyasr_feed_and_emit(
                 &mut session,
                 &mut tracker,
-                &mut preview_script,
+                &preview_script,
                 &self.app_handle,
-                &languages,
                 &pcm,
                 self.router.is_open(),
                 &mut prof,
@@ -2160,9 +2156,8 @@ impl TranscriptionManager {
                     tinyasr_feed_and_emit(
                         &mut session,
                         &mut tracker,
-                        &mut preview_script,
+                        &preview_script,
                         &self.app_handle,
-                        &languages,
                         &pcm,
                         self.router.is_open(),
                         &mut prof,
@@ -3383,17 +3378,14 @@ fn post_process_transcription_text(
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
-    let converts_script = settings.chinese_script != ChineseScript::AsTranscribed;
     fail_open_text_transform(raw, |raw| {
         // Last-resort language evidence: confidence-gated detection from the
         // transcribed text itself, constrained to the model's languages. Only
-        // consulted when it can change the outcome (built-in gated fillers or
-        // Chinese script conversion).
+        // consulted when it can change the outcome (built-in gated fillers).
         let output_language = match output_language {
             OutputLanguageEvidence::Unknown
-                if converts_script
-                    || (settings.filler_word_removal_enabled
-                        && settings.custom_filler_words.is_none()) =>
+                if settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none() =>
             {
                 match detect_output_language(&raw, supported_languages) {
                     Some(language) => {
@@ -3406,16 +3398,12 @@ fn post_process_transcription_text(
             other => other.clone(),
         };
 
-        // Only output known to be Chinese is touched, so e.g. Japanese kanji
-        // are never rewritten.
-        let variety = output_language
-            .language()
-            .and_then(ChineseVariety::from_language);
-        let raw = match variety {
-            Some(variety) if converts_script => {
-                convert_chinese_script(&raw, variety, settings.chinese_script)
-            }
-            _ => raw,
+        // Convert the script before custom words so they match in the script
+        // the user writes in. Decided from the text, since mixed Mandarin/English
+        // is often detected as English; Japanese is never rewritten.
+        let raw = match chinese_variety_for_text(&raw, &output_language) {
+            Some(variety) => convert_chinese_script(&raw, variety, settings.chinese_script),
+            None => raw,
         };
 
         process_transcription_text(
@@ -3438,56 +3426,26 @@ fn post_process_transcription_text(
     })
 }
 
-/// Characters to wait for before detecting the preview's language. A lone
-/// Chinese character reads as Mandarin, but Japanese often opens with kanji
-/// before any kana; waiting a few characters keeps those from locking in.
-const PREVIEW_DETECTION_MIN_CHARS: usize = 6;
-
-/// Converts live-preview text into the configured Chinese script as it streams.
-///
-/// The preview is cosmetic: the final paste re-resolves the language and
-/// converts on its own, so this only has to look right while speaking.
+/// Converts live-preview text into the configured Chinese script as it
+/// streams, by the same rule as the final paste so the two agree.
 struct PreviewScript {
     script: ChineseScript,
-    variety: Option<ChineseVariety>,
-    /// The language wasn't known when the stream started (auto-detect), so it
-    /// is detected from the streamed text until it turns out to be Chinese.
-    detect: bool,
+    output_language: OutputLanguageEvidence,
 }
 
 impl PreviewScript {
     fn new(script: ChineseScript, output_language: &OutputLanguageEvidence) -> Self {
-        let enabled = script != ChineseScript::AsTranscribed;
         Self {
             script,
-            variety: output_language
-                .language()
-                .and_then(ChineseVariety::from_language)
-                .filter(|_| enabled),
-            detect: enabled && *output_language == OutputLanguageEvidence::Unknown,
+            output_language: output_language.clone(),
         }
     }
 
     /// Converts the model's raw committed/tentative text. Always fed the raw
-    /// text, never a previous conversion, so it stays consistent with the
-    /// final conversion. Once Chinese is detected it sticks for the rest of
-    /// the stream so the preview doesn't flip back and forth.
-    fn convert(
-        &mut self,
-        committed: &str,
-        tentative: &str,
-        supported_languages: &[String],
-    ) -> (String, String) {
-        if self.variety.is_none() && self.detect {
-            let text = format!("{committed}{tentative}");
-            if text.chars().count() >= PREVIEW_DETECTION_MIN_CHARS {
-                self.variety = detect_output_language(&text, supported_languages)
-                    .as_deref()
-                    .and_then(ChineseVariety::from_language);
-            }
-        }
-
-        match self.variety {
+    /// text, never a previous conversion.
+    fn convert(&self, committed: &str, tentative: &str) -> (String, String) {
+        let text = format!("{committed}{tentative}");
+        match chinese_variety_for_text(&text, &self.output_language) {
             Some(variety) => (
                 convert_chinese_script(committed, variety, self.script),
                 convert_chinese_script(tentative, variety, self.script),
@@ -3713,9 +3671,8 @@ fn resolve_stream_model_id(
 #[cfg(target_os = "macos")]
 fn sherpa_feed_and_emit(
     engine: &mut SherpaStreamEngine,
-    preview_script: &mut PreviewScript,
+    preview_script: &PreviewScript,
     app_handle: &AppHandle,
-    languages: &[String],
     pcm: &[f32],
     emit: bool,
 ) {
@@ -3728,7 +3685,7 @@ fn sherpa_feed_and_emit(
             return;
         }
         let (committed, tentative) =
-            preview_script.convert(&snapshot.committed, &snapshot.tentative, languages);
+            preview_script.convert(&snapshot.committed, &snapshot.tentative);
         // Word timings are display-only; `emit_stream_text`
         // drops them whenever voice-insert tokens are
         // active (splicing shifts display coordinates).
@@ -3766,9 +3723,8 @@ const TINYASR_SAMPLE_RATE: f64 = 16_000.0;
 fn tinyasr_feed_and_emit(
     session: &mut tinyasr::Session<'_>,
     tracker: &mut crate::tinyasr::engine::TinyasrTracker,
-    preview_script: &mut PreviewScript,
+    preview_script: &PreviewScript,
     app_handle: &AppHandle,
-    languages: &[String],
     pcm: &[f32],
     emit: bool,
     prof: &mut TinyasrProf,
@@ -3798,7 +3754,7 @@ fn tinyasr_feed_and_emit(
         return;
     }
     let (committed, tentative) =
-        preview_script.convert(&snapshot.committed, &snapshot.tentative, languages);
+        preview_script.convert(&snapshot.committed, &snapshot.tentative);
     // Word timings are display-only; `emit_stream_text`
     // drops them whenever voice-insert tokens are
     // active (splicing shifts display coordinates).
@@ -4659,6 +4615,42 @@ mod tests {
         );
 
         assert_eq!(result, "我们今天下午一起去学校图书馆看书，然后再去吃晚饭。");
+    }
+
+    #[test]
+    fn mixed_chinese_english_detected_as_english_is_converted() {
+        // #2239: Whisper tags mixed Mandarin/English runs as English.
+        let settings = AppSettings {
+            chinese_script: ChineseScript::Traditional,
+            filler_word_removal_enabled: false,
+            ..Default::default()
+        };
+        let result = post_process_transcription_text(
+            "欸我跟你说，我今天早上本来想要去咖啡厅工作，结果一打开电脑就发现，Oh my god, I forgot to charge my laptop last night.".to_string(),
+            &settings,
+            false,
+            &OutputLanguageEvidence::ModelDetected("en".to_string()),
+            &languages(&["zh", "en", "ja"]),
+        );
+
+        assert_eq!(
+            result,
+            "欸我跟你說，我今天早上本來想要去咖啡廳工作，結果一打開電腦就發現，Oh my god, I forgot to charge my laptop last night."
+        );
+    }
+
+    #[test]
+    fn preview_converts_mixed_text_but_not_japanese() {
+        let preview =
+            PreviewScript::new(ChineseScript::Traditional, &OutputLanguageEvidence::Unknown);
+        assert_eq!(
+            preview.convert("我跟你说，", "I forgot my laptop"),
+            ("我跟你說，".to_string(), "I forgot my laptop".to_string())
+        );
+        assert_eq!(
+            preview.convert("学校に", "行きます"),
+            ("学校に".to_string(), "行きます".to_string())
+        );
     }
 
     #[test]
