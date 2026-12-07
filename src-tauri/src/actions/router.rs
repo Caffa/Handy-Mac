@@ -818,6 +818,11 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                             utils::hide_recording_overlay(&ah);
                             set_tray_state(&ah, TrayIconState::Idle);
 
+                            // The dictation succeeded (the write ran on its
+                            // transcript): end any notice an earlier session
+                            // left before this one can add its own.
+                            crate::notices::clear(&ah, NoticeSource::Dictation);
+
                             if let (Some(ref s), Some(tracker)) =
                                 (&sid, ah.try_state::<Arc<SessionTracker>>())
                             {
@@ -1161,6 +1166,14 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 }
 
                                 // ── Finish session after routing ──
+                                // The dictation succeeded (routing ran on
+                                // its transcript): end any notice an earlier
+                                // session left before this one can add its
+                                // own.
+                                crate::notices::clear(
+                                    &ah_for_router,
+                                    NoticeSource::Dictation,
+                                );
                                 if let (Some(ref s), Some(tracker)) = (
                                     &sid_for_router,
                                     ah_for_router.try_state::<Arc<SessionTracker>>(),
@@ -1223,6 +1236,13 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 let ah_for_paste = ah.clone();
                                 let _ = ah.run_on_main_thread(move || {
                                     let _ = utils::paste(pasted_text, ah_for_paste.clone());
+                                    // The dictation succeeded and was pasted:
+                                    // end any notice an earlier session left
+                                    // before this one can add its own.
+                                    crate::notices::clear(
+                                        &ah_for_paste,
+                                        NoticeSource::Dictation,
+                                    );
                                     utils::hide_recording_overlay(&ah_for_paste);
                                     set_tray_state(&ah_for_paste, TrayIconState::Idle);
                                 });

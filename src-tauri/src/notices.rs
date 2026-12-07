@@ -152,8 +152,7 @@ fn publish(app: &AppHandle, active: &[Notice], raised: Option<Notice>) {
     }
 }
 
-/// Replaces the source's previous notice. Call when `source` next succeeds,
-/// before raising anything about that run.
+/// Replaces the source's previous notice.
 pub fn raise(app: &AppHandle, notice: Notice) {
     let store = app.state::<NoticeStore>();
     let mut active = store.0.lock();

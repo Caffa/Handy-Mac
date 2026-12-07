@@ -755,6 +755,13 @@ impl super::ShortcutAction for TranscribeAction {
                                                 paste_time.elapsed()
                                             );
                                             info!("[PASTE-FLOW] paste() returned Ok on main thread; finishing session");
+                                            // The dictation succeeded: end any
+                                            // notice an earlier session left
+                                            // before this one can add its own.
+                                            crate::notices::clear(
+                                                &ah_clone,
+                                                NoticeSource::Dictation,
+                                            );
                                             // ── Structured event: paste succeeded, finish session ──
                                             if let (Some(ref s), Some(tracker)) =
                                                 (&sid, ah_clone.try_state::<Arc<SessionTracker>>())
