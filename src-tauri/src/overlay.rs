@@ -464,8 +464,11 @@ pub fn set_overlay_caption_content_height(app: AppHandle, height: f64) -> Result
 
     // Apply: fused recompute of y + set_position + set_size. The x/y math
     // mirrors `position_overlay_on_monitor` exactly (the two must stay in
-    // sync — see the comment there); y is independent of window height
-    // because the pill is anchored to the window's top edge.
+    // sync — see the comment there). How y reacts to the window's height
+    // depends on the anchor: Top fixes the window's top edge (growth
+    // extends downward, off the pill); macOS Bottom|None fixes the window's
+    // BOTTOM edge (growth extends upward, the pill stays put); non-mac
+    // Bottom|None keeps the legacy top-anchored y.
     if let Some(overlay_window) = app.get_webview_window("recording_overlay") {
         let Some(monitor) = get_target_overlay_monitor(&app) else {
             debug!("set_overlay_caption_content_height: no monitor, skipping resize");
@@ -1404,10 +1407,13 @@ fn position_overlay_on_monitor(
     //   words stay visible instead of scrolling out). The height decision
     //   lives in `overlay_window_height_for_state` so the caption resize
     //   command and this path can never drift. The pill position stays
-    //   identical whether live captions is on or off: it is anchored at the
-    //   top; extra space below is unused when live captions is off. This
-    //   prevents macOS position jumps from async set_position/set_size
-    //   calls during recording → transcribing → processing.
+    //   identical whether live captions is on or off: Top anchors the
+    //   window's top edge, so growth extends downward (extra space below
+    //   the pill is unused when live captions is off); macOS Bottom|None
+    //   anchors the window's BOTTOM edge, so growth extends upward; non-mac
+    //   Bottom|None keeps the legacy top-anchored y. This prevents macOS
+    //   position jumps from async set_position/set_size calls during
+    //   recording → transcribing → processing.
     let actual_height = overlay_window_height_for_state(
         state,
         mode,
