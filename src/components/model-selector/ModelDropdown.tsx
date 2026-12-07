@@ -1,6 +1,7 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelInfo } from "@/bindings";
+import { useModelStore } from "../../stores/modelStore";
 import {
   getTranslatedModelName,
   getTranslatedModelDescription,
@@ -18,7 +19,16 @@ const ModelDropdown: React.FC<ModelDropdownProps> = ({
   onModelSelect,
 }) => {
   const { t } = useTranslation();
-  const downloadedModels = models.filter((m) => m.is_downloaded);
+  const downloadingModels = useModelStore((state) => state.downloadingModels);
+
+  // Undownloaded models are offered too (selecting one downloads it before
+  // use, mirroring the Live Captions dropdown), but downloaded ones still
+  // sort first. The sort is stable, so each group keeps the catalog order.
+  const sortedModels = [...models].sort((a, b) => {
+    if (a.is_downloaded && !b.is_downloaded) return -1;
+    if (!a.is_downloaded && b.is_downloaded) return 1;
+    return 0;
+  });
 
   const handleModelClick = (modelId: string) => {
     onModelSelect(modelId);
@@ -26,48 +36,59 @@ const ModelDropdown: React.FC<ModelDropdownProps> = ({
 
   return (
     <div className="absolute bottom-full start-0 mb-2 w-64 max-h-[60vh] overflow-y-auto bg-background border border-mid-gray/20 rounded-lg shadow-lg py-2 z-50">
-      {downloadedModels.length > 0 ? (
+      {sortedModels.length > 0 ? (
         <div>
-          {downloadedModels.map((model) => (
-            <div
-              key={model.id}
-              onClick={() => handleModelClick(model.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  handleModelClick(model.id);
-                }
-              }}
-              tabIndex={0}
-              role="button"
-              className={`w-full px-3 py-2 text-start hover:bg-mid-gray/10 transition-colors cursor-pointer focus:outline-none ${
-                currentModelId === model.id
-                  ? "bg-logo-primary/10 text-logo-primary"
-                  : ""
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm text-text/80">
-                    {getTranslatedModelName(model, t)}
-                    {model.is_custom && (
-                      <span className="ms-1.5 text-[10px] font-medium text-text/40 uppercase">
-                        {t("modelSelector.custom")}
-                      </span>
-                    )}
+          {sortedModels.map((model) => {
+            const isDownloading =
+              model.id in downloadingModels || model.is_downloading;
+            return (
+              <div
+                key={model.id}
+                onClick={() => handleModelClick(model.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleModelClick(model.id);
+                  }
+                }}
+                tabIndex={0}
+                role="button"
+                className={`w-full px-3 py-2 text-start hover:bg-mid-gray/10 transition-colors cursor-pointer focus:outline-none ${
+                  currentModelId === model.id
+                    ? "bg-logo-primary/10 text-logo-primary"
+                    : ""
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm text-text/80">
+                      {getTranslatedModelName(model, t)}
+                      {model.is_custom && (
+                        <span className="ms-1.5 text-[10px] font-medium text-text/40 uppercase">
+                          {t("modelSelector.custom")}
+                        </span>
+                      )}
+                      {!model.is_downloaded && (
+                        <span className="ms-1.5 text-[10px] text-text/40">
+                          {isDownloading
+                            ? t("settings.advanced.liveCaptions.downloading")
+                            : t("settings.advanced.liveCaptions.notDownloaded")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-text/40 italic pe-4">
+                      {getTranslatedModelDescription(model, t)}
+                    </div>
                   </div>
-                  <div className="text-xs text-text/40 italic pe-4">
-                    {getTranslatedModelDescription(model, t)}
-                  </div>
+                  {currentModelId === model.id && (
+                    <div className="text-xs text-logo-primary">
+                      {t("modelSelector.active")}
+                    </div>
+                  )}
                 </div>
-                {currentModelId === model.id && (
-                  <div className="text-xs text-logo-primary">
-                    {t("modelSelector.active")}
-                  </div>
-                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <div className="px-3 py-2 text-sm text-text/60">

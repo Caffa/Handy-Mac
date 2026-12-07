@@ -20,6 +20,46 @@ type ModelStatus =
   | "unloaded"
   | "none";
 
+// Resolves when an already-in-flight download of `modelId` finishes. The
+// store's downloadModel() only returns a promise for downloads it starts
+// itself, so transfers begun elsewhere (Models tab, an earlier pick) are
+// awaited via the existing lifecycle events. Resolves true when the transfer
+// completed, false on failure or cancellation.
+const waitForModelDownload = (modelId: string): Promise<boolean> => {
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      void unlisten.then((fns) => fns.forEach((fn) => fn()));
+      resolve(ok);
+    };
+    const unlisten = Promise.all([
+      listen<string>("model-download-complete", (event) => {
+        if (event.payload === modelId) settle(true);
+      }),
+      listen<{ model_id: string; error: string }>(
+        "model-download-failed",
+        (event) => {
+          if (event.payload.model_id === modelId) settle(false);
+        },
+      ),
+      listen<string>("model-download-cancelled", (event) => {
+        if (event.payload === modelId) settle(false);
+      }),
+    ]);
+    // The transfer may finish between the caller's isModelDownloading()
+    // check and the listener registration above — re-check the store so the
+    // waiter cannot hang. Proceeding is safe: selectModel() fails
+    // gracefully if the model still is not usable.
+    void unlisten.then(() => {
+      if (!useModelStore.getState().isModelDownloading(modelId)) {
+        settle(true);
+      }
+    });
+  });
+};
+
 interface ModelSelectorProps {
   onError?: (error: string) => void;
 }
@@ -33,6 +73,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
     downloadStats,
     verifyingModels,
     selectModel,
+    downloadModel,
   } = useModelStore();
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>("unloaded");
@@ -45,6 +86,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
   const [elapsedTime, setElapsedTime] = useState<number>(0);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
+  // Latest model the user picked in the dropdown. An earlier pick's
+  // download-then-select must never override a newer choice made while the
+  // download ran — the last choice wins.
+  const latestSelectionRef = useRef<string | null>(null);
 
   // Update elapsed time display every second while a model is loading
   useEffect(() => {
@@ -175,9 +220,32 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
   }, [selectModel]);
 
   const handleModelSelect = async (modelId: string) => {
+    latestSelectionRef.current = modelId;
     setPendingModelId(modelId);
     setModelError(null);
     setShowModelDropdown(false);
+
+    const model = models.find((m) => m.id === modelId);
+
+    // Undownloaded models: the backend rejects setActiveModel until the
+    // files exist ("Model not downloaded"), so fetch first, then select —
+    // the pick-to-download flow the Live Captions dropdown uses.
+    if (model && !model.is_downloaded) {
+      // A transfer for this model is already running (Models tab or an
+      // earlier pick) — never start a duplicate download, wait for it.
+      const downloadOk = useModelStore.getState().isModelDownloading(modelId)
+        ? await waitForModelDownload(modelId)
+        : await downloadModel(modelId);
+      // A newer selection supersedes this one while the download ran.
+      if (latestSelectionRef.current !== modelId) return;
+      if (!downloadOk) {
+        // Failure reasons surface via the central model-download-failed
+        // toast in modelStore — just reset the pending display here.
+        setPendingModelId(null);
+        return;
+      }
+    }
+
     const success = await selectModel(modelId);
     if (!success) {
       setPendingModelId(null);
