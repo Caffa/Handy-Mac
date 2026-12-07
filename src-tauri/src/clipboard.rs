@@ -165,13 +165,24 @@ fn verify_paste_landed_macos(pasted_text: &str) -> bool {
     const AX_MESSAGING_TIMEOUT_SECS: f32 = 1.0;
 
     autoreleasepool(|_| {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let Some(app) = workspace.frontmostApplication() else {
-            info!("Paste verification: no frontmost app — assuming paste failed");
-            return false;
+        // Target pid is AX-first, matching the arm/fire identity resolution:
+        // the app holding key focus (e.g. a non-activating launcher panel) is
+        // invisible to NSWorkspace::frontmostApplication, and verifying against
+        // the app underneath such a panel would read the wrong field. Only the
+        // pid source changed — the value read/verification logic is unchanged.
+        let pid = match crate::pending_paste::ax_focused_app_info().map(|(pid, _)| pid) {
+            Some(ax_pid) => ax_pid,
+            None => {
+                let workspace = NSWorkspace::sharedWorkspace();
+                match workspace.frontmostApplication() {
+                    Some(app) => app.processIdentifier(),
+                    None => {
+                        info!("Paste verification: no frontmost app — assuming paste failed");
+                        return false;
+                    }
+                }
+            }
         };
-
-        let pid = app.processIdentifier();
 
         // Use the macOS Accessibility API to check the focused element.
         // This works at the window-server level, independent of whether
