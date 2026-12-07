@@ -900,6 +900,27 @@ fn overlay_window_height_for_state(
     base.max(requested.min(cap))
 }
 
+/// Top-edge y for the live-captions canvas in `OverlayPosition::Bottom|None`.
+///
+/// macOS pins the window's BOTTOM edge at the constant
+/// `W_b = y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale` (see
+/// [`overlay_window_y`]): growth moves only the window's top, upward.
+/// Other platforms keep the legacy top-anchored `y0` — the frontend layout
+/// flip that pairs with the anchor is macOS-gated (`useOsType()` in
+/// `RecordingOverlay.tsx`), so an unflipped pill would drift upward if the
+/// window grew with a fixed bottom edge.
+#[cfg(target_os = "macos")]
+fn live_captions_window_y(y0: f64, overlay_scale: f64, actual_height: f64) -> f64 {
+    y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale - actual_height
+}
+
+/// Non-macOS fallback for [`live_captions_window_y`]: the legacy
+/// top-anchored `y0`, byte-identical to the pre-bottom-anchor behavior.
+#[cfg(not(target_os = "macos"))]
+fn live_captions_window_y(y0: f64, _overlay_scale: f64, _actual_height: f64) -> f64 {
+    y0
+}
+
 /// Overlay window top-edge y (logical points) as a pure function of the
 /// position setting, monitor geometry, and the window height decision.
 ///
@@ -914,8 +935,8 @@ fn overlay_window_height_for_state(
 /// - `Bottom`/`None`, router preview canvas (`is_live_captions_geometry ==
 ///   false`): legacy top-anchored `y0`. The router's confirming/processing
 ///   UI renders from the window's top edge, so growth must extend downward.
-/// - `Bottom`/`None`, live-captions canvas (`true`): the window's BOTTOM
-///   edge is pinned at the constant
+/// - `Bottom`/`None`, live-captions canvas (`true`): on macOS the window's
+///   BOTTOM edge is pinned at the constant
 ///   `W_b = y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale`, i.e.
 ///   `y = W_b - actual_height`. The frontend renders this layout flipped
 ///   (`.overlay-position-bottom` in RecordingOverlay.css): the pill
@@ -927,7 +948,8 @@ fn overlay_window_height_for_state(
 ///   exactly `actual_height − base`): the pill is pixel-invariant across
 ///   heights, which is what fixes live captions rendering BELOW the screen
 ///   bottom edge in Bottom position (the legacy top-anchored 280·s window
-///   put them ~11·s px off-screen).
+///   put them ~11·s px off-screen). Non-macOS keeps the legacy top-anchored
+///   `y0` — the pairing frontend layout flip is macOS-only.
 fn overlay_window_y(
     position: &OverlayPosition,
     monitor_y: f64,
@@ -942,9 +964,10 @@ fn overlay_window_y(
             let y0 = monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET
                 - (OVERLAY_PILL_HEIGHT + 4.0) * overlay_scale;
             if is_live_captions_geometry {
-                // Bottom-anchored live-captions window: bottom edge fixed at
-                // W_b, top rises as the panel grows (see doc comment).
-                y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale - actual_height
+                // Bottom-anchored live-captions window on macOS: bottom
+                // edge fixed at W_b, top rises as the panel grows (see
+                // doc comment). Non-mac keeps the legacy top-anchored y0.
+                live_captions_window_y(y0, overlay_scale, actual_height)
             } else {
                 // Router preview window: legacy top-anchored y.
                 y0
@@ -2441,7 +2464,9 @@ mod tests {
     /// the router arm keeps the top-anchored y byte-preserved, and the
     /// live-captions arm reduces to it at the base window height (the
     /// anchor pins the BOTTOM edge at y0 + 280·s, so a 280·s window sits
-    /// exactly where the legacy formula put it).
+    /// exactly where the legacy formula put it; on non-macOS the legacy
+    /// fallback makes this trivial, so the assert doubles as fallback
+    /// coverage).
     #[test]
     fn overlay_window_y_bottom_matches_legacy_formula() {
         for scale in [1.0, 2.0] {
@@ -2493,6 +2518,9 @@ mod tests {
     /// edge: growing the window (e.g. 480·s on a 900-point monitor) lowers
     /// y by exactly the growth delta (480·s − 280·s) and the bottom edge
     /// (y + actual_height) stays constant at the legacy base value.
+    /// macOS-only: the bottom-anchored arm is macOS-gated; non-macOS keeps
+    /// the legacy top-anchored y, where growth moves the top DOWN.
+    #[cfg(target_os = "macos")]
     #[test]
     fn overlay_window_y_bottom_grown_anchors_bottom_edge() {
         let (monitor_y, monitor_height, scale) = (100.0, 900.0, 1.0);
@@ -2540,6 +2568,10 @@ mod tests {
     }
 
     /// Test 25: None ≡ Bottom for the live-captions arm too.
+    /// macOS-only: exercises the macOS-gated bottom-anchored arm (with an
+    /// actual_height above base, so the legacy-fallback coincidence of
+    /// Test 21 does not apply).
+    #[cfg(target_os = "macos")]
     #[test]
     fn overlay_window_y_none_equals_bottom_live_captions() {
         assert_eq!(

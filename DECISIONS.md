@@ -20,7 +20,7 @@ In `OverlayPosition::Bottom|None` the top-anchored 280·s live-captions window s
 
 - OVERLAY_PILL_HEIGHT or the pill container height (60·s) changes — the 216·s / 292·s constants and `y0`'s `(OVERLAY_PILL_HEIGHT + 4.0)·s` all encode it; recompute from the CSS container rows.
 - The caption box's base-geometry top offset (80·s) or the base window height (280·s) changes — `W_b = y0 + 280·s` and the grow hook's default `reservedPx = 80` encode them.
-- The overlay ever needs to run its Bottom layout on Windows/Linux — the flip is macOS-gated while the Rust anchor is cross-platform; drop the `useOsType` gate and re-verify the GTK layer-shell anchor interplay first.
+- The overlay ever needs to run its Bottom layout on Windows/Linux — the frontend flip is macOS-gated and the Rust bottom-anchor is now macOS-gated with it (`live_captions_window_y`, non-mac keeps the legacy top-anchored y0); drop the `useOsType` gate and the Rust `#[cfg]` pair together and re-verify the GTK layer-shell anchor interplay first.
 
 ## 2026-12-07: Batch-fallback committed-prefix seam — commit-at-exit alignment; StreamTextEvent reuse for the Parakeet window path
 
