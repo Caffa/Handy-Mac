@@ -202,7 +202,7 @@
 
 .live-captions-box .caption-final {
   color: #1a1a1a;
-  animation: caption-word-cool 700ms ease-out both;
+  animation: caption-word-cool 150ms ease-out both;
 }
 
 @keyframes caption-word-cool {
