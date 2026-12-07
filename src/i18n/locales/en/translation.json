@@ -1063,11 +1063,17 @@
     },
     "noInputDeviceTitle": "No Microphone Found",
     "noInputDevice": "No audio input device was detected. Please connect a microphone or headset and try again.",
-    "recordingFailed": "Failed to start recording: {{error}}",
-    "modelLoadFailed": "Failed to load model: {{model}}",
-    "modelLoadFailedUnknown": "unknown model",
+    "recordingFailedTitle": "Failed to Start Recording",
+    "modelLoadFailed": "Handy couldn't load this model. Try again or choose a different one.",
+    "modelLoadFailedTitle": "Failed to Load Model",
+    "modelDownloadFailed": "Download failed",
     "pasteFailedTitle": "Failed to Paste Text",
     "pasteFailed": "Text could not be pasted into the active application. Try clicking a text field first, or change the Paste Method in Advanced → Output Settings.",
+    "postProcessFailedTitle": "Pasted Without Post-Processing",
+    "postProcessFailed": "Post Process didn't finish, so the transcript was pasted as is.",
+    "filePostProcessFailedTitle": "Transcribed Without Post-Processing",
+    "filePostProcessFailed": "Post Process didn't finish, so the transcript was saved as is.",
+    "fileTranscriptionFailedTitle": "File Transcription Failed",
     "pasteFailedDetail": "If this keeps happening, try using 'Clipboard' paste method instead of 'Direct' typing.",
     "pasteFailedClipboardTitle": "Paste failed — copied to clipboard",
     "pasteFailedClipboard": "Click in a text field and paste manually (Cmd+V / Ctrl+V).",
@@ -1089,7 +1095,8 @@
       "microphonePermissionDenied": "Microphone access is required for transcription. Please grant permission in your system settings.",
       "noInputDevice": "No microphone was detected. Please connect a microphone and try again.",
       "audioDeviceError": "An audio device error occurred. Please check your microphone connection."
-    }
+    },
+    "transcriptionFailedTitle": "Transcription Failed"
   },
   "errorDialog": {
     "titles": {
@@ -1143,5 +1150,12 @@
     "routerError": "Routing failed",
     "routerSuccess": "Routed successfully",
     "noSpeech": "No speech detected"
+  },
+  "notices": {
+    "errorOne": "{{n}} error",
+    "errorMany": "{{n}} errors",
+    "warningOne": "{{n}} warning",
+    "warningMany": "{{n}} warnings",
+    "errorsAndWarnings": "{{errors}}, {{warnings}}"
   }
 }

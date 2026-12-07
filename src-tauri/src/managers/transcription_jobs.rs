@@ -32,6 +32,7 @@ use crate::engine_supervisor::EngineError;
 use crate::managers::audio::create_detector;
 use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::managers::transcription::{panic_payload_message, ChunkControl, TranscriptionManager};
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 
 /// Audio handed to the chunker at a time by a background transcription: the
 /// first chunk is transcribed without scoring the whole file first. Cuts
@@ -297,9 +298,27 @@ impl TranscriptionJobManager {
             let status = match result {
                 Err(e) if !cancelled.load(Ordering::Acquire) => {
                     warn!("Transcription of history entry {} failed: {}", entry_id, e);
+                    notices::raise(
+                        &self.app,
+                        Notice::new(NoticeCode::FileTranscriptionFailed, NoticeSource::File)
+                            .with_detail(e.to_string()),
+                    );
                     TranscriptionJobStatus::Failed {
                         error: e.to_string(),
                     }
+                }
+                Ok(JobEnd::Finished {
+                    post_process_failed,
+                }) => {
+                    // Clear first, so the warning about this job survives it.
+                    notices::clear(&self.app, NoticeSource::File);
+                    if post_process_failed {
+                        notices::raise(
+                            &self.app,
+                            Notice::new(NoticeCode::FilePostProcessFailed, NoticeSource::File),
+                        );
+                    }
+                    TranscriptionJobStatus::Finished
                 }
                 _ => TranscriptionJobStatus::Finished,
             };
@@ -307,7 +326,7 @@ impl TranscriptionJobManager {
         }
     }
 
-    fn run_job(&self, entry_id: i64, cancelled: &AtomicBool) -> Result<()> {
+    fn run_job(&self, entry_id: i64, cancelled: &AtomicBool) -> Result<JobEnd> {
         let hm = Arc::clone(&self.app.state::<Arc<HistoryManager>>());
         let tm = self.transcription_manager();
         // Kick the model load first, as the retry command did before this
@@ -317,8 +336,9 @@ impl TranscriptionJobManager {
         // would fail with ModelNotLoaded and never attempt a load. The
         // kick is idempotent — it resolves the selected model and skips
         // when the model is loaded or already loading — and the prepare
-        // step below waits it out, bounded by its 60s watchdog.
-        tm.lock().initiate_model_load();
+        // step below waits it out, bounded by its 60s watchdog. A job
+        // reports its own failures, so no load notice here.
+        tm.lock().initiate_model_load(false);
         let entry = tauri::async_runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
         let samples = read_wav_samples(hm.get_audio_file_path(&entry.file_name))
@@ -341,14 +361,14 @@ impl TranscriptionJobManager {
         let transcripts = match self.run_chunked(&tm, samples, &setup, &control)? {
             Some(transcripts) => transcripts,
             // Stopped by `control`.
-            None => return Ok(()),
+            None => return Ok(JobEnd::Cancelled),
         };
         let text = TranscriptionManager::finish_background_transcription(&setup, transcripts);
         if text.is_empty() {
             return Err(anyhow!("Recording contains no speech"));
         }
         if cancelled.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(JobEnd::Cancelled);
         }
 
         let processed = tauri::async_runtime::block_on(process_transcription_output(
@@ -358,8 +378,9 @@ impl TranscriptionJobManager {
         ));
         // Post-processing can take a while; a cancel during it still wins.
         if cancelled.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(JobEnd::Cancelled);
         }
+        let post_process_failed = processed.post_process_failed;
         let model_id = tm.lock().get_current_model();
         hm.update_transcription(
             entry.id,
@@ -368,7 +389,9 @@ impl TranscriptionJobManager {
             processed.post_process_prompt,
             model_id,
         )?;
-        Ok(())
+        Ok(JobEnd::Finished {
+            post_process_failed,
+        })
     }
 
     /// Feeds `audio` to the chunker in `FEED_SAMPLES` pieces and decodes
@@ -433,6 +456,12 @@ impl TranscriptionJobManager {
         }
         Ok(Some(transcripts))
     }
+}
+
+/// A cancelled job changes no notices.
+enum JobEnd {
+    Finished { post_process_failed: bool },
+    Cancelled,
 }
 
 /// Best-effort cleanup; the caller is already reporting the failure.

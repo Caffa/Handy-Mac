@@ -3,6 +3,7 @@ use crate::managers::model::{
     BenchmarkModelFailure, BenchmarkResult, BenchmarkScore, ModelInfo, ModelManager, RetiredModel,
 };
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
+use crate::notices::{self, NoticeSource};
 use crate::settings::{get_settings_safe, ModelUnloadTimeout};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
@@ -244,6 +245,12 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
     // waiting on the loading condvar) needed the same Mutex.
     let tm_clone = transcription_manager.lock().clone();
     if let Err(e) = tm_clone.load_model(model_id) {
+        notices::raise(
+            app,
+            transcription_manager
+                .lock()
+                .model_load_notice(model_id, &e, NoticeSource::Model),
+        );
         crate::settings::patch_settings(app, |s| {
             s.selected_model = old_model.clone();
         });

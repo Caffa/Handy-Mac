@@ -11,6 +11,7 @@ use crate::errors::{AppError, AppResult};
 use crate::managers::audio::{create_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::managers::transcription_policy::{batch_decode, BatchDecode, ModelTraits};
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
     VadBackend,
@@ -1074,7 +1075,8 @@ impl TranscriptionManager {
                 device,
             })
             .map_err(|e| {
-                let error_msg = format!("Failed to load model {}: {}", model_id, e);
+                // The worker's error already says it failed to load.
+                let error_msg = e.to_string();
                 emit_loading_failed(&error_msg);
                 anyhow::anyhow!(error_msg)
             })?;
@@ -1129,6 +1131,11 @@ impl TranscriptionManager {
                 error: None,
             },
         );
+
+        // Only this code: the source's other notices aren't about the model.
+        for source in [NoticeSource::Dictation, NoticeSource::Model] {
+            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
+        }
 
         let load_duration = load_start.elapsed();
         debug!(
@@ -1334,10 +1341,12 @@ impl TranscriptionManager {
         }
     }
 
-    /// Kicks off the model loading in a background thread if it's not already loaded
-    pub fn initiate_model_load(&self) {
+    /// Starts loading the user's selected model in the background unless it's
+    /// loaded or loading, and returns whether it did. Only a dictation sets
+    /// `raise_notice`: file jobs and Settings report their own failures.
+    pub fn initiate_model_load(&self, raise_notice: bool) -> bool {
         let settings = get_settings(&self.app_handle);
-        self.initiate_model_load_for(&settings.selected_model);
+        self.initiate_model_load_inner(&settings.selected_model, raise_notice)
     }
 
     /// Kicks off loading of a specific model ID in a background thread.
@@ -1347,10 +1356,14 @@ impl TranscriptionManager {
     /// may need a different model loaded in a second TranscriptionManager.
     /// The load runs in a detached thread so callers never block on the
     /// potentially multi-second model initialization.
-    pub fn initiate_model_load_for(&self, model_id: &str) {
+    pub fn initiate_model_load_for(&self, model_id: &str) -> bool {
+        self.initiate_model_load_inner(model_id, false)
+    }
+
+    fn initiate_model_load_inner(&self, model_id: &str, raise_notice: bool) -> bool {
         let mut is_loading = self.is_loading.lock().unwrap();
         if *is_loading {
-            return;
+            return false;
         }
 
         let reload_pending = self.reload_model_on_next_use.load(Ordering::Acquire);
@@ -1359,7 +1372,7 @@ impl TranscriptionManager {
             && self.is_model_loaded()
             && self.get_current_model().as_deref() == Some(model_id);
         if already_loaded {
-            return;
+            return false;
         }
 
         *is_loading = true;
@@ -1445,12 +1458,37 @@ impl TranscriptionManager {
                 }
                 Ok(Err(e)) => {
                     error!("Failed to load model '{}': {}", model_id, e);
+                    if raise_notice {
+                        self_clone.raise_model_load_failed(&model_id, &e);
+                    }
                 }
                 Err(_) => {
                     error!("[MODEL-LOAD] load thread panicked for model '{}'", model_id);
                 }
             }
         });
+        true
+    }
+
+    /// Ends when a model next loads.
+    pub fn model_load_notice(
+        &self,
+        model_id: &str,
+        error: &anyhow::Error,
+        source: NoticeSource,
+    ) -> Notice {
+        let detail = match self.model_manager.get_model_info(model_id) {
+            Some(model) => format!("{}: {error}", model.name),
+            None => error.to_string(),
+        };
+        Notice::new(NoticeCode::ModelLoadFailed, source).with_detail(detail)
+    }
+
+    pub fn raise_model_load_failed(&self, model_id: &str, error: &anyhow::Error) {
+        // Fork adaptation: the notice never replaces the overlay (see
+        // notices.rs), so this is a plain raise for both sources.
+        let notice = self.model_load_notice(model_id, error, NoticeSource::Dictation);
+        notices::raise(&self.app_handle, notice);
     }
 
     pub fn get_current_model(&self) -> Option<String> {

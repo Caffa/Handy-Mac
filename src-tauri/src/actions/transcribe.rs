@@ -6,13 +6,14 @@ use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, S
 use crate::audio_toolkit::VadPolicy;
 use crate::errors::AppError;
 use crate::logging::{self, AppEvent, SessionId};
-use crate::managers::audio::recording_error_type;
+use crate::managers::audio::recording_notice_code;
 use crate::managers::audio::should_attach_router;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::{TranscriptionManager, TRANSCRIBING_SLOT_WAIT_TIMEOUT};
 use crate::managers::transcription_retry::{TranscriptionFailure, TranscriptionRetryQueue};
+use crate::notices::{Notice, NoticeCode, NoticeSource};
 use crate::session::SessionTracker;
 use crate::settings::get_settings;
 use crate::shortcut;
@@ -28,16 +29,9 @@ use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::post_process::process_transcription_output;
-
-/// Emitted when recording fails to start.
-#[derive(Clone, serde::Serialize)]
-pub(super) struct RecordingErrorEvent {
-    pub error_type: String,
-    pub detail: Option<String>,
-}
 
 /// Warn once per session when the configured live-captions model is not
 /// streaming-capable and captions therefore fall back to the main model.
@@ -197,10 +191,13 @@ impl super::ShortcutAction for TranscribeAction {
             for attempt in 0..2 {
                 if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
                     guard.clear_streaming_cancel();
-                    guard.initiate_model_load();
+                    // Only a dictation raises the load-failure notice; the
+                    // bool says whether a load actually started.
+                    let load_started = guard.initiate_model_load(true);
                     debug!(
-                        "[START-KICK] main model load kicked (attempt {})",
-                        attempt + 1
+                        "[START-KICK] main model load kicked (attempt {}, started: {})",
+                        attempt + 1,
+                        load_started
                     );
                     kicked = true;
                     break;
@@ -244,6 +241,12 @@ impl super::ShortcutAction for TranscribeAction {
                     .get_model_path(&selected_model)
                 {
                     warn!("Not starting recording: no model can transcribe it ({})", e);
+                    // The kick above reports its own failure only when it
+                    // started a load; if none is in flight, nothing would
+                    // ever explain why the hotkey did nothing.
+                    if !guard.is_model_loading() {
+                        guard.raise_model_load_failed(&selected_model, &e);
+                    }
                     return;
                 }
             }
@@ -357,21 +360,21 @@ impl super::ShortcutAction for TranscribeAction {
                     }
                 }
 
-                let _ = app.emit(
-                    "recording-error",
-                    RecordingErrorEvent {
-                        error_type: recording_error_type(&err).to_string(),
-                        detail: Some(format!("{err:#}")),
-                    },
+                // Fork adaptation: the dictation notice never replaces the
+                // overlay (see notices.rs), so the hide above stays.
+                crate::notices::raise(
+                    app,
+                    Notice::new(recording_notice_code(&err), NoticeSource::Dictation)
+                        .with_detail(format!("{err:#}")),
                 );
 
                 // Emit a recoverable error for the error dialog system
-                let error_type = recording_error_type(&err);
+                let error_type = recording_notice_code(&err);
                 crate::error_events::emit_audio_device_error(
                     app,
-                    error_type,
+                    crate::error_events::audio_device_error_type(error_type),
                     &format!("{err:#}"),
-                    error_type == "microphone_permission_denied",
+                    error_type == NoticeCode::MicPermissionDenied,
                 );
             }
         }
@@ -738,6 +741,7 @@ impl super::ShortcutAction for TranscribeAction {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
+                                let post_process_failed = processed.post_process_failed;
                                 info!(
                                     "Submitting paste to main thread, text length={}",
                                     final_text.len()
@@ -761,6 +765,18 @@ impl super::ShortcutAction for TranscribeAction {
                                                 );
                                                 info!("[PASTE-FLOW] finish_session done (PasteSucceeded emitted)");
                                             }
+                                            if post_process_failed {
+                                                // The dictation succeeded, just
+                                                // not the polish: a warning,
+                                                // not an error.
+                                                crate::notices::raise(
+                                                    &ah_clone,
+                                                    Notice::new(
+                                                        NoticeCode::PostProcessFailed,
+                                                        NoticeSource::Dictation,
+                                                    ),
+                                                );
+                                            }
                                         }
                                         Err(e) => {
                                             error!("Failed to paste transcription (clipboard fallback also failed): {}", e);
@@ -778,7 +794,13 @@ impl super::ShortcutAction for TranscribeAction {
                                             }
 
                                             // Both paste and clipboard fallback failed.
-                                            let _ = ah_clone.emit("paste-error", ());
+                                            crate::notices::raise(
+                                                &ah_clone,
+                                                Notice::new(
+                                                    NoticeCode::PasteFailed,
+                                                    NoticeSource::Dictation,
+                                                ),
+                                            );
                                         }
                                     }
                                     info!("[PASTE-FLOW] hiding recording overlay");
@@ -808,6 +830,18 @@ impl super::ShortcutAction for TranscribeAction {
                             {
                                 tracker.fail_session(s, &err.to_string());
                             }
+
+                            // The full message goes to handy.log with the
+                            // error! below; the notice carries it for the
+                            // footer's detail row.
+                            crate::notices::raise(
+                                &ah,
+                                Notice::new(
+                                    NoticeCode::TranscriptionFailed,
+                                    NoticeSource::Dictation,
+                                )
+                                .with_detail(err.to_string()),
+                            );
 
                             // Get settings for error classification and fallback models
                             let settings = get_settings(&ah);

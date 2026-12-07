@@ -86,17 +86,15 @@ impl CurrentTrayIconState {
 
 /// Gets the appropriate icon path for the given theme and state.
 ///
-/// `warning` overlays a badge on the idle icon while keyboard shortcuts are
-/// blocked (macOS Secure Input); recording/transcribing states keep their
-/// normal icons so in-flight activity stays recognizable.
-pub fn get_icon_path(theme: AppTheme, state: TrayIconState, warning: bool) -> &'static str {
-    if warning && state == TrayIconState::Idle {
+/// `badge` marks the idle icon while something needs attention (a notice, or
+/// macOS Secure Input). Busy states keep their normal icons; the menu line
+/// says what's wrong, so the badge doesn't vary by level.
+pub fn get_icon_path(theme: AppTheme, state: TrayIconState, badge: bool) -> &'static str {
+    if badge && state == TrayIconState::Idle {
         return match theme {
             AppTheme::Dark => "resources/tray_idle_warning.png",
             AppTheme::Light => "resources/tray_idle_warning_dark.png",
-            // Linux never sets the warning flag (Secure Input is macOS-only),
-            // but fall back to the normal icon just in case.
-            AppTheme::Colored => "resources/handy.png",
+            AppTheme::Colored => "resources/handy_warning.png",
         };
     }
     match (theme, state) {
@@ -146,8 +144,11 @@ pub fn set_tray_state(app: &AppHandle, icon: TrayIconState) {
                     return;
                 };
                 let theme = get_current_theme(&app);
-                let warning = crate::secure_input::tray_warning_active(&app);
-                let icon_path = get_icon_path(theme, icon.clone(), warning);
+                // The badge marks anything needing attention: a notice, or
+                // macOS Secure Input blocking the shortcuts.
+                let badge = crate::secure_input::tray_warning_active(&app)
+                    || crate::notices::tray_headline(&app).is_some();
+                let icon_path = get_icon_path(theme, icon.clone(), badge);
 
                 let resolved = app
                     .path()
@@ -434,6 +435,7 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
     // haven't translated the key yet get the English string rather than a
     // blank menu item (build.rs emits "" for missing keys).
     let mut tooltip = version_label;
+    let mut insert_position = 2;
     if crate::secure_input::tray_warning_active(app) {
         let mut label = strings.secure_input_warning.clone();
         if label.is_empty() {
@@ -445,9 +447,26 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
             // Both layouts start with [version, separator, ...]; slot the
             // warning in right below the version line so it's the first
             // actionable thing seen.
-            let _ = menu.insert(&warning_item, 2);
-            let _ = menu.insert(&PredefinedMenuItem::separator(app).unwrap(), 3);
+            let _ = menu.insert(&warning_item, insert_position);
+            let _ = menu.insert(
+                &PredefinedMenuItem::separator(app).unwrap(),
+                insert_position + 1,
+            );
             tooltip = format!("{} — {}", tooltip, label);
+            insert_position += 2;
+        }
+    }
+
+    // The newest notice at the highest level: clicking opens the window,
+    // where the footer has the details.
+    if let Some(notice) = crate::notices::tray_headline(app) {
+        let label = notice.code.tray_title(&strings);
+        if let Ok(notice_item) = MenuItem::with_id(app, "notice", label, true, None::<&str>) {
+            let _ = menu.insert(&notice_item, insert_position);
+            let _ = menu.insert(
+                &PredefinedMenuItem::separator(app).unwrap(),
+                insert_position + 1,
+            );
         }
     }
 
@@ -566,7 +585,7 @@ pub fn copy_last_transcript(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::last_transcript_text;
+    use super::{get_icon_path, last_transcript_text, AppTheme, TrayIconState};
     use crate::managers::history::HistoryEntry;
 
     fn build_entry(transcription: &str, post_processed: Option<&str>) -> HistoryEntry {
@@ -603,5 +622,22 @@ mod tests {
     fn falls_back_to_raw_transcription() {
         let entry = build_entry("raw", None);
         assert_eq!(last_transcript_text(&entry), "raw");
+    }
+
+    #[test]
+    fn the_badge_shows_at_idle_only_and_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::Colored] {
+            let badged = get_icon_path(theme.clone(), TrayIconState::Idle, true);
+            assert_ne!(
+                badged,
+                get_icon_path(theme.clone(), TrayIconState::Idle, false)
+            );
+            assert!(root.join(badged).is_file(), "{badged} is missing");
+            assert_eq!(
+                get_icon_path(theme.clone(), TrayIconState::Recording, true),
+                get_icon_path(theme, TrayIconState::Recording, false)
+            );
+        }
     }
 }

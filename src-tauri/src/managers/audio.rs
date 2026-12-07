@@ -9,6 +9,7 @@ use crate::errors::AppError;
 use crate::helpers::clamshell;
 use crate::logging;
 use crate::managers::model::ModelManager;
+use crate::notices::NoticeCode;
 use crate::portable;
 use crate::settings::{get_settings, get_settings_safe, AppSettings, VadBackend};
 use crate::streaming_cancel_flag::StreamingCancelFlag;
@@ -627,18 +628,17 @@ impl OpenMicrophone {
     }
 }
 
-/// The `recording-error` event's `error_type` for a recording that couldn't
-/// start.
-pub fn recording_error_type(error: &anyhow::Error) -> &'static str {
+/// The notice for a recording that couldn't start.
+pub fn recording_notice_code(error: &anyhow::Error) -> NoticeCode {
     match error
         .downcast_ref::<handy_recorder::Error>()
         .map(handy_recorder::Error::kind)
     {
-        Some(ErrorKind::PermissionDenied) => "microphone_permission_denied",
+        Some(ErrorKind::PermissionDenied) => NoticeCode::MicPermissionDenied,
         // A missing selected microphone falls back to the default, so this
         // means there is no input device at all.
-        Some(ErrorKind::DeviceUnavailable) => "no_input_device",
-        _ => "unknown",
+        Some(ErrorKind::DeviceUnavailable) => NoticeCode::NoMicrophone,
+        _ => NoticeCode::RecordingFailed,
     }
 }
 
@@ -1404,7 +1404,9 @@ impl AudioRecordingManager {
                             if matches!(e, AppError::ModelNotLoaded) {
                                 info!("[Live Captions] Model not loaded — initiating model load for next streaming cycle");
                                 if let Some(load_guard) = tm.try_lock_for(Duration::from_secs(2)) {
-                                    load_guard.initiate_model_load();
+                                    // A background streaming cycle reports its
+                                    // own failure on the next run.
+                                    load_guard.initiate_model_load(false);
                                 } else {
                                     warn!("[STREAM-LOCK] timed out acquiring TM lock for model-load re-kick after 2s, skipping");
                                 }
@@ -4143,14 +4145,14 @@ mod tests {
                 .map(handy_recorder::Error::kind),
             Some(ErrorKind::UnsupportedFormat)
         );
-        assert_eq!(recording_error_type(&wrapped), "unknown");
+        assert_eq!(recording_notice_code(&wrapped), NoticeCode::RecordingFailed);
     }
 
     #[test]
     fn errors_from_outside_the_recorder_are_unknown() {
         assert_eq!(
-            recording_error_type(&anyhow::anyhow!("Already recording")),
-            "unknown"
+            recording_notice_code(&anyhow::anyhow!("Already recording")),
+            NoticeCode::RecordingFailed
         );
     }
 

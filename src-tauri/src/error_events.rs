@@ -189,6 +189,18 @@ pub fn emit_transcription_error(
     emit_recoverable_error(app, event);
 }
 
+/// The `error_type` string the recoverable-error dialog matches on, derived
+/// from the notice code a recording failure maps to. Kept while
+/// `error_events` stays wired at its existing sites; the notices system
+/// (see `notices.rs`) carries the user-facing async errors.
+pub fn audio_device_error_type(code: crate::notices::NoticeCode) -> &'static str {
+    match code {
+        crate::notices::NoticeCode::MicPermissionDenied => "microphone_permission_denied",
+        crate::notices::NoticeCode::NoMicrophone => "no_input_device",
+        _ => "unknown",
+    }
+}
+
 /// Helper to create and emit an audio device error.
 pub fn emit_audio_device_error(
     app: &AppHandle,

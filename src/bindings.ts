@@ -1647,6 +1647,16 @@ async setOverlayForceClickThrough(forceClickThrough: boolean) : Promise<Result<n
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async getActiveNotices() : Promise<Notice[]> {
+    return await TAURI_INVOKE("get_active_notices");
+},
+/**
+ * The user is done with a notice. Matching the code leaves alone a newer
+ * notice that replaced it after the user's view was drawn.
+ */
+async dismissNotice(source: NoticeSource, code: NoticeCode) : Promise<void> {
+    await TAURI_INVOKE("dismiss_notice", { source, code });
 }
 }
 
@@ -1656,12 +1666,14 @@ async setOverlayForceClickThrough(forceClickThrough: boolean) : Promise<Result<n
 export const events = __makeEvents__<{
 deviceListChanged: DeviceListChanged,
 historyUpdate: HistoryUpdate,
+noticesChanged: NoticesChanged,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent,
 transcriptionJob: TranscriptionJob
 }>({
 deviceListChanged: "device-list-changed",
 historyUpdate: "history-update",
+noticesChanged: "notices-changed",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event",
 transcriptionJob: "transcription-job"
@@ -1960,7 +1972,9 @@ speech_speed: string | null;
 file_name_vad: string | null; 
 /**
  * The name of the file this entry was transcribed from; `None` for a
- * dictation.
+ * dictation. Set by the file-transcription jobs (upstream 73c09585);
+ * such entries never age out of retention and never count as the "last
+ * transcript".
  */
 source_name: string | null }
 export type HistoryUpdate = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
@@ -1982,7 +1996,17 @@ export type LLMPrompt = { id: string; name: string; prompt: string }
 export type LogEntry = { timestamp: string; level: string; event_type: string; session_id: string | null; raw_json: string }
 export type LogFilter = { event_type: string | null; session_id: string | null; level: string | null; limit: number | null }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
-export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean; dynamic_score: BenchmarkScore | null }
+export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean; dynamic_score: BenchmarkScore | null; 
+/**
+ * Extra files downloaded alongside `filename` for multi-file model
+ * bundles. Empty for every single-file (transcribe-cpp) model —
+ * download/status/path logic short-circuits to the old behavior when
+ * empty. Non-empty marks a sherpa-onnx bundle (`filename` = primary
+ * encoder; the bundle carries decoder/joiner/tokens), loaded by the
+ * in-process engine in `src/sherpa/` (macOS only). See
+ * [`ModelManager::is_sherpa_model`].
+ */
+bundle_files?: string[] }
 export type ModelLoadStat = { model_id: string; avg_load_ms: number; load_count: number }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 /**
@@ -2011,6 +2035,37 @@ sha256: string | null } } |
 "Local"
 export type ModelUnloadTimeout = "never" | "immediately" | "min_2" | "min_5" | "min_10" | "min_15" | "hour_1" | "sec_15"
 export type NoiseSuppressionLevel = "low" | "medium" | "high"
+export type Notice = { code: NoticeCode; level: NoticeLevel; source: NoticeSource; 
+/**
+ * What only Rust knows, such as a model name or a raw error.
+ */
+detail: string | null }
+/**
+ * The frontend maps each code to its text in `src/lib/notices.ts`.
+ */
+export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "NoMicrophone" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
+export type NoticeLevel = 
+/**
+ * Nothing came out, or Handy can't do its job.
+ */
+"error" | 
+/**
+ * The user got a result, but not the one they set up.
+ */
+"warning"
+/**
+ * Each source has one slot in the store.
+ */
+export type NoticeSource = "dictation" | "file" | "model"
+export type NoticesChanged = { 
+/**
+ * Every active notice, newest first.
+ */
+notices: Notice[]; 
+/**
+ * `None` when a notice was cleared.
+ */
+raised: Notice | null }
 export type OverlayPosition = "none" | "top" | "bottom"
 export type OverlayScreenTarget = "cursor" | "side_screen"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
@@ -2256,7 +2311,33 @@ kind?: StreamWorkKind | null }
  * `committed` is the append-only, flicker-free prefix; `tentative` is the
  * volatile suffix the model may still rewrite.
  */
-export type StreamTextEvent = { committed: string; tentative: string }
+export type StreamTextEvent = { committed: string; tentative: string; 
+/**
+ * Word timings from the sherpa engine (committed words first, then the
+ * open segment). Absent for transcribe-cpp streams, and omitted whenever
+ * voice-insert tokens are active — splicing shifts display coordinates,
+ * so the frontend falls back to diff segmentation. Timing display is
+ * M3 scope; the field is additive and currently unconsumed.
+ */
+words?: StreamWordTiming[] | null }
+/**
+ * One timed word in a streaming snapshot. Only the sherpa streaming engine
+ * produces these (transcribe-cpp streams omit `words` entirely).
+ */
+export type StreamWordTiming = { text: string; 
+/**
+ * Absolute milliseconds on the recording timeline.
+ */
+start_ms: number; 
+/**
+ * Next word's start; `None` for the still-open last word.
+ */
+end_ms: number | null; 
+/**
+ * Whether this word belongs to the volatile tentative suffix (re-decode
+ * rewrites it wholesale) as opposed to the append-only committed prefix.
+ */
+tentative: boolean }
 /**
  * Semantic kind of "working" phase, used to localize the spinner label.
  */
@@ -2295,7 +2376,6 @@ export type TranscriptionFailure =
  * Unknown/uncategorized failure
  */
 { Unknown: { error: string } }
-export type TranscriptionVariant = { id: number; experiment_group_id: number; model_id: string; parameters: string; transcription_text: string; match_score: number | null; ranking: number | null; is_acceptable: boolean; created_at: number; notes: string | null }
 /**
  * A background transcription of one History entry.
  */
@@ -2313,6 +2393,7 @@ export type TranscriptionJobStatus =
  * The entry has its new text, or the job was cancelled.
  */
 { state: "finished" } | { state: "failed"; error: string }
+export type TranscriptionVariant = { id: number; experiment_group_id: number; model_id: string; parameters: string; transcription_text: string; match_score: number | null; ranking: number | null; is_acceptable: boolean; created_at: number; notes: string | null }
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
 /**
  * Usage statistics computed from the transcription history.

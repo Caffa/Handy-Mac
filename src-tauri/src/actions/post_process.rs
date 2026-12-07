@@ -338,6 +338,11 @@ pub struct ProcessedTranscription {
     pub final_text: String,
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
+    /// Post-processing was requested for speech, but it couldn't run or
+    /// produced nothing, so `final_text` is the bare transcript. Upstream's
+    /// `PostProcessOutcome` (b99b9af2) folded into a bool on the fork's
+    /// `Option<String>` seam: blank input is "skipped", not failed.
+    pub post_process_failed: bool,
 }
 
 pub async fn process_transcription_output(
@@ -349,6 +354,7 @@ pub async fn process_transcription_output(
     let mut final_text = transcription.to_string();
     let mut post_processed_text: Option<String> = None;
     let mut post_process_prompt: Option<String> = None;
+    let mut post_process_failed = false;
 
     if let Some(converted_text) = maybe_convert_chinese_variant(&settings, transcription).await {
         final_text = converted_text;
@@ -373,6 +379,10 @@ pub async fn process_transcription_output(
                 None
             }
         };
+        // A blank input means there was no speech to process (upstream's
+        // Skipped); anything else that yields nothing is a failure the user
+        // should hear about.
+        post_process_failed = !is_blank_transcription(&final_text) && processed.is_none();
         if let Some(processed_text) = processed {
             post_processed_text = Some(processed_text.clone());
             final_text = processed_text;
@@ -395,6 +405,7 @@ pub async fn process_transcription_output(
         final_text,
         post_processed_text,
         post_process_prompt,
+        post_process_failed,
     }
 }
 

@@ -5,11 +5,6 @@ export interface ModelStateEvent {
   error?: string;
 }
 
-export interface RecordingErrorEvent {
-  error_type: string;
-  detail?: string;
-}
-
 export interface LowVolumeWarningEvent {
   peak_dbfs: number;
   estimated_snr_db: number;

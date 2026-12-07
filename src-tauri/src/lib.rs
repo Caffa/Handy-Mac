@@ -27,6 +27,7 @@ mod main_watchdog;
 mod mic_mute_gesture;
 
 mod managers;
+mod notices;
 mod overlay;
 pub mod pending_paste;
 pub mod portable;
@@ -487,6 +488,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 // Full explanation lives in the settings-window banner
                 show_main_window(app);
             }
+            "notice" => {
+                show_main_window(app);
+            }
             "check_updates" => {
                 let settings = settings::get_settings_safe(app);
                 if settings.update_checks_enabled {
@@ -925,6 +929,8 @@ pub fn run(cli_args: CliArgs) {
             overlay::set_overlay_can_become_key,
             overlay::set_overlay_mouse_passthrough,
             overlay::set_overlay_force_click_through,
+            notices::get_active_notices,
+            notices::dismiss_notice,
         ])
         .events(collect_events![
             managers::history::HistoryUpdate,
@@ -932,6 +938,7 @@ pub fn run(cli_args: CliArgs) {
             managers::audio::DeviceListChanged,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
+            notices::NoticesChanged,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
@@ -1132,6 +1139,7 @@ pub fn run(cli_args: CliArgs) {
             Some(vec![]),
         ))
         .manage(cli_args.clone())
+        .manage(notices::NoticeStore::default())
         .setup(move |app| {
             // Query-only flags (--is-active-use, --is-recording) are handled at the start of run()
             // before Tauri initializes, so we don't need to handle them here.
@@ -1276,7 +1284,9 @@ pub fn run(cli_args: CliArgs) {
                 if let Some(transcription_manager) =
                     app_handle_for_model_load.try_state::<Arc<Mutex<TranscriptionManager>>>()
                 {
-                    let _ = transcription_manager.lock().initiate_model_load();
+                    // Startup pre-load: the FE model-state events surface a
+                    // failure; no notice until something asks for the model.
+                    let _ = transcription_manager.lock().initiate_model_load(false);
                 }
             });
 

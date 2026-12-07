@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { create } from "zustand";
-import { toast } from "sonner";
+import { notify } from "@/stores/noticeStore";
 import i18n from "@/i18n";
 import { commands } from "@/bindings";
 
@@ -60,12 +60,14 @@ export const transcribeFiles = async (paths: string[]): Promise<number> => {
       added += 1;
     } else {
       console.error(`Failed to transcribe ${path}:`, result.error);
-      // Fork note: upstream switched to the notices framework (notify,
-      // keyed by file) in P7's follow-up; until that lands, one toast per
-      // bad file. Revisit when porting b99b9af2.
-      toast.error(
-        i18n.t("settings.history.fileUnsupported", { name: fileName(path) }),
-      );
+      // Keyed by file, so each bad file keeps its own row. This rides on
+      // the notices system (b99b9af2); backend job failures land there too.
+      notify({
+        title: i18n.t("settings.history.fileUnsupported", {
+          name: fileName(path),
+        }),
+        key: `file:${path}`,
+      });
     }
   }
   return added;

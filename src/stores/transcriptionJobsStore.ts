@@ -1,6 +1,4 @@
 import { create } from "zustand";
-import { toast } from "sonner";
-import i18n from "@/i18n";
 import { events, type TranscriptionJobStatus } from "@/bindings";
 
 export type ActiveJobStatus = Extract<
@@ -37,8 +35,10 @@ export const useTranscriptionJobsStore = create<TranscriptionJobsStore>()(
           return { jobs };
         });
         if (status.state === "failed") {
+          // The backend raises a FileTranscriptionFailed notice for this
+          // (see transcription_jobs.rs); the footer chip and tray badge
+          // surface it.
           console.error(`Transcription of entry ${entryId} failed:`, status);
-          toast.error(i18n.t("settings.history.transcribeFailed"));
         }
       });
     },

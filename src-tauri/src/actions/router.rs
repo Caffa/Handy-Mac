@@ -6,13 +6,14 @@ use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, S
 use crate::audio_toolkit::VadPolicy;
 use crate::errors::AppError;
 use crate::logging::{self, AppEvent, SessionId};
-use crate::managers::audio::recording_error_type;
+use crate::managers::audio::recording_notice_code;
 use crate::managers::audio::should_attach_router;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::{TranscriptionManager, TRANSCRIBING_SLOT_WAIT_TIMEOUT};
 use crate::managers::transcription_retry::{TranscriptionFailure, TranscriptionRetryQueue};
+use crate::notices::{Notice, NoticeCode, NoticeSource};
 use crate::overlay::OverlayMode;
 use crate::session::SessionTracker;
 use crate::settings::get_settings;
@@ -145,7 +146,8 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
             let lock_dt = start_time.elapsed();
             tm_guard.clear_streaming_cancel();
             let before_init = Instant::now();
-            tm_guard.initiate_model_load();
+            // A dictation variant reports its own load failure.
+            tm_guard.initiate_model_load(true);
             let init_dt = before_init.elapsed();
             debug!(
                 "[START-LOCK] TM lock acquired for '{}' (router) (lock wait+init took {:?}, clear+initiate took {:?})",
@@ -289,20 +291,21 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                         tracker.fail_session(&sid, &format!("{err:#}"));
                     }
                 }
-                let error_type = recording_error_type(&err);
-                let _ = app.emit(
-                    "recording-error",
-                    super::transcribe::RecordingErrorEvent {
-                        error_type: error_type.to_string(),
-                        detail: Some(format!("{err:#}")),
-                    },
+                let error_type = recording_notice_code(&err);
+
+                // Fork adaptation: the dictation notice never replaces the
+                // overlay (see notices.rs), so the hide above stays.
+                crate::notices::raise(
+                    app,
+                    Notice::new(error_type, NoticeSource::Dictation)
+                        .with_detail(format!("{err:#}")),
                 );
 
                 crate::error_events::emit_audio_device_error(
                     app,
-                    error_type,
+                    crate::error_events::audio_device_error_type(error_type),
                     &format!("{err:#}"),
-                    error_type == "microphone_permission_denied",
+                    error_type == NoticeCode::MicPermissionDenied,
                 );
             }
         }
@@ -1320,6 +1323,15 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                             &ah,
                             "Handy Router",
                             "Transcription failed. Will retry automatically.",
+                        );
+
+                        // The router path keeps its macOS notification (it
+                        // works with the settings window closed); the notice
+                        // adds the in-app badge and footer row.
+                        crate::notices::raise(
+                            &ah,
+                            Notice::new(NoticeCode::TranscriptionFailed, NoticeSource::Dictation)
+                                .with_detail(err.to_string()),
                         );
 
                         utils::hide_recording_overlay(&ah);
