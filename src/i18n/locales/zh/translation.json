@@ -635,6 +635,7 @@
   },
   "common": {
     "playbackPosition": "播放位置",
+    "resetSetting": "将{{setting}}重置为默认值",
     "loading": "加载中...",
     "save": "保存",
     "cancel": "取消",

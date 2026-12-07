@@ -1010,6 +1010,7 @@
   },
   "common": {
     "playbackPosition": "Playback position",
+    "resetSetting": "Reset {{setting}} to default",
     "loading": "Loading...",
     "save": "Save",
     "cancel": "Cancel",
