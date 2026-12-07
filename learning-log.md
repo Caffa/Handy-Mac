@@ -1672,3 +1672,47 @@ plan + per-phase evidence: `research/upstream-sync-2026-10-plan.md`.
 - P10: cold-start "Loading model…" indicator; hidden-overlay null render.
 - Pre-existing `cargo fmt` drift (42 sites, predates the cycle) — optional
   cleanup before next release build.
+
+## Alfred Popup Paste Regression — NSWorkspace-Blind Launcher Gate (2026-12-07)
+
+### Problem
+Dictation inside Alfred's popup stopped pasting (regression): nothing landed,
+no toast, yet manual Cmd+V worked. Investigation: `research/alfred-paste-regression-delayed-paste-gate-2026-12-07.md`; fix plan: `research/fix-plan-alfred-paste-2026-12-07.md` (commits 49a3a68a, 17f5edf9).
+
+### Root cause
+Alfred is an LSUIElement/UIElement app: its popup takes key focus WITHOUT
+activating the app, so `NSWorkspace::frontmostApplication()` never returns it
+(live-verified: `lsappinfo front` stays on the app underneath). Every
+delayed-paste identity check (arm time, fire time, paste verifier) was built
+on that API, so `PASTE_ANYWHERE_BUNDLE_IDS` was dead code, editability was
+probed against the app underneath the panel, and a non-editable result armed a
+300 s watcher that could never fire — silently (arm path emits nothing).
+
+### Fix
+Resolve paste-target identity AX-first at all three decision points: system
+wide `AXFocusedApplication` via `ax_focus::read_focused_application_pid()`
+(0.35 s messaging timeout — read runs on the main thread at arm time; full
+CF Create-rule release discipline), falling back to saved/live NSWorkspace
+reads. Key structural lessons:
+- **Identity primitive must match the object it decides about.** "Who holds
+  key focus" and "who is frontmost/activated" are different questions on
+  macOS; launchers hold key focus through non-activating panels. Any whitelist
+  or editability gate keyed on activation-level identity is dead code for
+  LSUIElement apps.
+- **Launcher grace hatch:** a whitelisted launcher with an unverifiable
+  (Unknown/NotEditable) AX chain fires after `LAUNCHER_FIRE_GRACE_MS` = 1500 ms
+  (`decide_tick` gained `focused_is_launcher`/`launcher_grace_elapsed`), while
+  non-launchers must NEVER fire on an unverifiable field (test tripwire). The
+  old fire-time whitelist-forced-Editable override is gone — the raw chain
+  result feeds `decide_tick`.
+- **Restore/skip pairing:** `launcher_holds_key_focus()` is evaluated ONCE per
+  `paste()` and gates both the Finder desktop-fallback bypass (Bug #14
+  behavior preserved when no launcher holds key focus) and the
+  `restore_frontmost_app` skip — never blind-activate the saved app over
+  launcher-held key focus, or Cmd+V lands in the app underneath the popup.
+- **Verifier pid source** matched the arm/fire identity (AX-first): verifying
+  a launcher paste against `frontmostApplication` read the wrong app, failed,
+  and left the transcript on the clipboard.
+- Pure seams kept everything testable: `select_arm_target` (identity ladder),
+  `arm_editability` (whitelist trust), the extended `decide_tick` matrix —
+  21 pending_paste unit tests green without any AX/ObjC runtime.
