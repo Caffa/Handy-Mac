@@ -1648,6 +1648,30 @@ async setOverlayForceClickThrough(forceClickThrough: boolean) : Promise<Result<n
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Tauri command to record the live caption box's measured content height
+ * and grow the overlay panel to fit it.
+ * 
+ * The frontend (`useCaptionPanelGrow`) measures the caption box with a
+ * ResizeObserver and reports its height in logical points (webview CSS px,
+ * already scale-aware — see [`overlay_window_height_for_state`]'s units
+ * contract). The height is stored session-tagged (`0` is an explicit
+ * clear/no override) and applied by resizing the panel to the clamped
+ * result, with y recomputed by the SAME formula
+ * `position_overlay_on_monitor` uses so the pill never moves.
+ * 
+ * Fire-and-forget by design: this is a background resize during active
+ * dictation, so set_position + set_size are applied in one main-thread
+ * closure with no blocking wait on completion.
+ */
+async setOverlayCaptionContentHeight(height: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_overlay_caption_content_height", { height }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getActiveNotices() : Promise<Notice[]> {
     return await TAURI_INVOKE("get_active_notices");
 },

@@ -929,6 +929,7 @@ pub fn run(cli_args: CliArgs) {
             overlay::set_overlay_can_become_key,
             overlay::set_overlay_mouse_passthrough,
             overlay::set_overlay_force_click_through,
+            overlay::set_overlay_caption_content_height,
             notices::get_active_notices,
             notices::dismiss_notice,
         ])
