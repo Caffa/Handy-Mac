@@ -596,6 +596,14 @@ async changeLiveCaptionsEnabledSetting(enabled: boolean) : Promise<Result<null, 
     else return { status: "error", error: e  as any };
 }
 },
+async changeLiveCaptionsAsTranscriptionSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_captions_as_transcription_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeLiveCaptionsModelSetting(modelId: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_live_captions_model_setting", { modelId }) };
@@ -1780,7 +1788,13 @@ chinese_script?: ChineseScript; transcribe_accelerator?: TranscribeAcceleratorSe
  * `device_id` when available (or its name for backends such as Metal),
  * never from the process-local device registry index.
  */
-transcribe_gpu_device?: string | null; extra_recording_buffer_ms?: number; pre_recording_buffer_ms?: number; usb_watchdog_enabled?: boolean; usb_watchdog_device_name?: string; usb_watchdog_cycle_on_wake?: boolean; vad_sensitivity?: VadSensitivity; per_model_vad_sensitivity?: Partial<{ [key in string]: VadSensitivity }>; live_captions_enabled?: boolean; live_captions_model?: string; overlay_scale?: number; convert_us_to_british?: boolean; convert_number_words_to_digits?: boolean; spelling_dictionary?: SpellingDictionary; repetition_suppression_level?: number; noise_suppression_enabled?: boolean; noise_suppression_level?: NoiseSuppressionLevel; 
+transcribe_gpu_device?: string | null; extra_recording_buffer_ms?: number; pre_recording_buffer_ms?: number; usb_watchdog_enabled?: boolean; usb_watchdog_device_name?: string; usb_watchdog_cycle_on_wake?: boolean; vad_sensitivity?: VadSensitivity; per_model_vad_sensitivity?: Partial<{ [key in string]: VadSensitivity }>; live_captions_enabled?: boolean; live_captions_model?: string; 
+/**
+ * Use the dedicated live-captions model's finished stream text as the final
+ * transcription (its main transcription pass is skipped). Dormant when no
+ * streaming-capable live model is configured.
+ */
+live_captions_as_transcription?: boolean; overlay_scale?: number; convert_us_to_british?: boolean; convert_number_words_to_digits?: boolean; spelling_dictionary?: SpellingDictionary; repetition_suppression_level?: number; noise_suppression_enabled?: boolean; noise_suppression_level?: NoiseSuppressionLevel; 
 /**
  * Experimental detector implementation. Silero remains the stable default.
  */

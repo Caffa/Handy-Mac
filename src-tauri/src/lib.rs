@@ -819,6 +819,7 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_long_form_chunking_setting,
             shortcut::set_model_vad_sensitivity,
             shortcut::change_live_captions_enabled_setting,
+            shortcut::change_live_captions_as_transcription_setting,
             shortcut::change_live_captions_model_setting,
             shortcut::change_trigger_phrase_fallback_enabled_setting,
             shortcut::change_trigger_scan_model_setting,

@@ -164,6 +164,7 @@ pub fn get_default_settings() -> AppSettings {
         live_captions_model:
             "handy-computer/moonshine-streaming-small-gguf/moonshine-streaming-small-Q8_0.gguf"
                 .to_string(),
+        live_captions_as_transcription: false,
         overlay_scale: default_overlay_scale(),
         convert_us_to_british: false,
         convert_number_words_to_digits: false,

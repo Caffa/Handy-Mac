@@ -1863,6 +1863,18 @@ pub fn change_live_captions_enabled_setting(app: AppHandle, enabled: bool) -> Re
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_live_captions_as_transcription_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    settings::patch_settings(&app, |s| {
+        s.live_captions_as_transcription = enabled;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn change_long_form_chunking_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     settings::patch_settings(&app, |s| {
         s.long_form_chunking = enabled;

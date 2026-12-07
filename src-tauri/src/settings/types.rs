@@ -779,6 +779,11 @@ pub struct AppSettings {
     pub live_captions_enabled: bool,
     #[serde(default)]
     pub live_captions_model: String,
+    /// Use the dedicated live-captions model's finished stream text as the final
+    /// transcription (its main transcription pass is skipped). Dormant when no
+    /// streaming-capable live model is configured.
+    #[serde(default)]
+    pub live_captions_as_transcription: bool,
     #[serde(default = "default_overlay_scale")]
     pub overlay_scale: f64,
     #[serde(default)]
