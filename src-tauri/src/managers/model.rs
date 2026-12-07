@@ -915,6 +915,48 @@ impl ModelManager {
             },
         );
 
+        // EXPERIMENT (private fork, user-approved): Telegram tinyasr live
+        // engine, loaded by the in-process engine in `src/tinyasr/` (same
+        // macOS gate). Pack URL + sha256 verified against upstream HEAD
+        // e4faba5 (2026-12-07). GPL weights are downloaded at runtime and
+        // never committed to the repo.
+        #[cfg(target_os = "macos")]
+        available_models.insert(
+            "dkaraush/tinyasr-en-ru-uk".to_string(),
+            ModelInfo {
+                id: "dkaraush/tinyasr-en-ru-uk".to_string(),
+                name: "Telegram tinyasr EN (experimental)".to_string(),
+                description: "Experimental live engine (English) — committed/tentative words".to_string(),
+                filename: "en-ru-uk.tzf.gz".to_string(),
+                source: ModelSource::Url {
+                    url: "https://raw.githubusercontent.com/dkaraush/tinyasr/e4faba513ab85def7327b09df39feb0edb06e3d6/models/en-ru-uk.tzf.gz".to_string(),
+                    sha256: Some(
+                        "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53".to_string(),
+                    ),
+                },
+                // Measured 33,400,935 bytes gz.
+                size_mb: 33,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                // Unmeasured so far (EXPERIMENTS.md flow); provisional low
+                // placement until scored on Handy's tagged data.
+                accuracy_score: 0.5,
+                // Tiny 33 MB int4 pack: very fast in upstream demos —
+                // provisional high score until measured.
+                speed_score: 0.95,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: vec!["en".to_string()],
+                supports_language_selection: false,
+                is_custom: false,
+                supports_streaming: true,
+                supports_language_detection: false,
+                dynamic_score: None,
+                bundle_files: vec!["silero_vad.onnx.gz".to_string()],
+            },
+        );
+
         // Seed the bundled offline catalog before the on-disk scans, so a model
         // already in the HF cache dedups onto its richer catalog entry (the scans
         // only insert ids not already present) instead of showing as a bare cache
@@ -1218,6 +1260,37 @@ impl ModelManager {
         files
     }
 
+    /// Whether the model is a tinyasr registry entry (`dkaraush/tinyasr-*`).
+    /// Such models load into the in-process engine in `src/tinyasr/`
+    /// (macOS only) instead of a transcribe-cpp worker or the sherpa engine.
+    /// The check is a pure id-prefix, so it never locks the registry.
+    #[cfg(target_os = "macos")]
+    pub fn is_tinyasr_model(&self, model_id: &str) -> bool {
+        crate::tinyasr::is_tinyasr_model_id(model_id)
+    }
+
+    /// Non-macOS: no tinyasr engine exists (the module is macOS-gated), so
+    /// the id family never matches.
+    #[cfg(not(target_os = "macos"))]
+    pub fn is_tinyasr_model(&self, model_id: &str) -> bool {
+        let _ = model_id;
+        false
+    }
+
+    /// All on-disk files of a tinyasr model, joined onto the models dir.
+    /// Flat Url-source files: the primary `.tzf.gz` pack plus its VAD
+    /// bundle, unlike the sherpa bundles' engine-resolved directory.
+    pub fn tinyasr_model_files(&self, model_id: &str) -> Result<Vec<PathBuf>> {
+        let models = self.available_models.lock().unwrap();
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+        Ok(Self::model_files(model)
+            .into_iter()
+            .map(|file| self.models_dir.join(file))
+            .collect())
+    }
+
     fn update_download_status(&self) -> Result<()> {
         let mut models = self.available_models.lock().unwrap();
         let mut vanished_models: Vec<String> = Vec::new();
@@ -1234,10 +1307,15 @@ impl ModelManager {
                 model.partial_size = 0;
                 continue;
             }
-            let model_path = self.models_dir.join(&model.filename);
+            // Bundle models are downloaded ⇔ every file is on disk.
+            // Single-file models have exactly one entry here, matching the
+            // old single-file check byte for byte. (sherpa bundles live in
+            // the HF branch above; tinyasr packs are flat Url-source files.)
+            model.is_downloaded = Self::model_files(model)
+                .iter()
+                .all(|file| self.models_dir.join(file).exists());
             let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
 
-            model.is_downloaded = model_path.exists();
             model.is_downloading = false;
 
             // Get partial file size if it exists
