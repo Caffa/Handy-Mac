@@ -459,6 +459,17 @@ type SherpaStreamEngine = crate::sherpa::engine::SherpaEngine;
 #[derive(Default)]
 struct SherpaStreamEngine;
 
+/// The in-process tinyasr streaming models (ASR pack + Silero VAD), for
+/// tinyasr registry models only. macOS only (mirrors the `sherpa` module);
+/// other platforms get a never-constructed stub so the manager struct stays
+/// uniform — no tinyasr model exists there, so every branch on the slot is
+/// dead code off-macOS.
+#[cfg(target_os = "macos")]
+type TinyasrStreamModels = crate::tinyasr::engine::TinyasrModels;
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct TinyasrStreamModels;
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     /// The transcribe-cpp engine: owns the worker process, its model, and
@@ -502,6 +513,15 @@ pub struct TranscriptionManager {
     /// paths, keeping every Moonshine behavior byte-identical. Empty slot at
     /// stream start = the old failed-stream fallback (drain to `Ok(None)`).
     sherpa_engine: Arc<Mutex<Option<SherpaStreamEngine>>>,
+    /// Loaded in-process tinyasr models (ASR pack + Silero VAD), present
+    /// while a tinyasr model is loaded (`ModelManager::is_tinyasr_model`).
+    /// Parallel slot to `sherpa_engine`; the id families (`dkaraush/tinyasr-*`
+    /// vs bundle ids) are disjoint, so exactly one of the two can be filled.
+    /// Holds the MODELS, never a session: `tinyasr::Session<'m>` borrows
+    /// `&'m Models`, so the worker builds a per-stream session over the
+    /// slot-taken models. Empty slot at stream start = the same batch
+    /// fallback the sherpa worker uses.
+    tinyasr_engine: Arc<Mutex<Option<TinyasrStreamModels>>>,
     /// Timestamp when the current owner acquired `is_transcribing`. Used by
     /// the slot watchdog to detect a flag stuck by a wedged/panicked worker.
     is_transcribing_since: Arc<ParkingLotMutex<Option<Instant>>>,
@@ -536,6 +556,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             is_transcribing: Arc::new(ParkingLotMutex::new(false)),
             sherpa_engine: Arc::new(Mutex::new(None)),
+            tinyasr_engine: Arc::new(Mutex::new(None)),
             is_transcribing_since: Arc::new(ParkingLotMutex::new(None)),
             transcribing_condvar: Arc::new(ParkingLotCondvar::new()),
             cancel_streaming: Arc::new(AtomicBool::new(false)),
@@ -625,13 +646,22 @@ impl TranscriptionManager {
         // busy, so a batch run or stream in progress never reads as
         // "unloaded". The sherpa slot counts too: its engine sits in-process
         // across sessions — finalize recycles it in place and returns it to
-        // the slot warm (see `run_sherpa_stream_worker`).
-        self.engine.loaded().is_some() || self.sherpa_loaded()
+        // the slot warm (see `run_sherpa_stream_worker`). The tinyasr slot
+        // counts the same way: the models sit in-process across sessions.
+        self.engine.loaded().is_some()
+            || self.sherpa_loaded()
+            || self.tinyasr_loaded()
     }
 
     /// Whether the in-process sherpa engine slot holds a model.
     fn sherpa_loaded(&self) -> bool {
         self.sherpa_engine.lock().unwrap().is_some()
+    }
+
+    /// Whether the in-process tinyasr slot holds models (mirrors
+    /// `sherpa_loaded`).
+    fn tinyasr_loaded(&self) -> bool {
+        self.tinyasr_engine.lock().unwrap().is_some()
     }
 
     /// Best-effort variant of [`is_model_loaded`] that never blocks. Used by
@@ -756,6 +786,13 @@ impl TranscriptionManager {
         // during an active stream is the pre-existing cancel-path concern.)
         {
             let mut slot = self.sherpa_engine.lock().unwrap();
+            *slot = None;
+        }
+        // The tinyasr slot unloads the same way: dropping the models frees
+        // the pack. Same in-flight caveat as sherpa — a streaming session
+        // holds the models out of the slot while running.
+        {
+            let mut slot = self.tinyasr_engine.lock().unwrap();
             *slot = None;
         }
         // Any explicit unload resets the engine-health failure counter so a
@@ -939,6 +976,14 @@ impl TranscriptionManager {
             let error_msg = "Model not downloaded";
             emit_loading_failed(error_msg);
             return Err(anyhow::anyhow!(error_msg));
+        }
+
+        // Tinyasr registry models load into their own in-process slot,
+        // parallel to the sherpa one. Checked before the sherpa branch: the
+        // id families (`dkaraush/tinyasr-*` vs bundle ids) are disjoint, so
+        // order only matters for readability.
+        if self.model_manager.is_tinyasr_model(model_id) {
+            return self.load_tinyasr_model(model_id, &model_info.name);
         }
 
         // Sherpa bundle models load into the in-process engine (their own
@@ -1129,6 +1174,9 @@ impl TranscriptionManager {
             {
                 *self.current_model_id.lock().unwrap() = None;
                 *self.sherpa_engine.lock().unwrap() = None;
+                // Cross-switch free: a tinyasr pack sitting in its parallel
+                // slot must be freed too (the slots are mutually exclusive).
+                *self.tinyasr_engine.lock().unwrap() = None;
             }
             let engine = crate::sherpa::engine::SherpaEngine::new(&model_dir).map_err(|error| {
                 let error_msg = format!("Failed to load sherpa model {}: {}", model_id, error);
@@ -1155,6 +1203,109 @@ impl TranscriptionManager {
             );
             info!(
                 "Loaded sherpa streaming model '{}' (took {}ms)",
+                model_id,
+                load_start.elapsed().as_millis()
+            );
+            Ok(())
+        }
+    }
+
+    /// Load a tinyasr registry model into its in-process slot, mirroring
+    /// `load_sherpa_model` (the tinyasr slot is sherpa's structural twin —
+    /// see `tinyasr_engine`). Flat Url-source files resolve via
+    /// `tinyasr_model_files`: the ASR `.tzf.gz` primary plus the VAD
+    /// `.onnx.gz` bundle, in registry order.
+    fn load_tinyasr_model(&self, model_id: &str, model_name: &str) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Unreachable off-macOS (`is_tinyasr_model` never matches), but
+            // fail cleanly rather than lying about success.
+            let error_msg = "Tinyasr streaming engine is only available on macOS";
+            let _ = self.app_handle.emit(
+                "model-state-changed",
+                ModelStateEvent {
+                    event_type: "loading_failed".to_string(),
+                    model_id: Some(model_id.to_string()),
+                    model_name: Some(model_name.to_string()),
+                    error: Some(error_msg.to_string()),
+                },
+            );
+            anyhow::bail!(error_msg);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let emit_loading_failed = |error_msg: &str| {
+                let _ = self.app_handle.emit(
+                    "model-state-changed",
+                    ModelStateEvent {
+                        event_type: "loading_failed".to_string(),
+                        model_id: Some(model_id.to_string()),
+                        model_name: Some(model_name.to_string()),
+                        error: Some(error_msg.to_string()),
+                    },
+                );
+            };
+            let load_start = std::time::Instant::now();
+
+            let mut files = self
+                .model_manager
+                .tinyasr_model_files(model_id)
+                .map_err(|error| {
+                    let error_msg = format!("Failed to resolve tinyasr model: {}", error);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+            // The registry guarantees exactly two files per tinyasr pack:
+            // the ASR primary (`.tzf.gz`) then the VAD bundle (`.onnx.gz`).
+            if files.len() != 2 {
+                let error_msg = format!(
+                    "Tinyasr model {} must consist of an ASR pack and a VAD bundle, got {} files",
+                    model_id,
+                    files.len()
+                );
+                emit_loading_failed(&error_msg);
+                anyhow::bail!(error_msg);
+            }
+            let vad_path = files.pop().expect("checked len == 2");
+            let asr_path = files.pop().expect("checked len == 2");
+
+            // Drop the previous pack BEFORE loading the new one so the old
+            // model is freed first (peak memory), and clear BOTH slots —
+            // switching from a sherpa model must free its engine too. Clear
+            // the id: if the new load fails, status should read "no loaded
+            // model".
+            {
+                *self.current_model_id.lock().unwrap() = None;
+                *self.sherpa_engine.lock().unwrap() = None;
+                *self.tinyasr_engine.lock().unwrap() = None;
+            }
+            let models = crate::tinyasr::engine::TinyasrModels::load(&asr_path, &vad_path)
+                .map_err(|error| {
+                    let error_msg = format!("Failed to load tinyasr model {}: {}", model_id, error);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+            {
+                *self.tinyasr_engine.lock().unwrap() = Some(models);
+                *self.current_model_id.lock().unwrap() = Some(model_id.to_string());
+            }
+
+            // Reset idle timer so the watcher doesn't immediately unload a
+            // just-loaded model.
+            self.touch_activity();
+
+            let _ = self.app_handle.emit(
+                "model-state-changed",
+                ModelStateEvent {
+                    event_type: "loading_completed".to_string(),
+                    model_id: Some(model_id.to_string()),
+                    model_name: Some(model_name.to_string()),
+                    error: None,
+                },
+            );
+            info!(
+                "Loaded tinyasr model '{}' (took {}ms)",
                 model_id,
                 load_start.elapsed().as_millis()
             );
