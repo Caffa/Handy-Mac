@@ -112,6 +112,18 @@ Cross-check: icefall PR #1058 publishes WER tables with "The chunk size is at 50
 - Banafo "64-L"/"128-L" naming: inferred to be chunk/left-context in frame units; unverified beyond the 128↔1.28 s match of the current model, since the HF repo lacks loadable `.onnx` files to decode.
 - RTF figures are from sherpa-onnx docs decode logs (2 threads, Fangjun's mac); on M-series with 4 threads expect better, but a local spike test (the repo already has `sherpa_spike` infrastructure) should re-measure before committing to a bundle.
 
+## Addendum 2026-12-07 — CASING: this model outputs ALL CAPS
+
+Measured after the original research. Both bundled candidates emit uppercase-only text:
+
+- `2023-06-26` `tokens.txt` is 502 lines with **495 containing uppercase** and **zero lowercase letters** (vocab starts `S ▁THE ▁A T ▁AND ED ▁OF ▁TO`). Its `test_wavs/trans.txt` references are LibriSpeech-standard uppercase.
+- Live decode with `sherpa-onnx==2.0.3` on 3 wavs returns e.g. `AFTER EARLY NIGHTFALL THE YELLOW LAMPS WOULD LIGHT UP HERE AND THERE ...` — every time, RTF 0.035 (4 threads).
+- **Candidate 2 (`2023-06-21`) has the byte-identical 502-line uppercase vocabulary and the same behaviour.** So the "accuracy fallback" does not fix casing, and no icefall English streaming model will — they are all LibriSpeech-trained.
+- Upstream confirmation: https://github.com/k2-fsa/sherpa-onnx/issues/3621 and https://github.com/k2-fsa/sherpa-onnx/pull/3771
+- Kroko (the model this doc replaces) *is* naturally mixed-case with punctuation and is actually **faster** per audio-second (RTF 0.017) because it decodes once per 1.28 s — the trade-off is purely caption cadence vs. casing, not speed.
+
+Fix options and cased alternatives: **`research/sherpa-onnx-uppercase-output-root-cause.md`**.
+
 ## Sources
 
 - sherpa-onnx docs, online transducer zipformer models: https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html (sections for 2023-06-26, 2023-06-21, 20M, bn-vosk zipformer2)
@@ -121,3 +133,25 @@ Cross-check: icefall PR #1058 publishes WER tables with "The chunk size is at 50
 - Checkpoints: https://huggingface.co/Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17 (Apache-2.0), https://huggingface.co/marcoyang/icefall-libri-giga-pruned-transducer-stateless7-streaming-2023-04-04, https://huggingface.co/desh2608/icefall-asr-librispeech-pruned-transducer-stateless7-streaming-small (WER card for 20M)
 - Banafo/Kroko-ASR (license text, file list): https://huggingface.co/Banafo/Kroko-ASR
 - HF API metadata for all candidate repos (files, sizes, licenses); ONNX `decode_chunk_len`/`T` metadata decoded from protobuf tails of the actual encoder files.
+
+---
+
+## Update 2026-12-07 — newer small-latency English options (supersedes the ranking above)
+
+See `tinyasr-integration-and-late-2026-streaming-options.md` for the full memo. Two findings change the
+recommendation in this doc:
+
+1. **NVIDIA Nemotron cache-aware streaming** is now exported to sherpa-onnx as an int8 transducer trio with
+   **80 / 160 / 560 / 1120 ms** chunk variants (EN 0.6B, `2026-04-25`) and **80 / 160 / 320 / 560 / 1120 ms**
+   for the 40-locale 3.5 model (`2026-06-11`). English WER at 1.12 s chunks: LS clean 2.32 / other 4.84 —
+   better than Kroko (3.94/9.17) *and* 8× finer cadence than Kroko at the 160 ms export, with native
+   punctuation+casing. Cost: encoder.int8 **623 MB** (not ≤100 MB), RTF 0.16 on 1 x86 thread per the docs log.
+   Licences: NVIDIA Open Model License (EN 0.6B) / OpenMDW-1.1 (3.5) — not Apache-2.0, read the terms.
+   https://k2-fsa.github.io/sherpa/onnx/nemo/nemotron-streaming.html
+2. **X-ASR zh-en** (Apache-2.0) adds 160/480/960/1920 ms streaming zipformers with `punct` variants, 134 MB
+   int8, WER 480 ms = 2.99/7.36, docs RTF 0.036. https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html
+
+The k2 2023-06-26 int8 pick (320 ms, 68 MB, Apache-2.0) remains the cheapest 4× cadence fix and is still the
+right first step if bundle size dominates; Nemotron is the one to test next for accuracy + cadence together.
+Correction carried forward: chunk-16-left-128 emits at **320 ms** (16 frames × 20 ms); the 640 ms figure
+counts the 64 feature frames consumed per step (chunk + one-chunk lookahead).
