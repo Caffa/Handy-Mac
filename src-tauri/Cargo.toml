@@ -77,7 +77,7 @@ httparse = "1"
 # Every model runs through transcribe-cpp (GGUF/ggml, native backends).
 # Per-platform backend features are added in the target tables (Cargo unifies
 # features, so `serde` here applies to every platform).
-transcribe-cpp = { version = "0.5.0", default-features = false, features = [
+transcribe-cpp = { version = "0.5.2", default-features = false, features = [
   "serde",
 ] }
 handy-keys = { path = "vendor/handy-keys" }
@@ -147,21 +147,21 @@ tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "e4faba513ab85def
 # Metal on Intel/AMD buys little at these model sizes anyway. With no features,
 # transcribe-cpp-sys sets TRANSCRIBE_METAL=OFF and pins a portable x86 CPU floor.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "0.5.0", default-features = false, features = ["metal"] }
+transcribe-cpp = { version = "0.5.2", default-features = false, features = ["metal"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { version = "0.5.0", default-features = false }
+transcribe-cpp = { version = "0.5.2", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
 gtk = "0.18"
-transcribe-cpp = { version = "0.5.0", default-features = false, features = ["dynamic-backends", "vulkan"] }
+transcribe-cpp = { version = "0.5.2", default-features = false, features = ["dynamic-backends", "vulkan"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { version = "0.5.0", default-features = false, features = ["dynamic-backends", "vulkan"] }
+transcribe-cpp = { version = "0.5.2", default-features = false, features = ["dynamic-backends", "vulkan"] }
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "0.5.0", default-features = false }
+transcribe-cpp = { version = "0.5.2", default-features = false }
 
 [patch.crates-io]
 tauri-runtime = { git = "https://github.com/cjpais/tauri.git", branch = "handy-2.10.2" }
