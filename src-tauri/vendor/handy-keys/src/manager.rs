@@ -283,6 +283,18 @@ impl HotkeyManager {
             .map_err(|_| Error::EventLoopNotRunning)
     }
 
+    /// Reset the internal set of currently-pressed hotkeys.
+    ///
+    /// Fork delta (re-applied from 0.2.4-handy.1): intended for recovery
+    /// after events that cause key-release events to be missed (e.g. system
+    /// sleep/wake), which would otherwise leave hotkeys stuck in the pressed
+    /// set and suppress future press events.
+    pub fn reset_pressed_hotkeys(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| Error::MutexPoisoned)?;
+        state.pressed_hotkeys.clear();
+        Ok(())
+    }
+
     /// Non-blocking receive for hotkey events
     ///
     /// Returns `Some(event)` if an event is available, `None` otherwise.
@@ -302,18 +314,6 @@ impl HotkeyManager {
             return 0;
         };
         state.hotkeys.len()
-    }
-
-    /// Reset the internal set of currently-pressed hotkeys.
-    ///
-    /// Fork delta (re-applied from 0.2.4-handy.1): intended for recovery
-    /// after events that cause key-release events to be missed (e.g. system
-    /// sleep/wake), which would otherwise leave hotkeys stuck in the pressed
-    /// set and suppress future press events.
-    pub fn reset_pressed_hotkeys(&self) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| Error::MutexPoisoned)?;
-        state.pressed_hotkeys.clear();
-        Ok(())
     }
 }
 

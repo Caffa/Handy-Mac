@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "handy-keys"
-version = "0.3.4"
+version = "0.3.6"
 dependencies = [
  "bitflags 2.11.0",
  "block2",

@@ -1,6 +1,7 @@
 //! macOS keyboard listener using CGEventTap
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
@@ -85,7 +86,7 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<MacOSLi
     let thread_running = Arc::clone(&running);
 
     let handle = thread::spawn(move || {
-        run_event_tap(thread_state, thread_running, init_tx);
+        run_event_tap(thread_state, thread_running, may_run_active_tap, init_tx);
     });
 
     // Wait for the event tap to be created
@@ -147,14 +148,294 @@ fn reconcile_modifiers(current: &mut Modifiers, flags: CGEventFlags) {
     }
 }
 
+/// Which part of a key press a KeyDown/KeyUp event is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressPhase {
+    /// The initial key-down.
+    Down,
+    /// An autorepeat key-down.
+    Repeat,
+    /// The key-up.
+    Up,
+}
+
+/// Blocking decisions per key press. A key-down blocked as a hotkey keeps its
+/// autorepeats and key-up blocked, whatever the modifiers are by then. A
+/// key-up always follows its key-down's decision.
+///
+/// The repeats of a press whose key-down passed are still judged on their own
+/// modifiers: pressing Space just before Opt and holding fires Opt+Space from
+/// the repeats, and those repeats must not also type into the app.
+///
+/// Judging every event on its own modifiers splits a press between us and the
+/// focused app as soon as the modifiers change mid-press: releasing Cmd before
+/// Space leaked an orphan Space key-up, and a modifier dropped while the key
+/// was held let its autorepeats through, typing spaces while the hotkey was
+/// still pressed (cjpais/Handy#2228). The reverse also happened: a press that
+/// passed could have its key-up blocked, leaving the key stuck down in the app.
+///
+/// A press whose key-down we never saw (the listener started mid-press, or the
+/// tap was disabled) has no decision; its events are judged on their own
+/// modifiers, exactly as before.
+#[derive(Debug, Default)]
+struct PressBlocking {
+    /// Keycode of each press in progress -> whether it is blocked.
+    decided: HashMap<u16, bool>,
+}
+
+impl PressBlocking {
+    /// Whether to block this event. `matches_hotkey`: whether the event, judged
+    /// on its own modifiers, matches a blocking hotkey.
+    fn decide(&mut self, keycode: u16, phase: PressPhase, matches_hotkey: bool) -> bool {
+        match phase {
+            PressPhase::Down => {
+                // A fresh press always decides anew, which also replaces a
+                // stale decision left by a key-up we missed.
+                self.decided.insert(keycode, matches_hotkey);
+                matches_hotkey
+            }
+            // A blocked press stays blocked. The repeats of a press that
+            // passed (or that we never saw) are judged on their own, as
+            // before: the manager fires the hotkey on a matching repeat, so
+            // letting it through would reach the app as well.
+            PressPhase::Repeat => self.decided.get(&keycode) == Some(&true) || matches_hotkey,
+            PressPhase::Up => self.decided.remove(&keycode).unwrap_or(matches_hotkey),
+        }
+    }
+
+    /// Forget every press in progress. Used when the tap was disabled: key
+    /// events may have been missed, so recorded decisions can be stale.
+    fn forget_all(&mut self) {
+        self.decided.clear();
+    }
+}
+
+/// Whether an event was posted by this process (e.g. text typed or pasted
+/// with enigo by the app that owns this listener).
+fn posted_by_this_process(event: &CGEvent) -> bool {
+    CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID)
+        == i64::from(std::process::id())
+}
+
 /// Context handed to the event tap callback through the refcon pointer.
 ///
 /// `tap` is filled in right after `CGEventTapCreate` returns. The callback and
 /// `run_event_tap` execute on the same thread (callbacks only fire while that
-/// thread runs its run loop), so a plain `Cell` is sound.
+/// thread runs its run loop), so a plain `Cell`/`RefCell` is sound.
 struct CallbackCtx {
     state: Arc<Mutex<ListenerState>>,
     tap: Cell<Option<NonNull<CFMachPort>>>,
+    presses: RefCell<PressBlocking>,
+    /// We switched the tap off because the accessibility permission is gone.
+    paused: Cell<bool>,
+    /// Counts the pauses, so a recheck chain left from an earlier pause stops.
+    pause_epoch: Cell<u64>,
+    /// The permission check (`may_run_active_tap`); replaced in tests.
+    is_trusted: fn() -> bool,
+}
+
+impl CallbackCtx {
+    fn new(state: Arc<Mutex<ListenerState>>, is_trusted: fn() -> bool) -> Self {
+        CallbackCtx {
+            state,
+            tap: Cell::new(None),
+            presses: RefCell::new(PressBlocking::default()),
+            paused: Cell::new(false),
+            pause_epoch: Cell::new(0),
+            is_trusted,
+        }
+    }
+
+    /// Keep the tap on only while we have the accessibility permission.
+    ///
+    /// Once the permission is revoked, an enabled tap gets no events, but
+    /// every keyboard and mouse event of the session still waits on it: the
+    /// whole Mac stops responding (cjpais/Handy#1281). A disabled tap is out
+    /// of the input path, and goes back on when the permission returns.
+    fn check_access(&self) {
+        let trusted = (self.is_trusted)();
+        if !trusted && self.paused.get() {
+            // Already off. Our own disable comes back as a
+            // TapDisabledByUserInput pseudo-event, which lands here again.
+            return;
+        }
+        if let Some(tap) = self.tap.get() {
+            // Safety: the tap outlives the context (see run_event_tap).
+            CGEvent::tap_enable(unsafe { tap.as_ref() }, trusted);
+        }
+        let was_paused = self.paused.replace(!trusted);
+        // Log only the transitions: the check also runs on every tccd
+        // notification, which fires for any app's permission change.
+        if !trusted {
+            log::warn!("accessibility permission revoked; event tap paused");
+            let epoch = self.pause_epoch.get().wrapping_add(1);
+            self.pause_epoch.set(epoch);
+            self.schedule_paused_recheck(epoch, 0);
+        } else if was_paused {
+            log::info!("accessibility permission granted; event tap resumed");
+            self.resync_after_gap();
+        }
+    }
+
+    /// While paused, check the permission again on a backoff, in case no tccd
+    /// notification comes when it returns (or a check said "revoked" by
+    /// mistake): without this the hotkeys would stay off until a restart.
+    /// Only runs while paused, so an enabled tap sees no extra checks.
+    fn schedule_paused_recheck(&self, epoch: u64, attempt: usize) {
+        let Some(run_loop) = CFRunLoop::current() else {
+            return;
+        };
+        let run_loop = TapRunLoop(run_loop);
+        let delay = PAUSED_RECHECK_DELAYS_SECS[attempt.min(PAUSED_RECHECK_DELAYS_SECS.len() - 1)];
+        let recheck = block2::RcBlock::new(move || {
+            run_loop.on_tap_thread(move |ctx| ctx.recheck_while_paused(epoch, attempt));
+        });
+        unsafe {
+            dispatch_after(
+                dispatch_time(0, delay * 1_000_000_000),
+                dispatch_get_global_queue(0, 0),
+                &recheck,
+            );
+        }
+    }
+
+    fn recheck_while_paused(&self, epoch: u64, attempt: usize) {
+        let current = || self.paused.get() && self.pause_epoch.get() == epoch;
+        if !current() {
+            return;
+        }
+        self.check_access();
+        if current() {
+            self.schedule_paused_recheck(epoch, attempt.saturating_add(1));
+        }
+    }
+
+    /// The tap was off for a while, so events were missed.
+    fn resync_after_gap(&self) {
+        // Forget per-press decisions so they cannot apply to a later,
+        // unrelated press.
+        self.presses.borrow_mut().forget_all();
+        if let Ok(mut state) = self.state.lock() {
+            reconcile_modifiers(
+                &mut state.current_modifiers,
+                CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
+            );
+        }
+    }
+}
+
+/// tccd posts this Darwin notification after a privacy permission changed.
+/// It arrives through libdispatch, so it needs no main-thread run loop.
+const TCC_ACCESS_CHANGED: &std::ffi::CStr = c"com.apple.tcc.access.changed";
+
+/// Every change is checked a second time this much later, in case
+/// WindowServer had not picked it up yet.
+const ACCESS_RECHECK_DELAY_NANOS: i64 = 500_000_000;
+
+/// Delays between the permission checks while the tap is paused; the last
+/// one repeats until the tap is back on.
+const PAUSED_RECHECK_DELAYS_SECS: [i64; 4] = [1, 5, 30, 300];
+
+extern "C" {
+    fn notify_register_dispatch(
+        name: *const std::ffi::c_char,
+        out_token: *mut i32,
+        queue: *mut c_void,
+        handler: &block2::DynBlock<dyn Fn(i32)>,
+    ) -> u32;
+    fn notify_cancel(token: i32) -> u32;
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after(when: u64, queue: *mut c_void, block: &block2::DynBlock<dyn Fn()>);
+}
+
+thread_local! {
+    /// The CallbackCtx of the tap running on this thread.
+    static TAP_CTX: Cell<*const CallbackCtx> = const { Cell::new(std::ptr::null()) };
+}
+
+impl TapRunLoop {
+    /// Run `CallbackCtx::check_access` on the tap thread. Callable from any
+    /// thread; does nothing once the tap thread has left its run loop.
+    fn check_access(&self) {
+        self.on_tap_thread(CallbackCtx::check_access);
+    }
+
+    /// Run `f` with the tap thread's CallbackCtx, on that thread. Callable
+    /// from any thread; does nothing once the tap thread has left its run loop.
+    fn on_tap_thread(&self, f: impl Fn(&CallbackCtx) + Clone + 'static) {
+        let block = block2::StackBlock::new(move || {
+            let ctx = TAP_CTX.with(Cell::get);
+            if !ctx.is_null() {
+                // Safety: run_event_tap clears TAP_CTX before freeing it.
+                f(unsafe { &*ctx });
+            }
+        });
+        unsafe {
+            self.0.perform_block(
+                objc2_core_foundation::kCFRunLoopCommonModes.map(|m| m.as_ref()),
+                Some(&block),
+            );
+        }
+        self.0.wake_up();
+    }
+
+    /// The permission may have changed: check now and once more shortly.
+    fn on_access_changed(&self) {
+        self.check_access();
+        let run_loop = TapRunLoop(self.0.clone());
+        let recheck = block2::RcBlock::new(move || run_loop.check_access());
+        unsafe {
+            dispatch_after(
+                dispatch_time(0, ACCESS_RECHECK_DELAY_NANOS),
+                dispatch_get_global_queue(0, 0),
+                &recheck,
+            );
+        }
+    }
+}
+
+/// Call `on_access_changed` for this tap thread on every permission change.
+/// Returns the token for `notify_cancel`.
+fn observe_access_changes(run_loop: &CFRetained<CFRunLoop>) -> Option<i32> {
+    let run_loop = TapRunLoop(run_loop.clone());
+    let handler = block2::RcBlock::new(move |_token: i32| run_loop.on_access_changed());
+    let mut token = 0;
+    let status = unsafe {
+        notify_register_dispatch(
+            TCC_ACCESS_CHANGED.as_ptr(),
+            &mut token,
+            dispatch_get_global_queue(0, 0),
+            &handler,
+        )
+    };
+    (status == 0).then_some(token)
+}
+
+/// Whether we have the accessibility permission, asked fresh: creating an
+/// active tap makes WindowServer check it. AXIsProcessTrusted() answers from
+/// a per-process cache that can keep saying "trusted" after a revoke. The
+/// probe tap matches no real event type and is destroyed at once.
+fn may_run_active_tap() -> bool {
+    unsafe extern "C-unwind" fn pass(
+        _proxy: CGEventTapProxy,
+        _event_type: CGEventType,
+        event: NonNull<CGEvent>,
+        _user_info: *mut c_void,
+    ) -> *mut CGEvent {
+        event.as_ptr()
+    }
+    let tap = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::Default,
+            1 << CGEventType::Null.0,
+            Some(pass),
+            std::ptr::null_mut(),
+        )
+    };
+    tap.inspect(|tap| CFMachPort::invalidate(tap)).is_some()
 }
 
 /// The callback function for the event tap
@@ -180,16 +461,9 @@ unsafe extern "C-unwind" fn event_tap_callback(
         event_type,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        if let Some(tap) = ctx.tap.get() {
-            CGEvent::tap_enable(tap.as_ref(), true);
-        }
-        // Reconcile modifiers: we may have missed events while disabled.
-        if let Ok(mut state) = ctx.state.lock() {
-            reconcile_modifiers(
-                &mut state.current_modifiers,
-                CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
-            );
-        }
+        // Re-enables only while we still have the accessibility permission.
+        ctx.check_access();
+        ctx.resync_after_gap();
         return event.as_ptr();
     }
 
@@ -202,15 +476,24 @@ unsafe extern "C-unwind" fn event_tap_callback(
         // Reconcile tracked modifiers against OS flags for non-FlagsChanged events.
         // On FlagsChanged, flags reflect the state *after* the current change, so
         // reconciling would fight with the toggle logic.
+        let mut event_modifiers = state.current_modifiers;
         if event_type != CGEventType::FlagsChanged {
-            reconcile_modifiers(&mut state.current_modifiers, flags);
+            reconcile_modifiers(&mut event_modifiers, flags);
+
+            // Our own posted events (e.g. enigo typing with flags forced to
+            // zero) don't reflect what the user is holding; storing them would
+            // invert the FlagsChanged toggle below. Still report them with
+            // their own flags.
+            if !posted_by_this_process(cg_event) {
+                state.current_modifiers = event_modifiers;
+            }
         }
 
         // Build side-specific modifiers from internally tracked state + FN from flags
         let modifiers = if flags_have_fn(flags) {
-            state.current_modifiers | Modifiers::FN
+            event_modifiers | Modifiers::FN
         } else {
-            state.current_modifiers & !Modifiers::FN
+            event_modifiers & !Modifiers::FN
         };
 
         match event_type {
@@ -230,8 +513,20 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     return event.as_ptr();
                 }
 
-                // Check if this should be blocked
-                should_block = state.should_block(modifiers, key);
+                let phase = if CGEvent::integer_value_field(
+                    Some(cg_event),
+                    CGEventField::KeyboardEventAutorepeat,
+                ) != 0
+                {
+                    PressPhase::Repeat
+                } else {
+                    PressPhase::Down
+                };
+                should_block = ctx.presses.borrow_mut().decide(
+                    keycode,
+                    phase,
+                    state.should_block(modifiers, key),
+                );
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -253,8 +548,12 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     return event.as_ptr();
                 }
 
-                // Block key up if we blocked key down (to be consistent)
-                should_block = state.should_block(modifiers, key);
+                // Block the key-up iff its key-down was blocked
+                should_block = ctx.presses.borrow_mut().decide(
+                    keycode,
+                    PressPhase::Up,
+                    state.should_block(modifiers, key),
+                );
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -289,9 +588,14 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         changed_modifier: None,
                     });
                 } else if let Some(modifier_bit) = changed_modifier {
-                    // Regular modifier key — use keycode to toggle the specific bit
-                    let was_set = state.current_modifiers.contains(modifier_bit);
-                    let is_key_down = !was_set;
+                    // The flags can't tell left from right, so side-specific
+                    // modifiers toggle their bit. Fn has no sides: read it from
+                    // the flags, so a missed Fn event can't invert it for good.
+                    let is_key_down = if modifier_bit == Modifiers::FN {
+                        flags_have_fn(flags)
+                    } else {
+                        !state.current_modifiers.contains(modifier_bit)
+                    };
 
                     if is_key_down {
                         state.current_modifiers |= modifier_bit;
@@ -317,28 +621,6 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         is_key_down,
                         changed_modifier,
                     });
-                } else if keycode == 0x3F {
-                    // FN key itself — tracked via flags, not keycode state
-                    let had_fn = modifiers.contains(Modifiers::FN);
-                    let has_fn = flags_have_fn(flags);
-                    if had_fn != has_fn {
-                        let new_modifiers = if has_fn {
-                            state.current_modifiers | Modifiers::FN
-                        } else {
-                            state.current_modifiers & !Modifiers::FN
-                        };
-
-                        if has_fn {
-                            should_block = state.should_block(new_modifiers, None);
-                        }
-
-                        let _ = state.event_sender.send(KeyEvent {
-                            modifiers: new_modifiers,
-                            key: None,
-                            is_key_down: has_fn,
-                            changed_modifier: Some(Modifiers::FN),
-                        });
-                    }
                 }
             }
             // Mouse button events
@@ -439,6 +721,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
 fn run_event_tap(
     state: Arc<Mutex<ListenerState>>,
     running: Arc<AtomicBool>,
+    is_trusted: fn() -> bool,
     init_tx: Sender<std::result::Result<TapRunLoop, String>>,
 ) {
     // Event types we want to monitor
@@ -454,10 +737,7 @@ fn run_event_tap(
         | (1 << CGEventType::OtherMouseUp.0);
 
     // Callback context, handed to the tap as a raw refcon pointer
-    let ctx_ptr = Box::into_raw(Box::new(CallbackCtx {
-        state: Arc::clone(&state),
-        tap: Cell::new(None),
-    }));
+    let ctx_ptr = Box::into_raw(Box::new(CallbackCtx::new(Arc::clone(&state), is_trusted)));
 
     let callback: CGEventTapCallBack = Some(event_tap_callback);
 
@@ -527,6 +807,11 @@ fn run_event_tap(
     run_loop.add_source(Some(&source), unsafe {
         objc2_core_foundation::kCFRunLoopCommonModes
     });
+
+    // Follow accessibility permission changes (see CallbackCtx::check_access).
+    TAP_CTX.with(|c| c.set(ctx_ptr));
+    let access_observer = observe_access_changes(&run_loop);
+
     CGEvent::tap_enable(&tap, true);
 
     // Signal successful initialization, handing back this thread's run loop
@@ -540,9 +825,8 @@ fn run_event_tap(
     // and even the bare 100ms cycling cost ~10 mach messages/sec. Tap
     // recovery is event-driven in event_tap_callback; shutdown goes through
     // TapRunLoop::stop. Guarded by `running` in case the loop returns
-    // without a stop request; bail out if the tap's port died (e.g. the
-    // accessibility permission was revoked) so we don't spin on a dead
-    // source.
+    // without a stop request; bail out if the tap's port died so we don't
+    // spin on a dead source.
     while running.load(std::sync::atomic::Ordering::SeqCst) {
         CFRunLoop::run();
 
@@ -552,6 +836,10 @@ fn run_event_tap(
     }
 
     // Cleanup
+    if let Some(token) = access_observer {
+        unsafe { notify_cancel(token) };
+    }
+    TAP_CTX.with(|c| c.set(std::ptr::null()));
     run_loop.remove_source(Some(&source), unsafe {
         objc2_core_foundation::kCFRunLoopCommonModes
     });
@@ -657,11 +945,20 @@ mod tests {
     }
 
     fn make_ctx(tap: &CFRetained<CFMachPort>) -> CallbackCtx {
+        make_ctx_trusting(Some(tap), || true)
+    }
+
+    fn make_ctx_trusting(
+        tap: Option<&CFRetained<CFMachPort>>,
+        is_trusted: fn() -> bool,
+    ) -> CallbackCtx {
         let (tx, _rx) = mpsc::channel();
-        CallbackCtx {
-            state: Arc::new(Mutex::new(ListenerState::new(tx, None))),
-            tap: Cell::new(Some(NonNull::from(&**tap))),
-        }
+        let ctx = CallbackCtx::new(
+            Arc::new(Mutex::new(ListenerState::new(tx, None))),
+            is_trusted,
+        );
+        ctx.tap.set(tap.map(|tap| NonNull::from(&**tap)));
+        ctx
     }
 
     fn deliver_tap_disabled(ctx: &CallbackCtx, event_type: CGEventType) {
@@ -749,6 +1046,546 @@ mod tests {
             ctx.state.lock().unwrap().current_modifiers,
             Modifiers::empty(),
             "stale modifiers must be reconciled away on tap-disable"
+        );
+    }
+
+    // ---- Accessibility permission revoked while running (cjpais/Handy#1281) ----
+
+    /// The probe agrees with AXIsProcessTrusted while that one is fresh (at
+    /// startup), with or without the permission.
+    #[test]
+    fn active_tap_probe_matches_the_permission() {
+        assert_eq!(may_run_active_tap(), check_accessibility());
+    }
+
+    #[test]
+    fn access_change_subscription_registers_and_cancels() {
+        let run_loop = CFRunLoop::current().expect("run loop");
+        let token = observe_access_changes(&run_loop).expect("notify registration");
+        assert_eq!(unsafe { notify_cancel(token) }, 0);
+    }
+
+    thread_local! {
+        static FAKE_TRUSTED: Cell<bool> = const { Cell::new(true) };
+    }
+    fn fake_trusted() -> bool {
+        FAKE_TRUSTED.with(Cell::get)
+    }
+
+    /// Revoked: the tap goes off, and a TapDisabledBy* pseudo-event must not
+    /// put it back in front of all input (that froze the Mac). Granted again:
+    /// it comes back, with the modifier state re-read. The tap itself is only
+    /// checked when the test runner has the permission.
+    #[test]
+    fn tap_follows_the_permission() {
+        let tap = create_test_tap();
+        let ctx = make_ctx_trusting(tap.as_ref(), fake_trusted);
+        let assert_tap_enabled = |expected: bool| {
+            assert_eq!(ctx.paused.get(), !expected);
+            if let Some(tap) = &tap {
+                assert_eq!(CGEvent::tap_is_enabled(tap), expected);
+            }
+        };
+
+        FAKE_TRUSTED.with(|t| t.set(false));
+        ctx.check_access();
+        assert_tap_enabled(false);
+        for event_type in [
+            CGEventType::TapDisabledByTimeout,
+            CGEventType::TapDisabledByUserInput,
+        ] {
+            deliver_tap_disabled(&ctx, event_type);
+            assert_tap_enabled(false);
+        }
+
+        ctx.state.lock().unwrap().current_modifiers = Modifiers::CTRL_LEFT;
+        FAKE_TRUSTED.with(|t| t.set(true));
+        ctx.check_access();
+        assert_tap_enabled(true);
+        assert_eq!(
+            ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::empty()
+        );
+    }
+
+    /// While paused, a recheck brings the tap back once the permission
+    /// returns, even without a tccd notification. A recheck chain left from
+    /// an earlier pause does nothing.
+    #[test]
+    fn paused_recheck_resumes_and_stale_chains_stop() {
+        let set_trusted = |trusted| FAKE_TRUSTED.with(|t| t.set(trusted));
+        let tap = create_test_tap();
+        let ctx = make_ctx_trusting(tap.as_ref(), fake_trusted);
+
+        set_trusted(false);
+        ctx.check_access();
+        let first = ctx.pause_epoch.get();
+        ctx.recheck_while_paused(first, 0);
+        assert!(ctx.paused.get(), "still revoked: stays paused");
+
+        set_trusted(true);
+        ctx.check_access();
+        set_trusted(false);
+        ctx.check_access();
+        assert_ne!(ctx.pause_epoch.get(), first, "a new pause, a new chain");
+
+        set_trusted(true);
+        ctx.recheck_while_paused(first, 3);
+        assert!(ctx.paused.get(), "the stale chain does nothing");
+        ctx.recheck_while_paused(ctx.pause_epoch.get(), 0);
+        assert!(!ctx.paused.get(), "the current chain resumes the tap");
+    }
+
+    static E2E_TRUSTED: AtomicBool = AtomicBool::new(true);
+    fn e2e_trusted() -> bool {
+        E2E_TRUSTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// End to end on the real tap thread, with injected F20 presses: a revoke
+    /// stops the events without stopping the thread, a grant brings them
+    /// back, and a change the first check missed is caught by the second.
+    #[test]
+    #[ignore = "needs accessibility permission, injects key events; run: cargo test --lib -- --ignored"]
+    fn revoke_pauses_and_grant_resumes_the_tap_thread() {
+        let set_trusted = |trusted| E2E_TRUSTED.store(trusted, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(ListenerState::new(tx, None)));
+        let running = Arc::new(AtomicBool::new(true));
+        let (init_tx, init_rx) = mpsc::channel();
+        let thread_running = Arc::clone(&running);
+        let handle =
+            thread::spawn(move || run_event_tap(state, thread_running, e2e_trusted, init_tx));
+        let run_loop = init_rx.recv().unwrap().expect("tap created");
+
+        let f20_arrives = || {
+            thread::sleep(Duration::from_millis(100));
+            let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+            for key_down in [true, false] {
+                let event = CGEvent::new_keyboard_event(source.as_deref(), 0x5A, key_down)
+                    .expect("failed to create keyboard event");
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            }
+            thread::sleep(Duration::from_millis(200));
+            // Drain the channel, so the next call only sees its own presses.
+            rx.try_iter().filter(|e| e.key == Some(Key::F20)).count() > 0
+        };
+        assert!(f20_arrives(), "trusted: events arrive");
+
+        set_trusted(false);
+        run_loop.on_access_changed();
+        assert!(!f20_arrives(), "revoked: the tap is off");
+        assert!(!handle.is_finished(), "revoked: the thread keeps running");
+
+        set_trusted(true);
+        run_loop.on_access_changed();
+        assert!(f20_arrives(), "granted again: events are back");
+
+        // The first check still gets the old answer.
+        run_loop.on_access_changed();
+        thread::sleep(Duration::from_millis(100));
+        set_trusted(false);
+        thread::sleep(Duration::from_millis(600));
+        assert!(!f20_arrives(), "the second check caught the revoke");
+
+        // Granted again without a tccd notification: the paused recheck
+        // (first one 1s after the pause) brings the tap back.
+        set_trusted(true);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(f20_arrives(), "the paused recheck resumed the tap");
+
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        run_loop.stop();
+        handle.join().unwrap();
+    }
+
+    // ---- Per-press blocking (cjpais/Handy#2228) ----
+    //
+    // These drive the real tap callback with synthetic CGEvents, so they need
+    // no accessibility permission and run everywhere.
+
+    const VK_SPACE: u16 = 0x31;
+    const VK_A: u16 = 0x00;
+
+    /// Super-key style modifiers: added to key events' flags, with no
+    /// FlagsChanged events (what Vorssaint and similar remappers do).
+    fn hyper() -> CGEventFlags {
+        CGEventFlags::MaskControl
+            | CGEventFlags::MaskAlternate
+            | CGEventFlags::MaskShift
+            | CGEventFlags::MaskCommand
+    }
+
+    fn blocking_ctx(hotkeys: &[&str]) -> (CallbackCtx, Receiver<KeyEvent>, BlockingHotkeys) {
+        let (tx, rx) = mpsc::channel();
+        let set: BlockingHotkeys = Arc::new(Mutex::new(
+            hotkeys
+                .iter()
+                .map(|h| h.parse().expect("hotkey parses"))
+                .collect(),
+        ));
+        let ctx = CallbackCtx::new(
+            Arc::new(Mutex::new(ListenerState::new(tx, Some(Arc::clone(&set))))),
+            || true,
+        );
+        (ctx, rx, set)
+    }
+
+    /// Deliver one keyboard event to the callback; returns whether it was blocked.
+    fn send_key(ctx: &CallbackCtx, keycode: u16, phase: PressPhase, flags: CGEventFlags) -> bool {
+        let event = CGEvent::new_keyboard_event(None, keycode, phase != PressPhase::Up)
+            .expect("failed to create keyboard event");
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventAutorepeat,
+            i64::from(phase == PressPhase::Repeat),
+        );
+        let event_type = if phase == PressPhase::Up {
+            CGEventType::KeyUp
+        } else {
+            CGEventType::KeyDown
+        };
+        let returned = unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                ctx as *const CallbackCtx as *mut c_void,
+            )
+        };
+        returned.is_null()
+    }
+
+    use PressPhase::{Down, Repeat, Up};
+
+    #[test]
+    fn press_blocking_decision_table() {
+        let mut p = PressBlocking::default();
+        // Blocked press: repeats and key-up follow it.
+        assert!(p.decide(1, Down, true));
+        assert!(p.decide(1, Repeat, false));
+        assert!(p.decide(1, Up, false));
+        // Passed press: repeats are judged on their own; key-up follows it.
+        assert!(!p.decide(1, Down, false));
+        assert!(!p.decide(1, Repeat, false));
+        assert!(p.decide(1, Repeat, true));
+        assert!(!p.decide(1, Up, true));
+        // No recorded press: judged on its own, as before.
+        assert!(p.decide(2, Repeat, true));
+        assert!(!p.decide(2, Repeat, false));
+        assert!(p.decide(2, Up, true));
+        assert!(!p.decide(2, Up, false));
+        // Key-up consumes the decision.
+        assert!(p.decide(3, Down, true));
+        assert!(p.decide(3, Up, false));
+        assert!(!p.decide(3, Up, false));
+        // Keys are independent.
+        assert!(p.decide(4, Down, true));
+        assert!(!p.decide(5, Down, false));
+        assert!(p.decide(4, Repeat, false));
+        assert!(!p.decide(5, Repeat, false));
+        // forget_all drops everything.
+        p.forget_all();
+        assert!(p.decided.is_empty());
+    }
+
+    /// cjpais/Handy#2228: the modifiers vanish mid-hold (Vorssaint's watchdog
+    /// stops adding them). The hotkey is still pressed, so its key's repeats
+    /// and key-up must stay blocked instead of typing into the focused app.
+    #[test]
+    fn modifiers_dropping_mid_hold_keep_the_press_blocked() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Ctrl+Opt+Shift+Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, hyper()));
+        assert!(send_key(&ctx, VK_SPACE, Repeat, hyper()));
+        assert!(
+            send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty()),
+            "repeat leaked"
+        );
+        assert!(
+            send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty()),
+            "repeat leaked"
+        );
+        assert!(
+            send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()),
+            "key-up leaked"
+        );
+    }
+
+    /// Releasing the modifier before the key: the key-up belongs to a blocked
+    /// press and must not reach the app as an orphan.
+    #[test]
+    fn modifier_released_first_does_not_leak_key_up() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        assert!(send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
+    }
+
+    /// Space pressed just before Opt, then held: the repeats match the hotkey
+    /// (the manager fires on them) and are blocked, but the key-up passes,
+    /// since the app saw the key-down and would otherwise keep the key down.
+    #[test]
+    fn key_before_modifier_blocks_matching_repeats_but_not_key_up() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Opt+Space"]);
+        assert!(!send_key(&ctx, VK_SPACE, Down, CGEventFlags::empty()));
+        assert!(!send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty()));
+        assert!(send_key(
+            &ctx,
+            VK_SPACE,
+            Repeat,
+            CGEventFlags::MaskAlternate
+        ));
+        assert!(send_key(
+            &ctx,
+            VK_SPACE,
+            Repeat,
+            CGEventFlags::MaskAlternate
+        ));
+        assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::MaskAlternate));
+    }
+
+    /// The ordinary case is unchanged.
+    #[test]
+    fn plain_hotkey_press_is_blocked_and_other_keys_pass() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        assert!(send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::MaskCommand));
+        assert!(send_key(&ctx, VK_SPACE, Up, CGEventFlags::MaskCommand));
+
+        assert!(!send_key(&ctx, VK_A, Down, CGEventFlags::MaskCommand));
+        assert!(!send_key(&ctx, VK_A, Up, CGEventFlags::MaskCommand));
+        assert!(!send_key(&ctx, VK_SPACE, Down, CGEventFlags::empty()));
+        assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
+    }
+
+    /// A press whose key-down we never saw (listener started mid-hold) has no
+    /// decision; its events are judged on their own modifiers, as before.
+    #[test]
+    fn unseen_press_falls_back_to_modifier_matching() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::MaskCommand));
+        assert!(!send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty()));
+        assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
+    }
+
+    /// A missed key-up must not decide a later press: every fresh key-down
+    /// decides anew.
+    #[test]
+    fn fresh_press_decides_anew_after_a_missed_key_up() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        // (key-up lost)
+        assert!(!send_key(&ctx, VK_SPACE, Down, CGEventFlags::empty()));
+        assert!(!send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty()));
+        assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
+    }
+
+    /// While the tap was disabled events may have been missed, so decisions
+    /// are forgotten and events fall back to modifier matching.
+    #[test]
+    fn tap_disable_forgets_press_decisions() {
+        let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        deliver_tap_disabled(&ctx, CGEventType::TapDisabledByTimeout);
+        assert!(ctx.presses.borrow().decided.is_empty());
+        assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
+    }
+
+    /// Unregistering a hotkey mid-press still blocks that press's key-up, so
+    /// the app never sees a key-up without its key-down.
+    #[test]
+    fn hotkey_unregistered_mid_press_still_blocks_its_key_up() {
+        let (ctx, _rx, set) = blocking_ctx(&["Cmd+Space"]);
+        assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        set.lock().unwrap().clear();
+        assert!(send_key(&ctx, VK_SPACE, Up, CGEventFlags::MaskCommand));
+        // The next press sees the new hotkey set.
+        assert!(!send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+    }
+
+    /// Only blocking changed: the events reported to the manager are the same
+    /// as before, modifiers included.
+    #[test]
+    fn reported_events_are_unchanged() {
+        let (ctx, rx, _set) = blocking_ctx(&["Cmd+Space"]);
+        send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand);
+        send_key(&ctx, VK_SPACE, Repeat, CGEventFlags::empty());
+        send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty());
+        let events: Vec<_> = rx
+            .try_iter()
+            .map(|e| (e.key, e.is_key_down, e.modifiers))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (Some(Key::Space), true, Modifiers::CMD_LEFT),
+                (Some(Key::Space), true, Modifiers::empty()),
+                (Some(Key::Space), false, Modifiers::empty()),
+            ]
+        );
+    }
+
+    const KC_A: u16 = 0x00;
+    const KC_RIGHT_CTRL: u16 = 0x3E;
+    const FLAG_CONTROL: u64 = CGEventFlags::MaskControl.0;
+    const FLAG_COMMAND: u64 = CGEventFlags::MaskCommand.0;
+    const HARDWARE: i64 = 0;
+
+    fn own() -> i64 {
+        i64::from(std::process::id())
+    }
+
+    fn make_ctx_with_events() -> (CallbackCtx, Receiver<KeyEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = CallbackCtx::new(Arc::new(Mutex::new(ListenerState::new(tx, None))), || true);
+        (ctx, rx)
+    }
+
+    /// Run one keyboard event through the tap callback and return what it
+    /// emitted. The event is never posted, so no accessibility permission is
+    /// needed.
+    fn deliver(
+        ctx: &CallbackCtx,
+        rx: &Receiver<KeyEvent>,
+        event_type: CGEventType,
+        keycode: u16,
+        flags: u64,
+        source_pid: i64,
+    ) -> Vec<KeyEvent> {
+        let event = CGEvent::new_keyboard_event(None, keycode, true).expect("create CGEvent");
+        CGEvent::set_type(Some(&event), event_type);
+        CGEvent::set_flags(Some(&event), CGEventFlags(flags));
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUnixProcessID,
+            source_pid,
+        );
+        unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                ctx as *const CallbackCtx as *mut c_void,
+            );
+        }
+        rx.try_iter().collect()
+    }
+
+    /// Text we type with enigo (flags forced to zero) while the user holds a
+    /// modifier-only hotkey must not clear that modifier, or the release is
+    /// reported as a press (cjpais/Handy#2501).
+    #[test]
+    fn own_posted_key_event_does_not_clear_a_held_modifier() {
+        let (ctx, rx) = make_ctx_with_events();
+        let flags_changed = CGEventType::FlagsChanged;
+
+        let down = deliver(
+            &ctx,
+            &rx,
+            flags_changed,
+            KC_RIGHT_CTRL,
+            FLAG_CONTROL,
+            HARDWARE,
+        );
+        assert!(down[0].is_key_down);
+
+        deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, 0, own());
+        assert_eq!(
+            ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::CTRL_RIGHT
+        );
+
+        let up = deliver(&ctx, &rx, flags_changed, KC_RIGHT_CTRL, 0, HARDWARE);
+        assert_eq!(up.len(), 1);
+        assert!(!up[0].is_key_down);
+        assert_eq!(up[0].modifiers, Modifiers::empty());
+    }
+
+    /// Our own posted events are still reported with their own flags.
+    #[test]
+    fn own_posted_key_event_reports_modifiers_from_its_own_flags() {
+        let (ctx, rx) = make_ctx_with_events();
+        deliver(
+            &ctx,
+            &rx,
+            CGEventType::FlagsChanged,
+            KC_RIGHT_CTRL,
+            FLAG_CONTROL,
+            HARDWARE,
+        );
+
+        let plain = deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, 0, own());
+        assert_eq!(plain[0].modifiers, Modifiers::empty());
+
+        let with_cmd = deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, FLAG_COMMAND, own());
+        assert_eq!(with_cmd[0].modifiers, Modifiers::CMD_LEFT);
+    }
+
+    /// Events from any other source still reconcile tracked state: a stale
+    /// modifier is cleared and a missed press is filled in.
+    #[test]
+    fn other_key_events_still_reconcile_modifiers() {
+        let (ctx, rx) = make_ctx_with_events();
+        let other = own() + 1;
+        ctx.state.lock().unwrap().current_modifiers = Modifiers::SHIFT_LEFT;
+
+        deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, FLAG_CONTROL, other);
+        assert_eq!(
+            ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::CTRL_LEFT
+        );
+    }
+
+    const KC_FN: u16 = 0x3F;
+    const FLAG_FN: u64 = CGEventFlags::MaskSecondaryFn.0;
+
+    /// (is_key_down, modifiers) of the event a Fn FlagsChanged emits.
+    fn fn_event(ctx: &CallbackCtx, rx: &Receiver<KeyEvent>, flags: u64) -> (bool, Modifiers) {
+        let events = deliver(ctx, rx, CGEventType::FlagsChanged, KC_FN, flags, HARDWARE);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].changed_modifier, Some(Modifiers::FN));
+        (events[0].is_key_down, events[0].modifiers)
+    }
+
+    /// A missed Fn release must not invert later presses: reconcile_modifiers
+    /// doesn't cover Fn, so a Fn hotkey stayed dead until restart (#44).
+    #[test]
+    fn missed_fn_release_does_not_invert_later_presses() {
+        let (ctx, rx) = make_ctx_with_events();
+        assert_eq!(fn_event(&ctx, &rx, FLAG_FN), (true, Modifiers::FN));
+        // Release missed.
+        assert_eq!(fn_event(&ctx, &rx, FLAG_FN), (true, Modifiers::FN));
+        assert_eq!(fn_event(&ctx, &rx, 0), (false, Modifiers::empty()));
+        assert_eq!(fn_event(&ctx, &rx, FLAG_FN), (true, Modifiers::FN));
+        assert_eq!(fn_event(&ctx, &rx, 0), (false, Modifiers::empty()));
+    }
+
+    /// Same when the first Fn event seen is a release (Fn held at startup).
+    #[test]
+    fn missed_fn_press_does_not_invert_later_presses() {
+        let (ctx, rx) = make_ctx_with_events();
+        assert_eq!(fn_event(&ctx, &rx, 0), (false, Modifiers::empty()));
+        assert_eq!(fn_event(&ctx, &rx, FLAG_FN), (true, Modifiers::FN));
+        assert_eq!(fn_event(&ctx, &rx, 0), (false, Modifiers::empty()));
+    }
+
+    #[test]
+    fn fn_combines_with_a_held_modifier() {
+        let (ctx, rx) = make_ctx_with_events();
+        deliver(
+            &ctx,
+            &rx,
+            CGEventType::FlagsChanged,
+            KC_RIGHT_CTRL,
+            FLAG_CONTROL,
+            HARDWARE,
+        );
+        assert_eq!(
+            fn_event(&ctx, &rx, FLAG_CONTROL | FLAG_FN),
+            (true, Modifiers::CTRL_RIGHT | Modifiers::FN)
+        );
+        assert_eq!(
+            fn_event(&ctx, &rx, FLAG_CONTROL),
+            (false, Modifiers::CTRL_RIGHT)
         );
     }
 }
