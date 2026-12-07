@@ -1132,10 +1132,7 @@ impl TranscriptionManager {
             },
         );
 
-        // Only this code: the source's other notices aren't about the model.
-        for source in [NoticeSource::Dictation, NoticeSource::Model] {
-            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
-        }
+        self.clear_model_load_failed_notice();
 
         let load_duration = load_start.elapsed();
         debug!(
@@ -1145,6 +1142,15 @@ impl TranscriptionManager {
         );
 
         Ok(())
+    }
+
+    /// A successful main-model load ends any `ModelLoadFailed` notice,
+    /// whichever load path succeeded. Only this code: the source's other
+    /// notices aren't about the model.
+    fn clear_model_load_failed_notice(&self) {
+        for source in [NoticeSource::Dictation, NoticeSource::Model] {
+            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
+        }
     }
 
     /// Load a sherpa bundle model into the in-process engine slot. Event
@@ -1234,6 +1240,7 @@ impl TranscriptionManager {
                 model_id,
                 load_start.elapsed().as_millis()
             );
+            self.clear_model_load_failed_notice();
             Ok(())
         }
     }
@@ -1337,6 +1344,7 @@ impl TranscriptionManager {
                 model_id,
                 load_start.elapsed().as_millis()
             );
+            self.clear_model_load_failed_notice();
             Ok(())
         }
     }
