@@ -341,6 +341,21 @@ fn hf_cached_path(repo_id: &str, revision: &str, filename: &str) -> Option<PathB
         .get(filename)
 }
 
+/// Derive a bundle file's URL from the primary download URL by swapping the
+/// trailing primary filename for the bundle filename (tinyasr hosts its VAD
+/// pack beside the ASR pack in the same repo directory). Returns `None` when
+/// the URL does not end with the primary filename, so the caller can fail the
+/// download loudly instead of silently fetching a wrong URL.
+fn derive_bundle_url(
+    primary_url: &str,
+    primary_filename: &str,
+    bundle_filename: &str,
+) -> Option<String> {
+    primary_url
+        .strip_suffix(primary_filename)
+        .map(|prefix| format!("{}{}", prefix, bundle_filename))
+}
+
 /// Friendly name advertised by GGUF metadata, if present. Empty strings are not
 /// useful display names, so callers can keep their filename/repo fallback.
 fn probed_display_name(probe: &CapabilityProbe) -> Option<String> {
@@ -1958,8 +1973,19 @@ impl ModelManager {
             if partial_path.exists() {
                 let _ = fs::remove_file(&partial_path);
             }
-            self.update_download_status()?;
-            return Ok(());
+            // Bundle models need MORE than the primary: only short-circuit
+            // when every bundle file is already on disk too. A missing
+            // bundle (partial pack) falls through to a fresh primary
+            // download so the single bundle loop below fills the gap —
+            // rare, and bounded by the pack's size.
+            if model_info
+                .bundle_files
+                .iter()
+                .all(|name| self.models_dir.join(name).exists())
+            {
+                self.update_download_status()?;
+                return Ok(());
+            }
         }
 
         // Check if we have a partial download to resume
@@ -2161,6 +2187,38 @@ impl ModelManager {
         // Move partial file to final location
         fs::rename(&partial_path, &model_path)?;
 
+        // Bundle files (tinyasr packs: the VAD `.onnx.gz` next to the ASR
+        // `.tzf.gz`) share the primary's cancel token so a user
+        // cancellation covers the whole pack. The loop skips files already
+        // on disk, so a half-finished pack resumes cheaply.
+        for bundle_name in &model_info.bundle_files {
+            if cancel_token.is_cancelled() {
+                info!("Download cancelled for: {}", model_id);
+                return Ok(());
+            }
+            let bundle_path = self.models_dir.join(bundle_name);
+            if bundle_path.exists() {
+                info!("Bundle file {} already present, skipping", bundle_name);
+                continue;
+            }
+            let bundle_url = derive_bundle_url(&url, &model_info.filename, bundle_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Cannot derive the bundle URL for '{}' from primary {} ({})",
+                        bundle_name, model_info.filename, url
+                    )
+                })?;
+            Self::download_bundle_file(
+                &self.app_handle,
+                &client,
+                model_id,
+                &bundle_url,
+                &bundle_path,
+                &cancel_token,
+            )
+            .await?;
+        }
+
         // Disarm the guard — success path does its own cleanup because it
         // additionally sets is_downloaded = true.
         cleanup.disarmed = true;
@@ -2183,6 +2241,117 @@ impl ModelManager {
         );
 
         Ok(())
+    }
+
+    /// Download one bundle file of a Url-source pack (tinyasr's VAD
+    /// `.onnx.gz` alongside the primary `.tzf.gz`). Streams into
+    /// `<file>.partial`, verifies the byte count, then renames into place.
+    ///
+    /// No sha256 check: `ModelInfo.sha256` is primary-only by design — bundle
+    /// files are pinned by the commit revision embedded in the derived URL.
+    ///
+    /// Progress resets per bundle file (hf-hub aggregates across repo files,
+    /// plain URLs cannot), so the UI bar restarts at 0% for each file —
+    /// acceptable for an experimental pack.
+    async fn download_bundle_file(
+        app_handle: &AppHandle,
+        client: &reqwest::Client,
+        model_id: &str,
+        url: &str,
+        dest_path: &Path,
+        cancel_token: &CancellationToken,
+    ) -> Result<()> {
+        let file_name = dest_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid bundle file path: {:?}", dest_path))?;
+        let partial_path = dest_path.with_file_name(format!("{}.partial", file_name));
+
+        // Every error path removes the partial so a retry starts clean.
+        let result = async {
+            let response = client.get(url).send().await?;
+            if !response.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "Failed to download bundle file: HTTP {}",
+                    response.status()
+                ));
+            }
+
+            let total_size = response.content_length().unwrap_or(0);
+            let mut file = File::create(&partial_path)?;
+            let mut downloaded: u64 = 0;
+
+            // Progress resets per bundle file — see fn doc comment.
+            let emit_progress = |downloaded: u64| {
+                let _ = app_handle.emit(
+                    "model-download-progress",
+                    &DownloadProgress {
+                        model_id: model_id.to_string(),
+                        downloaded,
+                        total: total_size,
+                        percentage: if total_size > 0 {
+                            (downloaded as f64 / total_size as f64) * 100.0
+                        } else {
+                            0.0
+                        },
+                    },
+                );
+            };
+            emit_progress(0);
+
+            // Throttle progress events to max 10/sec (100ms intervals).
+            let mut last_emit = Instant::now();
+
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if cancel_token.is_cancelled() {
+                    drop(file);
+                    info!("Bundle download cancelled for: {}", model_id);
+                    // No resume for bundle files, so the partial is garbage —
+                    // remove it (unlike the primary, which resumes).
+                    let _ = fs::remove_file(&partial_path);
+                    return Ok(());
+                }
+
+                let chunk = chunk?;
+                file.write_all(&chunk)?;
+                downloaded += chunk.len() as u64;
+
+                if last_emit.elapsed() >= Duration::from_millis(100) {
+                    emit_progress(downloaded);
+                    last_emit = Instant::now();
+                }
+            }
+
+            emit_progress(downloaded);
+            file.flush()?;
+            drop(file); // Close before verification/rename/cleanup.
+
+            // Verify the byte count matches Content-Length. Unlike the
+            // primary, there is no resume path here, so any mismatch means a
+            // corrupt transfer — start over on the next attempt.
+            if total_size > 0 && downloaded != total_size {
+                let _ = fs::remove_file(&partial_path);
+                return Err(anyhow::anyhow!(
+                    "Bundle download incomplete: expected {} bytes, got {} bytes",
+                    total_size,
+                    downloaded
+                ));
+            }
+            if downloaded == 0 {
+                let _ = fs::remove_file(&partial_path);
+                return Err(anyhow::anyhow!("Bundle download was empty: {}", url));
+            }
+
+            fs::rename(&partial_path, dest_path)?;
+            Ok(())
+        }
+        .await;
+
+        if result.is_err() {
+            let _ = fs::remove_file(&partial_path);
+        }
+        result
     }
 
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
@@ -2233,20 +2402,28 @@ impl ModelManager {
 
         let mut deleted_something = false;
 
-        // Delete complete model file if it exists
-        if model_path.exists() {
-            info!("Deleting model file at: {:?}", model_path);
-            fs::remove_file(&model_path)?;
-            info!("Model file deleted successfully");
-            deleted_something = true;
-        }
+        // Url-source models (incl. tinyasr packs): delete the primary plus
+        // every bundle file, each with its `.partial`, in registry order.
+        // Single-file models have exactly one entry, so the old behavior
+        // (and log lines) is unchanged for them.
+        for file_name in Self::model_files(&model_info) {
+            let file_path = self.models_dir.join(&file_name);
+            // Delete complete model file if it exists
+            if file_path.exists() {
+                info!("Deleting model file at: {:?}", file_path);
+                fs::remove_file(&file_path)?;
+                info!("Model file deleted successfully");
+                deleted_something = true;
+            }
 
-        // Delete partial file if it exists
-        if partial_path.exists() {
-            info!("Deleting partial file at: {:?}", partial_path);
-            fs::remove_file(&partial_path)?;
-            info!("Partial file deleted successfully");
-            deleted_something = true;
+            // Delete partial file if it exists
+            let file_partial = self.models_dir.join(format!("{}.partial", file_name));
+            if file_partial.exists() {
+                info!("Deleting partial file at: {:?}", file_partial);
+                fs::remove_file(&file_partial)?;
+                info!("Partial file deleted successfully");
+                deleted_something = true;
+            }
         }
 
         if !deleted_something {
@@ -2615,6 +2792,40 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_derive_bundle_url_swaps_primary_filename_segment() {
+        let url = "https://raw.githubusercontent.com/dkaraush/tinyasr/e4faba513ab85def7327b09df39feb0edb06e3d6/models/en-ru-uk.tzf.gz";
+        assert_eq!(
+            derive_bundle_url(url, "en-ru-uk.tzf.gz", "silero_vad.onnx.gz"),
+            Some(
+                "https://raw.githubusercontent.com/dkaraush/tinyasr/e4faba513ab85def7327b09df39feb0edb06e3d6/models/silero_vad.onnx.gz"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_derive_bundle_url_misses_when_filename_is_not_the_url_suffix() {
+        // Directory URL without the filename.
+        assert_eq!(
+            derive_bundle_url(
+                "https://example.com/models",
+                "en-ru-uk.tzf.gz",
+                "silero_vad.onnx.gz"
+            ),
+            None
+        );
+        // Query params after the filename mean it's not the trailing segment.
+        assert_eq!(
+            derive_bundle_url(
+                "https://example.com/models/en-ru-uk.tzf.gz?token=x",
+                "en-ru-uk.tzf.gz",
+                "silero_vad.onnx.gz"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn test_effective_language_preserves_intent_across_model_code_variants() {
