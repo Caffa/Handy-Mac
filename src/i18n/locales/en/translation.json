@@ -1009,6 +1009,7 @@
     "portableUpdateButton": "Open GitHub Releases"
   },
   "common": {
+    "playbackPosition": "Playback position",
     "loading": "Loading...",
     "save": "Save",
     "cancel": "Cancel",

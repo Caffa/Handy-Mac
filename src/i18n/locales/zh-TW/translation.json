@@ -634,6 +634,7 @@
     "portableUpdateButton": "Open GitHub Releases"
   },
   "common": {
+    "playbackPosition": "播放位置",
     "loading": "載入中...",
     "save": "儲存",
     "cancel": "取消",
