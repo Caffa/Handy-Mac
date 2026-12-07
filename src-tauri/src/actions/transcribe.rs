@@ -171,6 +171,10 @@ impl super::ShortcutAction for TranscribeAction {
         // only job during start is to open the mic and show the overlay; waiting on
         // the TM mutex here could delay recording by up to 2 seconds.
         let tm_for_kick = Arc::clone(&tm);
+        // An empty selection has nothing to load; the start gate below says
+        // so with a NoModelSelected notice instead of a doomed load attempt
+        // (upstream d6543027).
+        let selected_model_empty = get_settings(app).selected_model.is_empty();
         let live_tm_for_kick = if live_captions_streaming {
             app.try_state::<LiveCaptionsTranscriptionManager>()
                 .map(|live_tm| Arc::clone(&live_tm.0))
@@ -192,8 +196,9 @@ impl super::ShortcutAction for TranscribeAction {
                 if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
                     guard.clear_streaming_cancel();
                     // Only a dictation raises the load-failure notice; the
-                    // bool says whether a load actually started.
-                    let load_started = guard.initiate_model_load(true);
+                    // bool says whether a load actually started. An empty
+                    // selection skips the pointless load attempt.
+                    let load_started = !selected_model_empty && guard.initiate_model_load(true);
                     debug!(
                         "[START-KICK] main model load kicked (attempt {}, started: {})",
                         attempt + 1,
@@ -236,6 +241,13 @@ impl super::ShortcutAction for TranscribeAction {
         match tm.try_lock_for(Duration::from_secs(2)) {
             Some(guard) if !guard.is_model_loaded() => {
                 let selected_model = get_settings(app).selected_model;
+                // An empty selection has nothing to load: say so instead of
+                // a blank "Model not found: " (upstream d6543027).
+                if selected_model.is_empty() {
+                    warn!("Not starting recording: no model is selected");
+                    guard.raise_no_model_selected();
+                    return;
+                }
                 if let Err(e) = app
                     .state::<Arc<ModelManager>>()
                     .get_model_path(&selected_model)

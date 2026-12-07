@@ -691,6 +691,8 @@
     "microphoneSilentTitle": "麦克风无声",
     "microphoneSilent": "麦克风只传来了静音。请检查它是否被静音，或在设置中选择其他麦克风。",
     "modelLoadFailed": "Handy 无法加载此模型。请重试或选择其他模型。",
+    "noModelSelected": "请在 设置 > 模型 中下载或选择一个模型。",
+    "noModelSelectedTitle": "未选择模型",
     "pasteFailedTitle": "粘贴文本失败",
     "pasteFailed": "无法将文本粘贴到当前活动的应用程序中。",
     "recordingFailedTitle": "录音启动失败",

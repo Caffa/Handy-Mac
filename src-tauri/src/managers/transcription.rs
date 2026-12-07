@@ -1132,7 +1132,7 @@ impl TranscriptionManager {
             },
         );
 
-        self.clear_model_load_failed_notice();
+        self.clear_model_selection_notices();
 
         let load_duration = load_start.elapsed();
         debug!(
@@ -1144,12 +1144,15 @@ impl TranscriptionManager {
         Ok(())
     }
 
-    /// A successful main-model load ends any `ModelLoadFailed` notice,
-    /// whichever load path succeeded. Only this code: the source's other
+    /// A successful main-model load ends the model-selection notices,
+    /// whichever load path succeeded. Only these codes: the source's other
     /// notices aren't about the model.
-    fn clear_model_load_failed_notice(&self) {
+    fn clear_model_selection_notices(&self) {
+        let codes = [NoticeCode::ModelLoadFailed, NoticeCode::NoModelSelected];
         for source in [NoticeSource::Dictation, NoticeSource::Model] {
-            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
+            for code in codes {
+                notices::clear_matching(&self.app_handle, source, Some(code));
+            }
         }
     }
 
@@ -1240,7 +1243,7 @@ impl TranscriptionManager {
                 model_id,
                 load_start.elapsed().as_millis()
             );
-            self.clear_model_load_failed_notice();
+            self.clear_model_selection_notices();
             Ok(())
         }
     }
@@ -1344,7 +1347,7 @@ impl TranscriptionManager {
                 model_id,
                 load_start.elapsed().as_millis()
             );
-            self.clear_model_load_failed_notice();
+            self.clear_model_selection_notices();
             Ok(())
         }
     }
@@ -1497,6 +1500,15 @@ impl TranscriptionManager {
         // notices.rs), so this is a plain raise for both sources.
         let notice = self.model_load_notice(model_id, error, NoticeSource::Dictation);
         notices::raise(&self.app_handle, notice);
+    }
+
+    /// The selection is empty (its files were gone at startup), so there is
+    /// nothing to load. Ends when a model next loads.
+    pub fn raise_no_model_selected(&self) {
+        notices::raise(
+            &self.app_handle,
+            Notice::new(NoticeCode::NoModelSelected, NoticeSource::Dictation),
+        );
     }
 
     pub fn get_current_model(&self) -> Option<String> {
