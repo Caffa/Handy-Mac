@@ -688,6 +688,8 @@
     },
     "noInputDeviceTitle": "未找到麦克风",
     "noInputDevice": "未检测到音频输入设备。请连接麦克风或耳机后重试。",
+    "microphoneSilentTitle": "麦克风无声",
+    "microphoneSilent": "麦克风只传来了静音。请检查它是否被静音，或在设置中选择其他麦克风。",
     "modelLoadFailed": "Handy 无法加载此模型。请重试或选择其他模型。",
     "pasteFailedTitle": "粘贴文本失败",
     "pasteFailed": "无法将文本粘贴到当前活动的应用程序中。",

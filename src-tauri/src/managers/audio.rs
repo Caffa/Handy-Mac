@@ -1808,6 +1808,20 @@ impl AudioRecordingManager {
                             // acquisitions.
                             crate::utils::cancel_current_operation(&app_handle);
 
+                            // Say so: a microphone that sent only digital
+                            // silence (muted, or the wrong default device)
+                            // gets a notice, so it doesn't look like the
+                            // model missed the speech (upstream 70f490ec). A
+                            // later dictation that pastes clears it again
+                            // (Dictation-source success-clear).
+                            crate::notices::raise(
+                                &app_handle,
+                                crate::notices::Notice::new(
+                                    NoticeCode::MicrophoneSilent,
+                                    crate::notices::NoticeSource::Dictation,
+                                ),
+                            );
+
                             // THEN count the dead recording with the watchdog
                             // (may cycle per the existing gates: threshold,
                             // bypass, cooldown, cycling guard). max_level is

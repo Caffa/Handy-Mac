@@ -729,6 +729,20 @@ impl super::ShortcutAction for TranscribeAction {
                             if processed.final_text.is_empty() {
                                 // Transcription returned empty text - may indicate dead mic
                                 warn!("Transcription returned empty text - checking if USB watchdog should cycle");
+                                // Fork adaptation of upstream 70f490ec: an
+                                // empty take raises MicrophoneSilent. The
+                                // blank-rescue in process_transcription_output
+                                // already ran, so reaching here means the RAW
+                                // dictation was empty — a rescued blank
+                                // post-process reply pastes the original and
+                                // never lands on this path.
+                                crate::notices::raise(
+                                    &ah,
+                                    Notice::new(
+                                        NoticeCode::MicrophoneSilent,
+                                        NoticeSource::Dictation,
+                                    ),
+                                );
                                 let duration_secs = raw_sample_count as f32 / 16000.0;
                                 if rm.usb_watchdog.on_silent_transcription(duration_secs) {
                                     if let Err(e) = rm.restart_microphone_if_needed() {
