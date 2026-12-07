@@ -231,6 +231,10 @@ Handy supports command-line parameters on all platforms for integration with scr
 - Remote control flags work via `tauri_plugin_single_instance`: second instance sends args, then exits
 - `send_transcription_input()` in `signal_handle.rs` is shared between signal handlers and CLI
 
+## Window and tray behavior
+
+`tray_enabled` (`tray.rs`) = the `show_tray_icon` setting AND `--no-tray` not passed. `starts_hidden`: `--start-hidden` always wins; otherwise `settings.start_hidden` applies only when the app has somewhere to live — the tray, or the macOS Dock (so it applies on macOS even with the tray off, but not on Windows/Linux where a tray-less close quits). With `--no-tray` while the setting is on, the tray stays hidden for the whole run. Closing the main window (`CloseRequested` in `lib.rs`): with the tray enabled the window hides and macOS demotes the app to an Accessory (Dock icon gone, tray remains); with the tray off the app lives in the Dock on macOS, and on Windows/Linux closing quits. Cold-start `--toggle-transcription`/`--toggle-post-process` dispatch at the end of `setup()` (no single-instance relay exists yet) and soft-bail when mic/accessibility permissions are incomplete — log and skip, never crash or open an empty session.
+
 ## Debug Mode
 
 Access debug features: `Cmd+Shift+D` (macOS) or `Ctrl+Shift+D` (Windows/Linux)
