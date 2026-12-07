@@ -493,14 +493,15 @@ pub fn set_overlay_caption_content_height(app: AppHandle, height: f64) -> Result
         let actual_width = OVERLAY_WINDOW_WIDTH_BASE * overlay_scale;
 
         let x = monitor_x + (monitor_width - actual_width) / 2.0;
-        let y = match settings.overlay_position {
-            OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
-            OverlayPosition::Bottom | OverlayPosition::None => {
-                let pill_height = OVERLAY_PILL_HEIGHT * overlay_scale;
-                let pill_margin = 4.0 * overlay_scale;
-                monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET - pill_height - pill_margin
-            }
-        };
+        // Single source of truth for the y formula (see overlay_window_y):
+        // this command must position the pill exactly where
+        // `position_overlay_on_monitor` does.
+        let y = overlay_window_y(
+            &settings.overlay_position,
+            monitor_y,
+            monitor_height,
+            overlay_scale,
+        );
 
         let apply_resize = {
             let window = overlay_window.clone();
@@ -882,6 +883,36 @@ fn overlay_window_height_for_state(
     let requested = caption_content_height.unwrap_or(base);
     let cap = (monitor_height - OVERLAY_TOP_OFFSET).max(base);
     base.max(requested.min(cap))
+}
+
+/// Overlay window top-edge y (logical points) as a pure function of the
+/// position setting and monitor geometry.
+///
+/// `position_overlay_on_monitor` and `set_overlay_caption_content_height`
+/// must agree on this formula — they previously duplicated it inline, and
+/// drift between the two would jump the pill mid-recording — so both call
+/// this single source of truth.
+///
+/// - `Top`: pinned under the menu bar area (`OVERLAY_TOP_OFFSET`). The pill
+///   renders at the window's top edge, so y is independent of the window
+///   height (extra height extends downward, off the pill).
+/// - `Bottom`/`None`: the pill is anchored near the monitor's bottom edge —
+///   the window top sits `OVERLAY_BOTTOM_OFFSET + pill + margin` above it,
+///   leaving the (taller) window's lower part to spill off-screen.
+fn overlay_window_y(
+    position: &OverlayPosition,
+    monitor_y: f64,
+    monitor_height: f64,
+    overlay_scale: f64,
+) -> f64 {
+    match position {
+        OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
+        OverlayPosition::Bottom | OverlayPosition::None => {
+            let pill_height = OVERLAY_PILL_HEIGHT * overlay_scale;
+            let pill_margin = 4.0 * overlay_scale;
+            monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET - pill_height - pill_margin
+        }
+    }
 }
 
 /// Returns the session-valid live-caption content height override, if any.
@@ -1334,16 +1365,15 @@ fn position_overlay_on_monitor(
     // height ~50px. The window may be taller (for live captions, router mode, etc),
     // with extra space below the pillbox.
     // We position the window so the pillbox stays at a fixed screen position
-    // regardless of window height.
+    // regardless of window height. The formula lives in the pure
+    // `overlay_window_y`, shared with `set_overlay_caption_content_height`.
     let settings = settings::get_settings_safe(app_handle);
-    let y = match settings.overlay_position {
-        OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
-        OverlayPosition::Bottom | OverlayPosition::None => {
-            let pill_height = OVERLAY_PILL_HEIGHT * overlay_scale;
-            let pill_margin = 4.0 * overlay_scale;
-            monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET - pill_height - pill_margin
-        }
-    };
+    let y = overlay_window_y(
+        &settings.overlay_position,
+        monitor_y,
+        monitor_height,
+        overlay_scale,
+    );
 
     // On macOS, combine set_position + set_size in a SINGLE run_on_main_thread
     // closure to prevent position jumps caused by async interleaving of separate
@@ -2338,5 +2368,58 @@ mod tests {
         CAPTION_CONTENT_HEIGHT.store(0, Ordering::SeqCst);
         CAPTION_HEIGHT_SESSION.store(OVERLAY_SESSION.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
         assert_eq!(read_caption_content_height(), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests 20–22: overlay_window_y — the pure y formula shared by
+    // position_overlay_on_monitor and set_overlay_caption_content_height
+    // (previously duplicated inline at both sites).
+    // Pure geometry: no global state, no TEST_LOCK needed.
+    // -----------------------------------------------------------------------
+
+    /// Test 20: Top pins the window at the monitor top + OVERLAY_TOP_OFFSET,
+    /// independent of monitor height and overlay scale (the pill renders at
+    /// the window's top edge, so extra height must not move it).
+    #[test]
+    fn overlay_window_y_top_pins_to_monitor_top() {
+        assert_eq!(
+            overlay_window_y(&OverlayPosition::Top, 100.0, 900.0, 1.0),
+            100.0 + OVERLAY_TOP_OFFSET,
+            "Top: legacy value (monitor_y + OVERLAY_TOP_OFFSET)"
+        );
+        assert_eq!(
+            overlay_window_y(&OverlayPosition::Top, 100.0, 2000.0, 2.0),
+            100.0 + OVERLAY_TOP_OFFSET,
+            "Top: monitor height and scale must not influence y"
+        );
+    }
+
+    /// Test 21: Bottom equals the legacy inline formula at both scales —
+    /// the extraction is byte-preserved.
+    #[test]
+    fn overlay_window_y_bottom_matches_legacy_formula() {
+        for scale in [1.0, 2.0] {
+            let expected = 100.0 + 900.0
+                - OVERLAY_BOTTOM_OFFSET
+                - OVERLAY_PILL_HEIGHT * scale
+                - 4.0 * scale;
+            assert_eq!(
+                overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, scale),
+                expected,
+                "Bottom: legacy formula (scale {})",
+                scale
+            );
+        }
+    }
+
+    /// Test 22: None behaves exactly like Bottom (the overlay setting
+    /// "none" renders like Bottom where it renders at all).
+    #[test]
+    fn overlay_window_y_none_equals_bottom() {
+        assert_eq!(
+            overlay_window_y(&OverlayPosition::None, 100.0, 900.0, 1.0),
+            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 1.0),
+            "None ≡ Bottom"
+        );
     }
 }
