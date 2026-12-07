@@ -1350,6 +1350,38 @@ pub fn run(cli_args: CliArgs) {
                 show_main_window(&app_handle);
             }
 
+            // Handy wasn't running, so no single-instance callback handles
+            // this flag; do it here (upstream ca2334c9, #2554). Must stay at
+            // the end of setup(): recording starts immediately and needs the
+            // managers, tray and overlay. Soft-bail on incomplete
+            // permissions — log and skip, so a cold start can't crash or
+            // produce a spurious empty session; the onboarding flow asks for
+            // them next time the window is used. --cancel stays a cold-start
+            // no-op (nothing can be running yet).
+            if cli_args.toggle_transcription || cli_args.toggle_post_process {
+                let permissions_ready = !should_force_show_permissions_window(&app_handle)
+                    && tauri::async_runtime::block_on(async {
+                        tauri_plugin_macos_permissions::check_microphone_permission().await
+                            && tauri_plugin_macos_permissions::check_accessibility_permission()
+                                .await
+                    });
+                if permissions_ready {
+                    if cli_args.toggle_transcription {
+                        signal_handle::send_transcription_input(&app_handle, "transcribe", "CLI");
+                    } else {
+                        signal_handle::send_transcription_input(
+                            &app_handle,
+                            "transcribe_with_post_process",
+                            "CLI",
+                        );
+                    }
+                } else {
+                    log::warn!(
+                        "Cold-start toggle flag skipped: permissions incomplete (mic or accessibility not granted)"
+                    );
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| match event {
