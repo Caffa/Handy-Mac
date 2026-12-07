@@ -1942,8 +1942,7 @@ mod tests {
             .expect("apply history migrations ");
         // Production adds source_name after the migrations (no version bump),
         // so the fixture does too.
-        HistoryManager::ensure_source_name_column(&conn)
-            .expect("add the source_name column ");
+        HistoryManager::ensure_source_name_column(&conn).expect("add the source_name column ");
         conn
     }
 

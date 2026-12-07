@@ -401,10 +401,12 @@ impl TranscriptionJobManager {
                     // A fresh mark per chunk: a dictation's cancel stops only
                     // the chunk it caught, which is then tried again.
                     let mark = tm.lock().engine_supervisor().cancel_mark();
-                    match tm
-                        .lock()
-                        .run_batch(mark, chunk.clone(), &setup.run_options, &setup.active_model)
-                    {
+                    match tm.lock().run_batch(
+                        mark,
+                        chunk.clone(),
+                        &setup.run_options,
+                        &setup.active_model,
+                    ) {
                         Ok(transcript) => break transcript,
                         Err(EngineError::Cancelled) if attempts < MAX_CHUNK_ATTEMPTS => {
                             warn!("A background chunk was cancelled; trying it again");

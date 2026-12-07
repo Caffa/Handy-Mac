@@ -323,8 +323,7 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
         .unwrap_or_else(|| strings.model.clone());
 
     let model_submenu = {
-        let submenu = match Submenu::with_id(app, "model_submenu", &submenu_label, !models_locked)
-        {
+        let submenu = match Submenu::with_id(app, "model_submenu", &submenu_label, !models_locked) {
             Ok(s) => s,
             Err(e) => {
                 error!("Failed to create model submenu: {}", e);
