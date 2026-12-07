@@ -5,6 +5,15 @@
 //! focused element's AXRole and pastes once (and only once) the moment an
 //! editable field becomes focused. If AX is unavailable, the focused app cannot
 //! be determined, or the user manually pastes, the watcher disarms.
+//!
+//! App identity (arm time and fire time) is resolved AX-first: the app holding
+//! key focus is read from the system-wide `AXFocusedApplication` attribute,
+//! which sees non-activating launcher panels (Alfred, Raycast, Spotlight) that
+//! `NSWorkspace::frontmostApplication` never reports because they are
+//! LSUIElement apps. The saved frontmost app (recorded at overlay show time)
+//! and a live NSWorkspace read remain as fallbacks. When a launcher holds key
+//! focus, fields it cannot prove editable still fire after
+//! `LAUNCHER_FIRE_GRACE_MS` — the launcher's whole purpose is its text field.
 
 #[cfg(target_os = "macos")]
 use crate::ax_focus::FocusChainEnd;
@@ -23,12 +32,19 @@ const POLL_MS: u64 = 250;
 #[cfg(target_os = "macos")]
 const PENDING_PASTE_TIMEOUT_SECS: u64 = 300;
 #[cfg(target_os = "macos")]
+/// How long after arming a launcher-held (Unknown/NotEditable) field keeps
+/// waiting for a readable AX chain before the watcher fires anyway. Long
+/// enough that a launcher popup that *will* expose its field does so; short
+/// enough that the paste lands promptly inside the launcher.
+const LAUNCHER_FIRE_GRACE_MS: u64 = 1500;
+#[cfg(target_os = "macos")]
 const EDITABLE_ROLES: [&str; 4] = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"];
 
 /// Bundle IDs of apps whose main window is inherently a text box (launcher
 /// windows, Spotlight). These apps often don't expose a pasteable AX role, so
-/// we treat them as editable both at arm time and fire time. This set can
-/// become a user-facing setting later.
+/// we treat them as editable both at arm time and at fire time (after a short
+/// grace, via the launcher-key-focus path). This set can become a user-facing
+/// setting later.
 #[cfg(target_os = "macos")]
 const PASTE_ANYWHERE_BUNDLE_IDS: [&str; 4] = [
     "com.runningwithcrayons.Alfred",
@@ -125,9 +141,18 @@ fn decide_arm(enabled: bool, method: &PasteMethod, editability: Editability) -> 
 }
 
 /// Decide what the watcher thread should do on each poll tick.
+///
+/// `focused_is_launcher` / `launcher_grace_elapsed` implement the
+/// launcher-key-focus hatch: launchers (see `PASTE_ANYWHERE_BUNDLE_IDS`) are
+/// non-activating panels whose whole purpose is their text field, but many do
+/// not expose a verifiable AX chain. For `launcher_grace_elapsed` ms after
+/// arming, an unverifiable (Unknown/NotEditable) launcher field counts as
+/// editable; non-launchers must still never fire on an unverifiable field.
 fn decide_tick(
     busy_coordinator: bool,
     frontmost_is_self: bool,
+    focused_is_launcher: bool,
+    launcher_grace_elapsed: bool,
     editability: Editability,
     text_already_present: bool,
     enabled_now: bool,
@@ -145,16 +170,27 @@ fn decide_tick(
     if frontmost_is_self {
         return TickDecision::KeepPending;
     }
+    // Fire on a verified editable field; a text change detected since arming
+    // means the user (or the app) pasted manually — disarm instead.
+    let fire = || {
+        if text_already_present {
+            TickDecision::Disarm
+        } else {
+            TickDecision::Fire
+        }
+    };
     match editability {
-        Editability::Unknown => TickDecision::KeepPending,
-        Editability::Editable => {
-            if text_already_present {
-                TickDecision::Disarm
+        Editability::Editable => fire(),
+        // Launchers are trusted as paste targets only after the grace period:
+        // their field often never exposes a readable role, and the paste goes
+        // to whatever holds key focus inside them.
+        Editability::Unknown | Editability::NotEditable => {
+            if focused_is_launcher && launcher_grace_elapsed {
+                fire()
             } else {
-                TickDecision::Fire
+                TickDecision::KeepPending
             }
         }
-        Editability::NotEditable => TickDecision::KeepPending,
     }
 }
 
@@ -177,6 +213,32 @@ static SLOT: Mutex<Option<PendingSlot>> = Mutex::new(None);
 /// previous value, so the new generation is that value + 1.
 fn arm_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Choose the paste target identity at arm time, AX-first.
+///
+/// `ax` is the system-wide AX focused application `(pid, bundle)`; `saved` is
+/// the frontmost app recorded when the overlay was shown, in
+/// `focus.rs`'s `(bundle_id, pid)` tuple order (mapped back to `(pid, bundle)`
+/// here); `ws_live` is a fresh `NSWorkspace::frontmostApplication` read.
+///
+/// Priority follows who most likely owns the field the user was facing: the AX
+/// focused app (sees non-activating launcher panels), then the saved app, then
+/// the live read. `None` (nothing resolvable) means the caller falls back to
+/// the immediate paste path.
+#[cfg(target_os = "macos")]
+fn select_arm_target(
+    ax: Option<(i32, String)>,
+    saved: Option<(String, i32)>,
+    ws_live: Option<(i32, String)>,
+) -> Option<(i32, String)> {
+    if ax.is_some() {
+        return ax;
+    }
+    if let Some((bundle_id, pid)) = saved {
+        return Some((pid, bundle_id));
+    }
+    ws_live
 }
 
 /// Check whether the global generation still matches the supplied one.
@@ -224,13 +286,37 @@ pub fn maybe_arm(app_handle: &AppHandle, text: &str) -> bool {
         // Probe non-destructively: peek the saved frontmost app so the normal
         // PasteNow paths (Editable/Unknown) still leave it intact for the
         // desktop-like check and restore_frontmost_app in clipboard::paste().
+        // Identity is resolved AX-first: launchers hold key focus without ever
+        // being NSWorkspace-frontmost, so the AX focused application is read
+        // before the saved/live NSWorkspace fallbacks. All three reads run so
+        // `select_arm_target` sees the full ladder; only the winner is used.
+        let ax_identity = ax_focused_app_info();
+        let saved_identity = crate::focus::peek_saved_frontmost_app(app_handle);
+        let ws_identity = frontmost_app_info();
+
         let (target_pid, target_bundle) =
-            if let Some((bundle_id, pid)) = crate::focus::peek_saved_frontmost_app(app_handle) {
-                (Some(pid), bundle_id)
-            } else if let Some((pid, bundle_id)) = frontmost_app_info() {
-                (Some(pid), bundle_id)
-            } else {
-                (None::<i32>, String::new())
+            match select_arm_target(ax_identity.clone(), saved_identity.clone(), ws_identity) {
+                Some((pid, bundle)) => {
+                    // Priority order: log the highest-priority source that resolved.
+                    if ax_identity.is_some() {
+                        debug!(
+                            "Arm identity from AX focused application: pid={} bundle={}",
+                            pid, bundle
+                        );
+                    } else if saved_identity.is_some() {
+                        debug!(
+                            "Arm identity from saved frontmost app: pid={} bundle={}",
+                            pid, bundle
+                        );
+                    } else {
+                        debug!(
+                            "Arm identity from live NSWorkspace frontmost app: pid={} bundle={}",
+                            pid, bundle
+                        );
+                    }
+                    (Some(pid), bundle)
+                }
+                None => (None::<i32>, String::new()),
             };
 
         let Some(target_pid) = target_pid else {
@@ -333,6 +419,62 @@ fn frontmost_app_info() -> Option<(i32, String)> {
     })
 }
 
+/// Resolve the app identity holding key focus via the system-wide AX focused
+/// application, as `(pid, bundle_id)`.
+///
+/// Alfred/Raycast/Spotlight are LSUIElement apps: their popups take key focus
+/// without activating the app, so `frontmost_app_info` never reports them.
+/// This is the window-server-level signal that does.
+///
+/// The bundle id is resolved the same way `focus.rs::activate_app_by_pid`
+/// finds its target: a lookup in NSWorkspace's runningApplications by pid.
+/// A pid whose bundle cannot be resolved still yields `Some` — the pid alone
+/// enables the AX chain probe; `"<unknown>"` is simply never whitelisted.
+/// Missing AX identity (no focused app readable) is `None`.
+#[cfg(target_os = "macos")]
+pub(crate) fn ax_focused_app_info() -> Option<(i32, String)> {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+
+    let pid = crate::ax_focus::read_focused_application_pid()?;
+
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let bundle = workspace
+            .runningApplications()
+            .iter()
+            .find(|app| app.processIdentifier() == pid)
+            .and_then(|app| app.bundleIdentifier())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        Some((pid, bundle))
+    })
+}
+
+/// True when the app holding key focus (AX level) is a paste-anywhere
+/// launcher. Cross-platform: non-macOS never has launcher key focus.
+pub(crate) fn launcher_holds_key_focus() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ax_focused_app_info().is_some_and(|(_, bundle)| is_paste_anywhere_bundle(&bundle))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Pure arm-time editability rule: a whitelisted launcher bundle is trusted as
+/// an editable paste target regardless of the probe (its whole purpose is its
+/// text field); any other app defers to the probed result.
+#[cfg(target_os = "macos")]
+fn arm_editability(target_bundle: &str, probed: Editability) -> Editability {
+    if is_paste_anywhere_bundle(target_bundle) {
+        return Editability::Editable;
+    }
+    probed
+}
+
 /// Probe the focused element's editability off the calling thread.
 ///
 /// A timeout (or any AX failure) is treated as Unknown so the caller falls back
@@ -341,8 +483,9 @@ fn frontmost_app_info() -> Option<(i32, String)> {
 fn probe_editability(target_pid: i32, target_bundle: &str) -> Editability {
     use std::sync::mpsc;
 
+    // Launchers are trusted without an AX probe: no probe thread, no wait.
     if is_paste_anywhere_bundle(target_bundle) {
-        return Editability::Editable;
+        return arm_editability(target_bundle, Editability::Unknown);
     }
 
     let (tx, rx) = mpsc::channel();
@@ -365,7 +508,7 @@ fn probe_editability(target_pid: i32, target_bundle: &str) -> Editability {
         return Editability::Unknown;
     }
 
-    match rx.recv_timeout(Duration::from_millis(300)) {
+    let probed = match rx.recv_timeout(Duration::from_millis(300)) {
         Ok(editability) => editability,
         Err(_) => {
             warn!(
@@ -374,7 +517,9 @@ fn probe_editability(target_pid: i32, target_bundle: &str) -> Editability {
             );
             Editability::Unknown
         }
-    }
+    };
+
+    arm_editability(target_bundle, probed)
 }
 
 /// Watcher thread entry point. Polls the focused element until the pending text
@@ -427,7 +572,10 @@ fn watch(app_handle: AppHandle, gen: u64) {
             })
             .unwrap_or(false);
 
-        let Some((target_pid, target_bundle)) = frontmost_app_info() else {
+        // Fire-time identity is AX-first too: the focused app may be a
+        // non-activating launcher panel that NSWorkspace never reports.
+        let Some((target_pid, target_bundle)) = ax_focused_app_info().or_else(frontmost_app_info)
+        else {
             std::thread::sleep(Duration::from_millis(POLL_MS));
             continue;
         };
@@ -443,12 +591,14 @@ fn watch(app_handle: AppHandle, gen: u64) {
             .as_ref()
             .map(|i| i.chain_end)
             .unwrap_or(FocusChainEnd::NoDeeperFocus);
-        let editability = if is_paste_anywhere_bundle(&target_bundle) {
-            Editability::Editable
-        } else {
-            resolve_editability(&role_chain, chain_end)
-        };
+        // No whitelist override here: the raw chain result feeds decide_tick,
+        // which applies the launcher-grace rule.
+        let editability = resolve_editability(&role_chain, chain_end);
         let value = info.as_ref().and_then(|i| i.value.as_deref());
+
+        let focused_is_launcher = is_paste_anywhere_bundle(&target_bundle);
+        let launcher_grace_elapsed =
+            armed_at.elapsed() >= Duration::from_millis(LAUNCHER_FIRE_GRACE_MS);
 
         // Read the pending text under the slot lock. If the slot is gone or the
         // generation has moved on, this watcher is done.
@@ -466,16 +616,32 @@ fn watch(app_handle: AppHandle, gen: u64) {
                     && v.contains(pending_text.trim_end()))
         });
 
-        if editability == Editability::NotEditable {
-            debug!(
-                "Delayed paste tick: frontmost bundle={} role_chain={:?} chain_end={:?} — not editable, keeping pending",
-                target_bundle, role_chain, chain_end
-            );
-        }
+        // Full tick facts on every poll so a stuck (never-firing) watcher is
+        // diagnoseable from the debug log alone — previously this only logged
+        // on the NotEditable branch, the one state Alfred's empty chain
+        // never reached.
+        debug!(
+            "Delayed paste tick: bundle={} launcher={} grace_elapsed={} editability={:?} text_already_present={} role_chain={:?} chain_end={:?}",
+            target_bundle,
+            focused_is_launcher,
+            launcher_grace_elapsed,
+            editability,
+            text_already_present,
+            role_chain,
+            chain_end
+        );
+
+        // Mirror of decide_tick's grace branch, so the Fire log can say which
+        // path authorized the paste.
+        let fired_via_grace = !matches!(editability, Editability::Editable)
+            && focused_is_launcher
+            && launcher_grace_elapsed;
 
         match decide_tick(
             busy,
             frontmost_is_self,
+            focused_is_launcher,
+            launcher_grace_elapsed,
             editability,
             text_already_present,
             settings.delayed_paste_enabled,
@@ -488,7 +654,14 @@ fn watch(app_handle: AppHandle, gen: u64) {
                     return;
                 }
 
-                info!("Focused element is editable — dispatching delayed paste to main thread");
+                if fired_via_grace {
+                    info!(
+                        "Launcher target with unverifiable field — firing after {}ms grace",
+                        LAUNCHER_FIRE_GRACE_MS
+                    );
+                } else {
+                    info!("Focused element is editable — dispatching delayed paste to main thread");
+                }
 
                 // Enigo's macOS path calls TIS/TSM APIs that dispatch-assert the
                 // main queue on modern macOS. The normal immediate paste() path
@@ -669,6 +842,10 @@ mod tests {
         assert!(is_paste_anywhere_bundle("com.runningwithcrayons.Alfred"));
         assert!(is_paste_anywhere_bundle("com.raycast.macos"));
         assert!(!is_paste_anywhere_bundle("com.apple.Safari"));
+        // Tripwire: Finder must NEVER be whitelisted. The desktop-like
+        // clipboard-only fallback (Bug #14) depends on AX proving a launcher
+        // holds key focus, and Finder itself is not a paste-anywhere bundle.
+        assert!(!is_paste_anywhere_bundle("com.apple.finder"));
     }
 
     #[test]
@@ -711,48 +888,285 @@ mod tests {
     fn decide_tick_matrix() {
         // Basic editable fire.
         assert_eq!(
-            decide_tick(false, false, Editability::Editable, false, true, true),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::Editable,
+                false,
+                true,
+                true
+            ),
             TickDecision::Fire
         );
 
         // Manual paste disarms.
         assert_eq!(
-            decide_tick(false, false, Editability::Editable, true, true, true),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::Editable,
+                true,
+                true,
+                true
+            ),
             TickDecision::Disarm
         );
 
         // Busy coordinator keeps pending until the async Idle transition.
         assert_eq!(
-            decide_tick(true, false, Editability::Editable, false, true, true),
+            decide_tick(
+                true,
+                false,
+                false,
+                false,
+                Editability::Editable,
+                false,
+                true,
+                true
+            ),
             TickDecision::KeepPending
         );
 
         // Self frontmost keeps pending.
         assert_eq!(
-            decide_tick(false, true, Editability::NotEditable, false, true, true),
+            decide_tick(
+                false,
+                true,
+                false,
+                false,
+                Editability::NotEditable,
+                false,
+                true,
+                true
+            ),
             TickDecision::KeepPending
         );
 
         // Unknown keeps pending.
         assert_eq!(
-            decide_tick(false, false, Editability::Unknown, false, true, true),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::Unknown,
+                false,
+                true,
+                true
+            ),
             TickDecision::KeepPending
         );
 
         // Disabled or non-pasteable method disarms.
         assert_eq!(
-            decide_tick(false, false, Editability::NotEditable, false, false, true),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::NotEditable,
+                false,
+                false,
+                true
+            ),
             TickDecision::Disarm
         );
         assert_eq!(
-            decide_tick(false, false, Editability::NotEditable, false, true, false),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::NotEditable,
+                false,
+                true,
+                false
+            ),
             TickDecision::Disarm
         );
 
         // Not editable keeps pending.
         assert_eq!(
-            decide_tick(false, false, Editability::NotEditable, false, true, true),
+            decide_tick(
+                false,
+                false,
+                false,
+                false,
+                Editability::NotEditable,
+                false,
+                true,
+                true
+            ),
             TickDecision::KeepPending
+        );
+    }
+
+    #[test]
+    fn launcher_grace_unknown_fires_after_grace() {
+        // Launcher holds key focus, grace elapsed, unverifiable field → fire.
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                true,
+                true,
+                Editability::Unknown,
+                false,
+                true,
+                true
+            ),
+            TickDecision::Fire
+        );
+        // Same, but the grace has not elapsed yet → keep waiting for a
+        // readable chain.
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                true,
+                false,
+                Editability::Unknown,
+                false,
+                true,
+                true
+            ),
+            TickDecision::KeepPending
+        );
+    }
+
+    #[test]
+    fn launcher_grace_respects_manual_paste() {
+        // The grace hatch must not bypass manual-paste detection: if the
+        // text is already in the (unverifiable) field, disarm instead of
+        // double-pasting.
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                true,
+                true,
+                Editability::NotEditable,
+                true,
+                true,
+                true
+            ),
+            TickDecision::Disarm
+        );
+    }
+
+    #[test]
+    fn unknown_non_launcher_keeps_pending_even_after_grace() {
+        // The grace hatch is launcher-only: a non-launcher app with an
+        // unverifiable field never fires, grace or not.
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                false,
+                true,
+                Editability::Unknown,
+                false,
+                true,
+                true
+            ),
+            TickDecision::KeepPending
+        );
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                false,
+                true,
+                Editability::NotEditable,
+                false,
+                true,
+                true
+            ),
+            TickDecision::KeepPending
+        );
+    }
+
+    #[test]
+    fn editable_launcher_fires_without_grace() {
+        // A verified editable launcher field does not wait for the grace at
+        // all — the normal editable rule applies.
+        assert_eq!(
+            decide_tick(
+                false,
+                false,
+                true,
+                false,
+                Editability::Editable,
+                false,
+                true,
+                true
+            ),
+            TickDecision::Fire
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn select_arm_target_prefers_ax_identity() {
+        // AX identity wins over the saved and live NSWorkspace reads.
+        assert_eq!(
+            select_arm_target(
+                Some((100, "com.runningwithcrayons.Alfred".to_string())),
+                Some(("com.apple.TextEdit".to_string(), 200)),
+                Some((300, "com.apple.Safari".to_string()))
+            ),
+            Some((100, "com.runningwithcrayons.Alfred".to_string()))
+        );
+
+        // With the AX-resolved launcher identity, the whitelist is reachable
+        // at arm time: the bundle probes as a paste-anywhere target and
+        // decide_arm pastes immediately instead of arming a dead watcher.
+        assert!(is_paste_anywhere_bundle("com.runningwithcrayons.Alfred"));
+        assert_eq!(
+            decide_arm(true, &PasteMethod::CtrlV, Editability::Editable),
+            ArmDecision::PasteNow
+        );
+
+        // ax=None → saved app wins, remapped from (bundle, pid) to (pid, bundle).
+        assert_eq!(
+            select_arm_target(
+                None,
+                Some(("com.apple.TextEdit".to_string(), 200)),
+                Some((300, "com.apple.Safari".to_string()))
+            ),
+            Some((200, "com.apple.TextEdit".to_string()))
+        );
+
+        // ax and saved both None → live NSWorkspace read.
+        assert_eq!(
+            select_arm_target(None, None, Some((300, "com.apple.Safari".to_string()))),
+            Some((300, "com.apple.Safari".to_string()))
+        );
+
+        // Nothing resolvable → no arm target.
+        assert_eq!(select_arm_target(None, None, None), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn arm_editability_trusts_whitelisted_launcher() {
+        // Launchers are trusted editable targets at arm time regardless of
+        // the probe; other apps defer to the probe result.
+        assert_eq!(
+            arm_editability("com.runningwithcrayons.Alfred", Editability::Unknown),
+            Editability::Editable
+        );
+        assert_eq!(
+            arm_editability("com.apple.Safari", Editability::Unknown),
+            Editability::Unknown
+        );
+        assert_eq!(
+            arm_editability("com.apple.Safari", Editability::NotEditable),
+            Editability::NotEditable
         );
     }
 

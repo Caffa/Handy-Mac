@@ -41,6 +41,12 @@ pub const K_CFSTRING_ENCODING_UTF8: u32 = 0x08000100;
 /// keep-on-clipboard) instead of parking the caller forever.
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 1.0;
 
+/// Messaging timeout for the system-wide focused-application read. This read
+/// runs on the main thread at paste-arm time, so it must fast-fail to the
+/// saved-app fallback instead of wedging transcription finalize — hence it is
+/// intentionally much shorter than `AX_MESSAGING_TIMEOUT_SECS`.
+const FOCUSED_APP_TIMEOUT_SECS: f32 = 0.35;
+
 /// Maximum number of descents below the app-level focused element while
 /// following AXFocusedUIElement links (chain length ≤ 6 including the
 /// app-level element). Browsers and Electron apps nest the real text field
@@ -100,6 +106,18 @@ pub fn ax_role_attribute() -> CFStringRef {
     }
 }
 
+/// Create a CFString for the `AXFocusedApplication` accessibility attribute.
+/// Caller must release the returned CFStringRef with CFRelease.
+pub fn ax_focused_application_attribute() -> CFStringRef {
+    unsafe {
+        CFStringCreateWithCString(
+            std::ptr::null::<std::ffi::c_void>() as CFTypeRef,
+            c"AXFocusedApplication".as_ptr(),
+            K_CFSTRING_ENCODING_UTF8,
+        )
+    }
+}
+
 /// Create a CFString for the `AXValue` accessibility attribute.
 /// Caller must release the returned CFStringRef with CFRelease.
 pub fn ax_value_attribute() -> CFStringRef {
@@ -116,6 +134,13 @@ pub fn ax_value_attribute() -> CFStringRef {
 #[link(kind = "framework", name = "ApplicationServices")]
 extern "C" {
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    /// System-wide AX element: attribute reads on it (notably
+    /// AXFocusedApplication) report the app holding key focus, including
+    /// non-activating panels (Alfred, Spotlight, Raycast) that
+    /// NSWorkspace::frontmostApplication never reports (LSUIElement apps).
+    pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    /// Target pid of an AX element's owning process.
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     // Bounds the round-trip time of AX messages sent to `element`'s
     // process (seconds, f32 per HIServices). Without this,
     // AXUIElementCopyAttributeValue against a hung target app blocks the
@@ -301,6 +326,70 @@ pub fn read_focused_element(pid: i32, include_value: bool) -> Option<FocusedElem
             chain_end,
             value,
         })
+    })
+}
+
+/// Read the pid of the app that currently holds key focus via the system-wide
+/// AXFocusedApplication attribute.
+///
+/// This is the window-server-level identity of "who receives keystrokes right
+/// now". It sees non-activating launcher panels (Alfred, Raycast, Spotlight)
+/// that `NSWorkspace::frontmostApplication` never reports because they are
+/// LSUIElement/UIElement apps.
+///
+/// The messaging timeout is a short `FOCUSED_APP_TIMEOUT_SECS` on both the
+/// system-wide element and the returned app element: callers use this at arm
+/// time on the main thread and must degrade fast to a fallback instead of
+/// parking transcription finalize behind a hung target process.
+///
+/// Create-rule discipline: every created object (system-wide element,
+/// focused-app element, attribute CFString) is released exactly once on every
+/// exit path.
+pub fn read_focused_application_pid() -> Option<i32> {
+    use objc2::rc::autoreleasepool;
+
+    autoreleasepool(|_| unsafe {
+        let system_wide: AXUIElementRef = AXUIElementCreateSystemWide();
+        if system_wide.is_null() {
+            return None;
+        }
+        let _ = AXUIElementSetMessagingTimeout(system_wide, FOCUSED_APP_TIMEOUT_SECS);
+
+        let focused_app_attr = ax_focused_application_attribute();
+
+        let mut focused_app_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let result = AXUIElementCopyAttributeValue(
+            system_wide,
+            focused_app_attr,
+            &mut focused_app_ptr as *mut _,
+        );
+
+        // The attribute CFString is owned by us on every path below.
+        CFRelease(focused_app_attr as CFTypeRef);
+
+        if result != KAX_ERROR_SUCCESS {
+            CFRelease(system_wide as CFTypeRef);
+            return None;
+        }
+
+        if focused_app_ptr.is_null() {
+            CFRelease(system_wide as CFTypeRef);
+            return None;
+        }
+
+        let focused_app: AXUIElementRef = focused_app_ptr as AXUIElementRef;
+        let _ = AXUIElementSetMessagingTimeout(focused_app, FOCUSED_APP_TIMEOUT_SECS);
+
+        let mut pid: i32 = 0;
+        let pid_result = AXUIElementGetPid(focused_app, &mut pid);
+
+        CFRelease(focused_app as CFTypeRef);
+        CFRelease(system_wide as CFTypeRef);
+
+        if pid_result != KAX_ERROR_SUCCESS {
+            return None;
+        }
+        Some(pid)
     })
 }
 

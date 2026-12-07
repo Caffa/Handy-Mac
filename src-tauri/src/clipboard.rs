@@ -1125,11 +1125,20 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    // Single AX evaluation per paste, reused for the Finder guard and the
+    // restore skip below. A launcher (Alfred/Raycast/Spotlight) holds key
+    // focus in a non-activating panel invisible to NSWorkspace: restoring the
+    // saved app would activate the app *underneath* the popup and Cmd+V would
+    // leave the launcher field.
+    let launcher_is_key = crate::pending_paste::launcher_holds_key_focus();
+
     // Check if the previously frontmost app is a desktop/file manager (e.g., Finder).
     // On macOS, Finder interprets Cmd+V as "paste files" or does nothing with text.
     // When the user is focused on Finder/Desktop, we fall back to clipboard-only
     // mode and show a toast notification instead of attempting a paste.
-    if crate::focus::is_saved_app_desktop_like(&app_handle) {
+    // Bypassed when a launcher holds key focus: the paste belongs in the
+    // launcher's popup, not on the desktop clipboard.
+    if !launcher_is_key && crate::focus::is_saved_app_desktop_like(&app_handle) {
         info!("Frontmost app is Finder/Desktop — falling back to clipboard-only mode");
         let text_for_clipboard = if settings.append_trailing_space {
             format!("{} ", text)
@@ -1152,7 +1161,13 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     // On macOS, the overlay's orderFrontRegardless can steal focus
     // from the user's target app. Without restoring, Cmd+V goes to
     // Handy instead of the user's text editor/terminal/browser.
-    crate::focus::restore_frontmost_app(&app_handle);
+    // Skipped when a launcher holds key focus: activating the saved app
+    // would dismiss/shuffle focus away from the launcher panel.
+    if launcher_is_key {
+        info!("Launcher holds key focus (AX) — skipping focus restore so Cmd+V stays in the launcher panel");
+    } else {
+        crate::focus::restore_frontmost_app(&app_handle);
+    }
 
     // Append trailing space if setting is enabled
     let text = if settings.append_trailing_space {
