@@ -3,7 +3,7 @@ use crate::settings;
 use crate::settings::{OverlayPosition, OverlayScreenTarget};
 use crate::transcription_coordinator::{emit_app_state, AppState};
 use log::{debug, info};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime};
@@ -65,6 +65,18 @@ static OVERLAY_CURSOR_IN_PANEL: AtomicBool = AtomicBool::new(false);
 /// This keeps the panel fully click-through during non-interactive phases
 /// (router filing, result display) so the transparent window doesn't steal clicks.
 static OVERLAY_FORCE_CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+
+/// Measured live-caption content height, in logical points (webview CSS px),
+/// reported by the frontend while live captions render. 0 = no override.
+/// Only ever applied through [`overlay_window_height_for_state`], which
+/// clamps it to the live-captions base height and the monitor.
+static CAPTION_CONTENT_HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Overlay session the stored [`CAPTION_CONTENT_HEIGHT`] belongs to. A
+/// height measured during a previous recording must never resize the
+/// current one — the frontend clears on deactivate, but this tag is the
+/// belt-and-suspenders guard against a missed clear.
+static CAPTION_HEIGHT_SESSION: AtomicUsize = AtomicUsize::new(0);
 
 // Cached "overlay is enabled" flag, kept in sync with the overlay_position
 // setting. Avoids reading the Tauri store on every audio callback (~24 Hz
@@ -416,6 +428,106 @@ pub fn set_overlay_force_click_through(
     Ok(())
 }
 
+/// Tauri command to record the live caption box's measured content height
+/// and grow the overlay panel to fit it.
+///
+/// The frontend (`useCaptionPanelGrow`) measures the caption box with a
+/// ResizeObserver and reports its height in logical points (webview CSS px,
+/// already scale-aware — see [`overlay_window_height_for_state`]'s units
+/// contract). The height is stored session-tagged (`0` is an explicit
+/// clear/no override) and applied by resizing the panel to the clamped
+/// result, with y recomputed by the SAME formula
+/// `position_overlay_on_monitor` uses so the pill never moves.
+///
+/// Fire-and-forget by design: this is a background resize during active
+/// dictation, so set_position + set_size are applied in one main-thread
+/// closure with no blocking wait on completion.
+#[tauri::command]
+#[specta::specta]
+pub fn set_overlay_caption_content_height(app: AppHandle, height: f64) -> Result<(), String> {
+    let height = height.round().max(0.0);
+
+    // Persist: session-tagged. 0.0 is an explicit clear/no override.
+    if height > 0.0 {
+        let session = current_overlay_session();
+        CAPTION_CONTENT_HEIGHT.store(height as u32, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(session as usize, Ordering::SeqCst);
+        info!(
+            "set_overlay_caption_content_height: stored {} for session {}",
+            height, session
+        );
+    } else {
+        CAPTION_CONTENT_HEIGHT.store(0, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(0, Ordering::SeqCst);
+        debug!("set_overlay_caption_content_height: cleared override");
+    }
+
+    // Apply: fused recompute of y + set_position + set_size. The x/y math
+    // mirrors `position_overlay_on_monitor` exactly (the two must stay in
+    // sync — see the comment there); y is independent of window height
+    // because the pill is anchored to the window's top edge.
+    if let Some(overlay_window) = app.get_webview_window("recording_overlay") {
+        let Some(monitor) = get_target_overlay_monitor(&app) else {
+            debug!("set_overlay_caption_content_height: no monitor, skipping resize");
+            return Ok(());
+        };
+
+        let scale = monitor.scale_factor();
+        let monitor_x = monitor.position().x as f64 / scale;
+        let monitor_y = monitor.position().y as f64 / scale;
+        let monitor_width = monitor.size().width as f64 / scale;
+        let monitor_height = monitor.size().height as f64 / scale;
+
+        let settings = settings::get_settings_safe(&app);
+        let overlay_scale = settings.overlay_scale;
+
+        // Live captions only render during Recording in a transcribe/post-
+        // process flow, so the router arms of the height fn never apply here.
+        let actual_height = overlay_window_height_for_state(
+            "recording",
+            &OverlayMode::Transcribe,
+            overlay_scale,
+            monitor_height,
+            Some(height),
+        );
+        let actual_width = OVERLAY_WINDOW_WIDTH_BASE * overlay_scale;
+
+        let x = monitor_x + (monitor_width - actual_width) / 2.0;
+        let y = match settings.overlay_position {
+            OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
+            OverlayPosition::Bottom | OverlayPosition::None => {
+                let pill_height = OVERLAY_PILL_HEIGHT * overlay_scale;
+                let pill_margin = 4.0 * overlay_scale;
+                monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET - pill_height - pill_margin
+            }
+        };
+
+        let apply_resize = {
+            let window = overlay_window.clone();
+            move || {
+                let _ = window
+                    .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+                let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                    width: actual_width,
+                    height: actual_height,
+                }));
+            }
+        };
+
+        if std::thread::current().name() == Some("main") {
+            apply_resize();
+        } else {
+            let _ = overlay_window.run_on_main_thread(apply_resize);
+        }
+        debug!(
+            "set_overlay_caption_content_height: applied panel height {}",
+            actual_height
+        );
+    }
+
+    Ok(())
+}
+
 /// Tauri command to toggle whether the overlay panel accepts mouse events.
 ///
 /// When `enabled` is true, the overlay panel accepts mouse events (for interactive
@@ -737,6 +849,56 @@ fn target_monitor_for_screen_target(
 /// transcription text without clipping, with a minimum for the pill.
 fn calculate_overlay_window_height(monitor_height: f64) -> f64 {
     (monitor_height * OVERLAY_MAX_SCREEN_RATIO).max(OVERLAY_WINDOW_MIN_HEIGHT)
+}
+
+/// Height decision for the overlay window, as a pure function of state.
+///
+/// Units contract: `caption_content_height` arrives in logical points
+/// (webview CSS px — what `getBoundingClientRect().height` reports).
+/// `overlay_scale` applies ONLY to the `OVERLAY_LIVE_CAPTIONS_HEIGHT` base
+/// constant, mirroring how every other overlay constant is scaled; the
+/// measured content height is already in final logical points and must not
+/// be scaled again.
+///
+/// - Router confirming/processing keeps the full transcription-preview
+///   height; the caption override is never read for router states (this
+///   mirrors exactly how `position_overlay_on_monitor` distinguishes them).
+/// - Every other state uses the live-captions base height, grown to
+///   `caption_content_height` when the caption box measured taller. The
+///   result never shrinks below the base (the pill must not move), never
+///   exceeds `monitor_height - OVERLAY_TOP_OFFSET` (must stay on screen),
+///   and a `None`/zero override is a no-op.
+fn overlay_window_height_for_state(
+    state: &str,
+    mode: &OverlayMode,
+    overlay_scale: f64,
+    monitor_height: f64,
+    caption_content_height: Option<f64>,
+) -> f64 {
+    if matches!(mode, OverlayMode::Router) && (state == "confirming" || state == "processing") {
+        return calculate_overlay_window_height(monitor_height) * overlay_scale;
+    }
+    let base = OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale;
+    let requested = caption_content_height.unwrap_or(base);
+    let cap = (monitor_height - OVERLAY_TOP_OFFSET).max(base);
+    base.max(requested.min(cap))
+}
+
+/// Returns the session-valid live-caption content height override, if any.
+///
+/// `Some` only when a height was stored (> 0) AND it was stored for the
+/// overlay session that is current right now — a stale height from a
+/// previous recording must not resize this session's overlay.
+fn read_caption_content_height() -> Option<f64> {
+    let height = CAPTION_CONTENT_HEIGHT.load(Ordering::SeqCst);
+    if height == 0 {
+        return None;
+    }
+    let session = CAPTION_HEIGHT_SESSION.load(Ordering::SeqCst) as u64;
+    if session != OVERLAY_SESSION.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(f64::from(height))
 }
 
 fn is_mouse_within_monitor(
@@ -1144,26 +1306,23 @@ fn position_overlay_on_monitor(
 
     // Dynamic window height based on state and mode:
     // - Router confirming/processing: full height for transcription preview
-    // - All other non-router states: always live-captions height (280px)
-    //   This ensures the window never resizes between state transitions AND
-    //   the pill position stays identical whether live captions is on or off.
-    //   The pill is anchored at the top; extra space below is unused when
-    //   live captions is off. This prevents macOS position jumps from async
-    //   set_position/set_size calls during recording → transcribing → processing.
-    let actual_height = match mode {
-        OverlayMode::Router if state == "confirming" || state == "processing" => {
-            calculate_overlay_window_height(monitor_height) * overlay_scale
-        }
-        OverlayMode::Router | OverlayMode::Transcribe | OverlayMode::TranscribeWithPostProcess => {
-            // Always use live-captions height so the window never resizes
-            // and the pill stays at the same screen position regardless of
-            // the live_captions_enabled setting. Live captions renders below
-            // the pill in the extra window space; when off, the space is
-            // simply empty. This extends the "fixed canvas" approach from
-            // FIX_PLAN_VISUALIZER.md to also cover live-captions on/off.
-            OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale
-        }
-    };
+    // - All other non-router states: live-captions height (280px), grown to
+    //   the caption box's measured content height for the current session
+    //   when it measured taller (live captions expand with speech; older
+    //   words stay visible instead of scrolling out). The height decision
+    //   lives in `overlay_window_height_for_state` so the caption resize
+    //   command and this path can never drift. The pill position stays
+    //   identical whether live captions is on or off: it is anchored at the
+    //   top; extra space below is unused when live captions is off. This
+    //   prevents macOS position jumps from async set_position/set_size
+    //   calls during recording → transcribing → processing.
+    let actual_height = overlay_window_height_for_state(
+        state,
+        mode,
+        overlay_scale,
+        monitor_height,
+        read_caption_content_height(),
+    );
 
     let actual_width = OVERLAY_WINDOW_WIDTH_BASE * overlay_scale;
 
@@ -1536,6 +1695,14 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &Vec<f32>) {
 #[cfg(test)]
 fn reset_overlay_session() {
     OVERLAY_SESSION.store(0, Ordering::SeqCst);
+}
+
+/// Test seam: Reset the caption content-height override and its session tag
+/// for test isolation. Production clears it via the command (0 = clear).
+#[cfg(test)]
+fn reset_caption_content_height() {
+    CAPTION_CONTENT_HEIGHT.store(0, Ordering::SeqCst);
+    CAPTION_HEIGHT_SESSION.store(0, Ordering::SeqCst);
 }
 
 /// Test seam: Pure decision function that mirrors the session-guard logic in
@@ -2030,5 +2197,146 @@ mod tests {
             should_hide_with_session(session_at_call, false),
             "After deactivation, hide should succeed with matching session"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests 14–19: Live-caption panel growth — overlay_window_height_for_state
+    // and read_caption_content_height (caption content-height override).
+    //
+    // The overlay window grows with the live caption box's measured content
+    // height (frontend ResizeObserver → set_overlay_caption_content_height),
+    // clamped to the screen; the override never applies to router states and
+    // never survives a session change.
+    // -----------------------------------------------------------------------
+
+    /// Test 14: No override (None) → the live-captions base height, scaled.
+    #[test]
+    fn caption_height_none_falls_back_to_base() {
+        let _guard = TEST_LOCK.lock();
+        reset_caption_content_height();
+
+        assert_eq!(
+            overlay_window_height_for_state("recording", &OverlayMode::Transcribe, 1.0, 1080.0, None),
+            OVERLAY_LIVE_CAPTIONS_HEIGHT,
+            "scale 1: no override → 280 base"
+        );
+        assert_eq!(
+            overlay_window_height_for_state("recording", &OverlayMode::Transcribe, 2.0, 1080.0, None),
+            OVERLAY_LIVE_CAPTIONS_HEIGHT * 2.0,
+            "scale 2: no override → scaled base"
+        );
+    }
+
+    /// Test 15: A modest override grows the window to exactly the content
+    /// height (600 < 1080 − OVERLAY_TOP_OFFSET, so no clamping binds).
+    #[test]
+    fn caption_height_override_grows_window() {
+        let _guard = TEST_LOCK.lock();
+
+        let height = overlay_window_height_for_state(
+            "recording",
+            &OverlayMode::Transcribe,
+            1.0,
+            1080.0,
+            Some(600.0),
+        );
+        assert_eq!(height, 600.0, "override within clamp → applied as-is");
+    }
+
+    /// Test 16: An oversized override clamps to the screen minus the top
+    /// offset, and the clamp never dips below the base on tiny monitors.
+    #[test]
+    fn caption_height_override_clamps_to_monitor() {
+        let _guard = TEST_LOCK.lock();
+
+        let clamped = overlay_window_height_for_state(
+            "recording",
+            &OverlayMode::Transcribe,
+            1.0,
+            1080.0,
+            Some(2000.0),
+        );
+        assert_eq!(
+            clamped,
+            (1080.0 - OVERLAY_TOP_OFFSET).max(OVERLAY_LIVE_CAPTIONS_HEIGHT),
+            "oversized override → monitor clamp"
+        );
+    }
+
+    /// Test 17: The override never shrinks the window below the base — a
+    /// shrunken window would move the pill.
+    #[test]
+    fn caption_height_override_never_below_base() {
+        let _guard = TEST_LOCK.lock();
+
+        for scale in [1.0, 2.0] {
+            let height = overlay_window_height_for_state(
+                "recording",
+                &OverlayMode::Transcribe,
+                scale,
+                1080.0,
+                Some(100.0),
+            );
+            assert_eq!(
+                height,
+                OVERLAY_LIVE_CAPTIONS_HEIGHT * scale,
+                "tiny override → base wins (scale {})",
+                scale
+            );
+        }
+    }
+
+    /// Test 18: Router confirming/processing ignore the override entirely —
+    /// the transcription preview keeps the full-height canvas.
+    #[test]
+    fn caption_height_override_ignored_for_router() {
+        let _guard = TEST_LOCK.lock();
+
+        for state in ["confirming", "processing"] {
+            let height = overlay_window_height_for_state(
+                state,
+                &OverlayMode::Router,
+                1.0,
+                1080.0,
+                Some(600.0),
+            );
+            assert_eq!(
+                height,
+                calculate_overlay_window_height(1080.0),
+                "router {} ignores the caption override",
+                state
+            );
+        }
+    }
+
+    /// Test 19: read_caption_content_height is session-tagged. A stored
+    /// height is readable for the current session only; a session bump
+    /// (new recording) invalidates it, and 0 always reads as None.
+    #[test]
+    fn caption_content_height_respects_session_tag() {
+        let _guard = TEST_LOCK.lock();
+        reset_overlay_session();
+        reset_caption_content_height();
+
+        // Nothing stored → None.
+        assert_eq!(read_caption_content_height(), None);
+
+        // Stored for the current session → Some.
+        CAPTION_CONTENT_HEIGHT.store(600, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(OVERLAY_SESSION.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        assert_eq!(read_caption_content_height(), Some(600.0));
+
+        // New recording bumps the session → the stale height is invisible.
+        bump_overlay_session();
+        assert_eq!(
+            read_caption_content_height(),
+            None,
+            "stale session's height must not leak into the new session"
+        );
+
+        // Zero height reads as None even with a matching session tag.
+        CAPTION_CONTENT_HEIGHT.store(0, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(OVERLAY_SESSION.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        assert_eq!(read_caption_content_height(), None);
     }
 }
