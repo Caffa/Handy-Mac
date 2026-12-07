@@ -495,12 +495,16 @@ pub fn set_overlay_caption_content_height(app: AppHandle, height: f64) -> Result
         let x = monitor_x + (monitor_width - actual_width) / 2.0;
         // Single source of truth for the y formula (see overlay_window_y):
         // this command must position the pill exactly where
-        // `position_overlay_on_monitor` does.
+        // `position_overlay_on_monitor` does. Live captions only render
+        // during Recording in a transcribe/post-process flow, so the router
+        // arm never applies here — this is always live-captions geometry.
         let y = overlay_window_y(
             &settings.overlay_position,
             monitor_y,
             monitor_height,
             overlay_scale,
+            !is_router_preview_state("recording", &OverlayMode::Transcribe),
+            actual_height,
         );
 
         let apply_resize = {
@@ -852,6 +856,17 @@ fn calculate_overlay_window_height(monitor_height: f64) -> f64 {
     (monitor_height * OVERLAY_MAX_SCREEN_RATIO).max(OVERLAY_WINDOW_MIN_HEIGHT)
 }
 
+/// Whether `state`/`mode` select the router's tall transcription-preview
+/// canvas (full-height window, rendered from the window's top edge).
+///
+/// Kept as a predicate so the height decision
+/// ([`overlay_window_height_for_state`]) and the y decision
+/// ([`overlay_window_y`]) derive the live-captions geometry from the SAME
+/// branch and cannot drift apart.
+fn is_router_preview_state(state: &str, mode: &OverlayMode) -> bool {
+    matches!(mode, OverlayMode::Router) && (state == "confirming" || state == "processing")
+}
+
 /// Height decision for the overlay window, as a pure function of state.
 ///
 /// Units contract: `caption_content_height` arrives in logical points
@@ -876,7 +891,7 @@ fn overlay_window_height_for_state(
     monitor_height: f64,
     caption_content_height: Option<f64>,
 ) -> f64 {
-    if matches!(mode, OverlayMode::Router) && (state == "confirming" || state == "processing") {
+    if is_router_preview_state(state, mode) {
         return calculate_overlay_window_height(monitor_height) * overlay_scale;
     }
     let base = OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale;
@@ -886,7 +901,7 @@ fn overlay_window_height_for_state(
 }
 
 /// Overlay window top-edge y (logical points) as a pure function of the
-/// position setting and monitor geometry.
+/// position setting, monitor geometry, and the window height decision.
 ///
 /// `position_overlay_on_monitor` and `set_overlay_caption_content_height`
 /// must agree on this formula — they previously duplicated it inline, and
@@ -896,21 +911,44 @@ fn overlay_window_height_for_state(
 /// - `Top`: pinned under the menu bar area (`OVERLAY_TOP_OFFSET`). The pill
 ///   renders at the window's top edge, so y is independent of the window
 ///   height (extra height extends downward, off the pill).
-/// - `Bottom`/`None`: the pill is anchored near the monitor's bottom edge —
-///   the window top sits `OVERLAY_BOTTOM_OFFSET + pill + margin` above it,
-///   leaving the (taller) window's lower part to spill off-screen.
+/// - `Bottom`/`None`, router preview canvas (`is_live_captions_geometry ==
+///   false`): legacy top-anchored `y0`. The router's confirming/processing
+///   UI renders from the window's top edge, so growth must extend downward.
+/// - `Bottom`/`None`, live-captions canvas (`true`): the window's BOTTOM
+///   edge is pinned at the constant
+///   `W_b = y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale`, i.e.
+///   `y = W_b - actual_height`. The frontend renders this layout flipped
+///   (`.overlay-position-bottom` in RecordingOverlay.css): the pill
+///   container spans window rows [216·s, 276·s] measured from the window
+///   bottom — screen rows [y0 + 4·s, y0 + 64·s] for ANY window height, the
+///   exact rows the top-anchored layout renders at base geometry — and the
+///   caption box rides at window-relative bottom 292·s, extending upward.
+///   Because `W_b` is constant, growth moves only the window top (up by
+///   exactly `actual_height − base`): the pill is pixel-invariant across
+///   heights, which is what fixes live captions rendering BELOW the screen
+///   bottom edge in Bottom position (the legacy top-anchored 280·s window
+///   put them ~11·s px off-screen).
 fn overlay_window_y(
     position: &OverlayPosition,
     monitor_y: f64,
     monitor_height: f64,
     overlay_scale: f64,
+    is_live_captions_geometry: bool,
+    actual_height: f64,
 ) -> f64 {
     match position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            let pill_height = OVERLAY_PILL_HEIGHT * overlay_scale;
-            let pill_margin = 4.0 * overlay_scale;
-            monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET - pill_height - pill_margin
+            let y0 = monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET
+                - (OVERLAY_PILL_HEIGHT + 4.0) * overlay_scale;
+            if is_live_captions_geometry {
+                // Bottom-anchored live-captions window: bottom edge fixed at
+                // W_b, top rises as the panel grows (see doc comment).
+                y0 + OVERLAY_LIVE_CAPTIONS_HEIGHT * overlay_scale - actual_height
+            } else {
+                // Router preview window: legacy top-anchored y.
+                y0
+            }
         }
     }
 }
@@ -1361,18 +1399,23 @@ fn position_overlay_on_monitor(
     let x = monitor_x + (monitor_width - actual_width) / 2.0;
 
     // Calculate Y position so the pillbox stays fixed on screen.
-    // The pillbox is at the top of the window (CSS: margin: 4px auto auto),
-    // height ~50px. The window may be taller (for live captions, router mode, etc),
-    // with extra space below the pillbox.
-    // We position the window so the pillbox stays at a fixed screen position
-    // regardless of window height. The formula lives in the pure
-    // `overlay_window_y`, shared with `set_overlay_caption_content_height`.
+    // The formula lives in the pure `overlay_window_y`, shared with
+    // `set_overlay_caption_content_height`. The live-captions geometry flag
+    // derives from the SAME predicate the height decision uses
+    // (`is_router_preview_state`), so y and height can never disagree about
+    // which canvas is showing: for live-captions geometry the window's
+    // bottom edge is pinned at the constant `y0 + 280·s` — with the
+    // frontend's flipped layout the pill stays glued to the screen bottom
+    // and growth moves only the window top (up by actual_height − base);
+    // for the router preview canvas the legacy top-anchored y0 is kept.
     let settings = settings::get_settings_safe(app_handle);
     let y = overlay_window_y(
         &settings.overlay_position,
         monitor_y,
         monitor_height,
         overlay_scale,
+        !is_router_preview_state(state, mode),
+        actual_height,
     );
 
     // On macOS, combine set_position + set_size in a SINGLE run_on_main_thread
@@ -2383,19 +2426,22 @@ mod tests {
     #[test]
     fn overlay_window_y_top_pins_to_monitor_top() {
         assert_eq!(
-            overlay_window_y(&OverlayPosition::Top, 100.0, 900.0, 1.0),
+            overlay_window_y(&OverlayPosition::Top, 100.0, 900.0, 1.0, true, 480.0),
             100.0 + OVERLAY_TOP_OFFSET,
             "Top: legacy value (monitor_y + OVERLAY_TOP_OFFSET)"
         );
         assert_eq!(
-            overlay_window_y(&OverlayPosition::Top, 100.0, 2000.0, 2.0),
+            overlay_window_y(&OverlayPosition::Top, 100.0, 2000.0, 2.0, false, 0.0),
             100.0 + OVERLAY_TOP_OFFSET,
-            "Top: monitor height and scale must not influence y"
+            "Top: monitor height, scale, geometry flag and window height must not influence y"
         );
     }
 
     /// Test 21: Bottom equals the legacy inline formula at both scales —
-    /// the extraction is byte-preserved.
+    /// the router arm keeps the top-anchored y byte-preserved, and the
+    /// live-captions arm reduces to it at the base window height (the
+    /// anchor pins the BOTTOM edge at y0 + 280·s, so a 280·s window sits
+    /// exactly where the legacy formula put it).
     #[test]
     fn overlay_window_y_bottom_matches_legacy_formula() {
         for scale in [1.0, 2.0] {
@@ -2404,9 +2450,29 @@ mod tests {
                 - OVERLAY_PILL_HEIGHT * scale
                 - 4.0 * scale;
             assert_eq!(
-                overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, scale),
+                overlay_window_y(
+                    &OverlayPosition::Bottom,
+                    100.0,
+                    900.0,
+                    scale,
+                    false,
+                    12345.0
+                ),
                 expected,
-                "Bottom: legacy formula (scale {})",
+                "Bottom router arm: legacy formula (scale {})",
+                scale
+            );
+            assert_eq!(
+                overlay_window_y(
+                    &OverlayPosition::Bottom,
+                    100.0,
+                    900.0,
+                    scale,
+                    true,
+                    OVERLAY_LIVE_CAPTIONS_HEIGHT * scale,
+                ),
+                expected,
+                "Bottom live-captions arm at base height: legacy formula (scale {})",
                 scale
             );
         }
@@ -2417,9 +2483,69 @@ mod tests {
     #[test]
     fn overlay_window_y_none_equals_bottom() {
         assert_eq!(
-            overlay_window_y(&OverlayPosition::None, 100.0, 900.0, 1.0),
-            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 1.0),
+            overlay_window_y(&OverlayPosition::None, 100.0, 900.0, 1.0, false, 0.0),
+            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 1.0, false, 0.0),
             "None ≡ Bottom"
+        );
+    }
+
+    /// Test 23: Bottom live-captions geometry anchors the window's BOTTOM
+    /// edge: growing the window (e.g. 480·s on a 900-point monitor) lowers
+    /// y by exactly the growth delta (480·s − 280·s) and the bottom edge
+    /// (y + actual_height) stays constant at the legacy base value.
+    #[test]
+    fn overlay_window_y_bottom_grown_anchors_bottom_edge() {
+        let (monitor_y, monitor_height, scale) = (100.0, 900.0, 1.0);
+        let base = OVERLAY_LIVE_CAPTIONS_HEIGHT * scale;
+        let y_base = overlay_window_y(
+            &OverlayPosition::Bottom,
+            monitor_y,
+            monitor_height,
+            scale,
+            true,
+            base,
+        );
+        let bottom_edge = y_base + base;
+
+        let grown = 480.0 * scale;
+        let y_grown = overlay_window_y(
+            &OverlayPosition::Bottom,
+            monitor_y,
+            monitor_height,
+            scale,
+            true,
+            grown,
+        );
+        assert_eq!(
+            y_grown,
+            y_base - (grown - base),
+            "growth moves the top up by exactly the growth delta"
+        );
+        assert_eq!(
+            y_grown + grown,
+            bottom_edge,
+            "the window bottom edge is height-invariant"
+        );
+    }
+
+    /// Test 24: The router preview arm ignores actual_height entirely —
+    /// the router's tall canvas keeps the legacy top-anchored y.
+    #[test]
+    fn overlay_window_y_bottom_router_arm_ignores_height() {
+        assert_eq!(
+            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 1.0, false, 0.0),
+            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 1.0, false, 12345.0),
+            "router arm: y independent of window height"
+        );
+    }
+
+    /// Test 25: None ≡ Bottom for the live-captions arm too.
+    #[test]
+    fn overlay_window_y_none_equals_bottom_live_captions() {
+        assert_eq!(
+            overlay_window_y(&OverlayPosition::None, 100.0, 900.0, 2.0, true, 500.0),
+            overlay_window_y(&OverlayPosition::Bottom, 100.0, 900.0, 2.0, true, 500.0),
+            "None ≡ Bottom (live-captions arm)"
         );
     }
 }
