@@ -90,6 +90,11 @@ pub async fn delete_model(
     // If deleting the active model, unload it and clear the setting
     let settings = get_settings_safe(&app_handle);
     if settings.selected_model == model_id {
+        // A background file job holds the model; refuse instead of racing it.
+        transcription_manager
+            .lock()
+            .ensure_model_unlocked()
+            .map_err(|e| e)?;
         // Waits for the transcription worker to exit (behind any transcription
         // in progress) before the file is deleted, so keep it off the async
         // workers via spawn_blocking.
@@ -129,6 +134,10 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
         warn!("TranscriptionManager not available, cannot switch model");
         return Err("TranscriptionManager not available".to_string());
     };
+
+    // A background file job holds the current model; refuse instead of
+    // racing it.
+    transcription_manager.lock().ensure_model_unlocked()?;
 
     debug!("switch_active_model called for model_id={}", model_id);
 

@@ -1,9 +1,11 @@
 // Re-export all audio components
+mod decode;
 mod device;
 mod sink;
 mod utils;
 mod visualizer;
 
+pub use decode::decode_audio_file;
 pub use device::{
     input_device_name, is_bluetooth_audio_active, is_bluetooth_device_name,
     is_bluetooth_input_active, is_bluetooth_output_device, list_output_devices, output_device_name,

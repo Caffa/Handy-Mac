@@ -183,6 +183,14 @@ pub fn tray_tooltip() -> String {
     version_label()
 }
 
+/// Whether a dictation is recording, transcribing or delivering. Every start,
+/// finish and cancel sets the tray state, so it's the record of that.
+/// Background file jobs poll this to yield to dictation between chunks.
+pub fn dictation_in_progress(app: &AppHandle) -> bool {
+    app.try_state::<CurrentTrayIconState>()
+        .is_some_and(|state| state.get() != TrayIconState::Idle)
+}
+
 /// Re-renders the tray icon + menu for the current state. Used by the Secure
 /// Input monitor so the warning badge/menu entry appear and disappear without
 /// a recording-state transition. No-op when the state was never tracked.
@@ -278,6 +286,13 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
                 .unwrap_or(false)
         })
         .unwrap_or(false);
+    // A background file job holds the model: switching and unloading are
+    // disabled until it ends. Read best-effort so a contended jobs lock can
+    // never freeze the menu rebuild (it reads as busy, which only delays the
+    // unlock by one refresh).
+    let models_locked = app
+        .try_state::<Arc<crate::managers::transcription_jobs::TranscriptionJobManager>>()
+        .is_some_and(|jobs| jobs.try_is_busy());
     let quit_i = match MenuItem::with_id(app, "quit", &strings.quit, true, quit_accelerator) {
         Ok(item) => item,
         Err(e) => {
@@ -308,7 +323,8 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
         .unwrap_or_else(|| strings.model.clone());
 
     let model_submenu = {
-        let submenu = match Submenu::with_id(app, "model_submenu", &submenu_label, true) {
+        let submenu = match Submenu::with_id(app, "model_submenu", &submenu_label, !models_locked)
+        {
             Ok(s) => s,
             Err(e) => {
                 error!("Failed to create model submenu: {}", e);
@@ -343,7 +359,7 @@ fn update_tray_menu_internal(app: &AppHandle, state: &TrayIconState, locale: Opt
         app,
         "unload_model",
         &strings.unload_model,
-        model_loaded,
+        model_loaded && !models_locked,
         None::<&str>,
     ) {
         Ok(item) => item,
@@ -574,6 +590,7 @@ mod tests {
             ground_truth: None,
             quality: None,
             speech_speed: None,
+            source_name: None,
         }
     }
 

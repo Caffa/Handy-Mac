@@ -60,6 +60,7 @@ use managers::history::HistoryManager;
 use managers::model::ModelManager;
 use managers::retry_worker::RetryWorker;
 use managers::transcription::TranscriptionManager;
+use managers::transcription_jobs::TranscriptionJobManager;
 use managers::transcription_retry::TranscriptionRetryQueue;
 use parking_lot::{Mutex, RwLock};
 
@@ -389,6 +390,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(history_manager.clone());
     app_handle.manage(retry_queue.clone());
     app_handle.manage(retry_worker.clone());
+    // Background file/retry transcriptions (upstream 73c09585): one job at a
+    // time, yields to dictation between chunks.
+    app_handle.manage(TranscriptionJobManager::new(app_handle));
     app_handle.manage(Arc::new(session::SessionTracker::new()));
     // Voice-insert token registry: per-recording buffer fed by the local
     // HTTP server (when enabled) and drained into the final transcription.
@@ -503,6 +507,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 let tm = transcription_manager.lock();
                 if !tm.is_model_loaded() {
                     log::warn!("No model is currently loaded.");
+                    return;
+                }
+                if let Err(e) = tm.ensure_model_unlocked() {
+                    log::warn!("{}", e);
                     return;
                 }
                 // Request the unload without waiting for the transcription
@@ -886,6 +894,8 @@ pub fn run(cli_args: CliArgs) {
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
             commands::history::retry_history_entry_transcription,
+            commands::history::cancel_history_entry_transcription,
+            commands::history::transcribe_file,
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             commands::history::update_history_entry_tags,
@@ -918,6 +928,7 @@ pub fn run(cli_args: CliArgs) {
         ])
         .events(collect_events![
             managers::history::HistoryUpdate,
+            managers::transcription_jobs::TranscriptionJob,
             managers::audio::DeviceListChanged,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,

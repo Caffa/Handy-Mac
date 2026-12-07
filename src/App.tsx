@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState, useRef } from "react";
 import { toast, Toaster } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@ import "./App.css";
 import AccessibilityPermissions from "./components/AccessibilityPermissions";
 import SecureInputWarning from "./components/SecureInputWarning";
 import Footer from "./components/footer";
+import { FileDropOverlay } from "./components/FileDropOverlay";
 import Onboarding, {
   AccessibilityOnboarding,
   ModelMigration,
@@ -64,6 +65,7 @@ function App() {
   const [migrationModelId, setMigrationModelId] = useState<string | null>(null);
   const [currentSection, setCurrentSection] =
     useState<SidebarSection>("general");
+  const showHistory = useCallback(() => setCurrentSection("history"), []);
   const { settings, updateSetting } = useSettings();
   const direction = getLanguageDirection(i18n.language);
   const refreshAudioDevices = useSettingsStore(
@@ -437,8 +439,9 @@ function App() {
       </div>
       {/* Fixed footer at bottom */}
       <ErrorBoundary section="Footer">
-        <Footer />
+        <Footer onShowHistory={showHistory} />
       </ErrorBoundary>
+      <FileDropOverlay onDropped={showHistory} />
     </div>
   );
 }

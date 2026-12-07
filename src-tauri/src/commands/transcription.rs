@@ -59,6 +59,8 @@ pub fn unload_model_manually(
     let tm = transcription_manager
         .try_lock_for(Duration::from_secs(5))
         .ok_or("Transcription manager is busy (lock timeout after 5s)")?;
+    // A background file job holds the model for its remaining chunks.
+    tm.ensure_model_unlocked()?;
     tm.request_unload();
     Ok(())
 }

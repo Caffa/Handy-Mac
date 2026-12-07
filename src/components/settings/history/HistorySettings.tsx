@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,8 @@ import {
   Check,
   Copy,
   Download,
+  FileAudio,
+  FilePlus,
   FolderOpen,
   RotateCcw,
   Star,
@@ -28,6 +31,10 @@ import {
   type HistoryUpdate,
 } from "@/bindings";
 import { useOsType } from "@/hooks/useOsType";
+import {
+  useTranscriptionJobsStore,
+  type ActiveJobStatus,
+} from "@/stores/transcriptionJobsStore";
 import { formatDateTime } from "@/utils/dateFormat";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import Badge from "../../ui/Badge";
@@ -35,6 +42,7 @@ import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
 import { RetryQueue } from "./RetryQueue";
 import { copyToClipboard } from "./clipboard";
+import { pickAndTranscribeFiles } from "./transcribeFiles";
 
 const IconButton: React.FC<{
   onClick: () => void;
@@ -59,6 +67,9 @@ const IconButton: React.FC<{
 
 const PAGE_SIZE = 30;
 
+// Long text folds to this many lines until "Show more".
+const FOLDED_LINES = 4;
+
 // Safe JSON parse for routing_result
 const parseRoutingResult = (
   json: string | null,
@@ -78,14 +89,16 @@ const parseRoutingResult = (
   }
 };
 
-interface OpenRecordingsButtonProps {
+interface HeaderButtonProps {
   onClick: () => void;
   label: string;
+  icon: React.ComponentType<{ className?: string }>;
 }
 
-const OpenRecordingsButton: React.FC<OpenRecordingsButtonProps> = ({
+const HeaderButton: React.FC<HeaderButtonProps> = ({
   onClick,
   label,
+  icon: Icon,
 }) => (
   <Button
     onClick={onClick}
@@ -94,13 +107,14 @@ const OpenRecordingsButton: React.FC<OpenRecordingsButtonProps> = ({
     className="flex items-center gap-2"
     title={label}
   >
-    <FolderOpen className="w-4 h-4" />
+    <Icon className="w-4 h-4" />
     <span>{label}</span>
   </Button>
 );
 
 export const HistorySettings: React.FC = () => {
   const { t } = useTranslation();
+  const jobs = useTranscriptionJobsStore((state) => state.jobs);
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -268,10 +282,12 @@ export const HistorySettings: React.FC = () => {
     }
   };
 
-  const retryHistoryEntry = async (id: number) => {
-    const result = await commands.retryHistoryEntryTranscription(id);
-    if (result.status !== "ok") {
-      throw new Error(String(result.error));
+  const transcribeFile = async () => {
+    try {
+      await pickAndTranscribeFiles();
+    } catch (error) {
+      console.error("Failed to pick a file to transcribe:", error);
+      toast.error(t("settings.history.transcribeFailed"));
     }
   };
 
@@ -369,12 +385,14 @@ export const HistorySettings: React.FC = () => {
             <HistoryEntryComponent
               key={entry.id}
               entry={entry}
+              job={jobs[entry.id]}
               onToggleSaved={() => toggleSaved(entry.id)}
               onCopyText={() =>
                 copyToClipboard(entry.delivered_text ?? entry.transcription_text)
               }
               deleteAudio={deleteAudioEntry}
-              retryTranscription={retryHistoryEntry}
+              retryTranscription={commands.retryHistoryEntryTranscription}
+              cancelTranscription={commands.cancelHistoryEntryTranscription}
               onUpdateMetadata={(gt, q, ss) =>
                 updateMetadata(entry.id, gt, q, ss)
               }
@@ -399,10 +417,18 @@ export const HistorySettings: React.FC = () => {
               {t("settings.history.title")}
             </h2>
           </div>
-          <OpenRecordingsButton
-            onClick={openRecordingsFolder}
-            label={t("settings.history.openFolder")}
-          />
+          <div className="flex items-center gap-2">
+            <HeaderButton
+              onClick={transcribeFile}
+              label={t("settings.history.transcribeFile")}
+              icon={FilePlus}
+            />
+            <HeaderButton
+              onClick={openRecordingsFolder}
+              label={t("settings.history.openFolder")}
+              icon={FolderOpen}
+            />
+          </div>
         </div>
         {/* Search bar */}
         <div className="px-4">
@@ -427,10 +453,12 @@ export const HistorySettings: React.FC = () => {
 
 interface HistoryEntryProps {
   entry: HistoryEntry;
+  job?: ActiveJobStatus;
   onToggleSaved: () => void;
   onCopyText: () => Promise<boolean>;
   deleteAudio: (id: number) => Promise<void>;
   retryTranscription: (id: number) => Promise<void>;
+  cancelTranscription: (id: number) => Promise<void>;
   onUpdateMetadata: (
     ground_truth?: string,
     quality?: string,
@@ -440,16 +468,22 @@ interface HistoryEntryProps {
 
 const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   entry,
+  job,
   onToggleSaved,
   onCopyText,
   deleteAudio,
   retryTranscription,
+  cancelTranscription,
   onUpdateMetadata,
 }) => {
   const { t, i18n } = useTranslation();
   const osType = useOsType();
   const [showCopied, setShowCopied] = useState(false);
-  const [retrying, setRetrying] = useState(false);
+  // Pressed cancel: a running job stops after its current chunk.
+  const [cancelling, setCancelling] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const textRef = useRef<HTMLParagraphElement>(null);
   const [editingGroundTruth, setEditingGroundTruth] = useState(false);
   const [groundTruth, setGroundTruth] = useState(
     entry.ground_truth || entry.transcription_text,
@@ -458,11 +492,29 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   const [audioLoading, setAudioLoading] = useState(false);
 
+  // Queued or being transcribed in the background.
+  const retrying = job !== undefined;
+  useEffect(() => {
+    if (!retrying) setCancelling(false);
+  }, [retrying]);
+
   // Delivered text = what was actually pasted (includes voice-insert tokens);
   // falls back to the raw transcription when no tokens were spliced.
   const displayText = entry.delivered_text ?? entry.transcription_text;
 
   const hasTranscription = displayText.trim().length > 0;
+  const folded = hasTranscription && !retrying && !expanded;
+
+  // Offer "Show more" only when the folded text is actually cut off.
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el || !folded) return;
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [folded, displayText]);
 
   // Load audio source when audioMode changes
   useEffect(() => {
@@ -531,31 +583,39 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     }
   };
 
-  const handleRetranscribe = async () => {
-    try {
-      setRetrying(true);
-      await retryTranscription(entry.id);
-    } catch (error) {
-      console.error("Failed to re-transcribe:", error);
-      toast.error(t("settings.history.retranscribeError"));
-    } finally {
-      setRetrying(false);
-    }
-  };
-
   const formattedDate = formatDateTime(String(entry.timestamp), i18n.language);
 
   // Parse routing result JSON if present (with safe parsing)
   const routingResult = parseRoutingResult(entry.routing_result);
 
+  let progressText = t("settings.history.transcribing");
+  if (job?.state === "queued") {
+    progressText = t("settings.history.waiting");
+  } else if (job?.state === "running" && job.percent > 0) {
+    progressText = t("settings.history.transcribingPercent", {
+      percent: job.percent,
+    });
+  }
+
   return (
     <div className="px-4 py-2 pb-5 flex flex-col gap-3">
-      <div className="flex justify-between items-center">
-        <div className="flex items-center gap-2">
-          <p className="text-sm font-medium">{formattedDate}</p>
-          <span className="text-xs text-text/40 font-mono">#{entry.id}</span>
+      <div className="flex justify-between items-center gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <p className="text-sm font-medium shrink-0">{formattedDate}</p>
+          <span className="text-xs text-text/40 font-mono shrink-0">
+            #{entry.id}
+          </span>
+          {entry.source_name && (
+            <span
+              className="flex items-center gap-1 min-w-0 text-sm text-text/40"
+              title={entry.source_name}
+            >
+              <FileAudio width={14} height={14} className="shrink-0" />
+              <span className="truncate">{entry.source_name}</span>
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           {/* Routing status tag */}
           {entry.routed && routingResult && (
             <Badge variant="success" className="mr-1">
@@ -575,7 +635,6 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           </IconButton>
           <IconButton
             onClick={onToggleSaved}
-            disabled={retrying}
             active={entry.saved}
             title={
               entry.saved
@@ -589,24 +648,27 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
               fill={entry.saved ? "currentColor" : "none"}
             />
           </IconButton>
-          <IconButton
-            onClick={handleRetranscribe}
-            disabled={retrying}
-            title={t("settings.history.retranscribe")}
-          >
-            <RotateCcw
-              width={16}
-              height={16}
-              style={
-                retrying
-                  ? { animation: "spin 1s linear infinite reverse" }
-                  : undefined
-              }
-            />
-          </IconButton>
+          {retrying ? (
+            <IconButton
+              onClick={() => {
+                setCancelling(true);
+                void cancelTranscription(entry.id);
+              }}
+              disabled={cancelling}
+              title={t("settings.history.cancelTranscription")}
+            >
+              <X width={16} height={16} />
+            </IconButton>
+          ) : (
+            <IconButton
+              onClick={() => retryTranscription(entry.id)}
+              title={t("settings.history.retranscribe")}
+            >
+              <RotateCcw width={16} height={16} />
+            </IconButton>
+          )}
           <IconButton
             onClick={handleDeleteEntry}
-            disabled={retrying}
             title={t("settings.history.delete")}
           >
             <Trash2 width={16} height={16} />
@@ -615,34 +677,58 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
       </div>
 
       {/* Transcription text */}
-      <p
-        className={`italic text-sm pb-2 ${
-          retrying
-            ? ""
-            : hasTranscription
-              ? "text-text/90 select-text cursor-text whitespace-pre-wrap break-words"
-              : "text-text/40"
-        }`}
-        style={
-          retrying
-            ? { animation: "transcribe-pulse 3s ease-in-out infinite" }
-            : undefined
-        }
-      >
-        {retrying && (
-          <style>{`
+      <div className="flex flex-col items-start gap-1 pb-2">
+        <p
+          ref={textRef}
+          className={`italic text-sm w-full ${
+            retrying
+              ? ""
+              : hasTranscription
+                ? "text-text/90 select-text cursor-text whitespace-pre-wrap break-words"
+                : "text-text/40"
+          }`}
+          style={
+            retrying
+              ? { animation: "transcribe-pulse 3s ease-in-out infinite" }
+              : folded
+                ? {
+                    display: "-webkit-box",
+                    WebkitLineClamp: FOLDED_LINES,
+                    WebkitBoxOrient: "vertical",
+                    overflow: "hidden",
+                  }
+                : undefined
+          }
+        >
+          {retrying && (
+            <style>{`
             @keyframes transcribe-pulse {
               0%, 100% { color: color-mix(in srgb, var(--color-text) 40%, transparent); }
               50% { color: color-mix(in srgb, var(--color-text) 90%, transparent); }
             }
           `}</style>
+          )}
+          {retrying
+            ? progressText
+            : hasTranscription
+              ? displayText
+              : entry.source_name
+                ? // Cancelled, interrupted by a quit, or failed.
+                  t("settings.history.notTranscribed")
+                : t("settings.history.transcriptionFailed")}
+        </p>
+        {hasTranscription && !retrying && (expanded || overflows) && (
+          <button
+            type="button"
+            onClick={() => setExpanded(!expanded)}
+            className="text-xs font-medium text-text/40 hover:text-logo-primary cursor-pointer"
+          >
+            {expanded
+              ? t("settings.history.showLess")
+              : t("settings.history.showMore")}
+          </button>
         )}
-        {retrying
-          ? t("settings.history.transcribing")
-          : hasTranscription
-            ? displayText
-            : t("settings.history.transcriptionFailed")}
-      </p>
+      </div>
 
       {/* Quality and speed tags for saved entries */}
       {entry.saved && (

@@ -4,6 +4,10 @@ import { listen } from "@tauri-apps/api/event";
 import { commands } from "@/bindings";
 import { getTranslatedModelName } from "../../lib/utils/modelTranslation";
 import { useModelStore } from "../../stores/modelStore";
+import {
+  areModelsLocked,
+  useModelsLocked,
+} from "../../stores/transcriptionJobsStore";
 import ModelStatusButton from "./ModelStatusButton";
 import ModelDropdown from "./ModelDropdown";
 import DownloadProgressDisplay from "./DownloadProgressDisplay";
@@ -75,6 +79,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
     selectModel,
     downloadModel,
   } = useModelStore();
+  const modelsLocked = useModelsLocked();
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>("unloaded");
   const [modelError, setModelError] = useState<string | null>(null);
@@ -178,7 +183,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
         setTimeout(async () => {
           try {
             const isRecording = await commands.isRecording();
-            if (!isRecording) {
+            // A file job holds the current model until it's done.
+            if (!isRecording && !areModelsLocked()) {
               const current = useModelStore.getState().currentModel;
               // Only auto-switch if no model is currently active (onboarding)
               // or if the downloaded model IS the current model (re-download).
@@ -349,6 +355,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
             status={getDisplayStatus()}
             displayText={getModelDisplayText()}
             isDropdownOpen={showModelDropdown}
+            busy={modelsLocked}
             onClick={() => setShowModelDropdown(!showModelDropdown)}
           />
 
@@ -357,6 +364,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
             <ModelDropdown
               models={models}
               currentModelId={displayModelId}
+              locked={modelsLocked}
               onModelSelect={handleModelSelect}
             />
           )}

@@ -106,6 +106,39 @@ impl StreamRouter {
 /// RAII guard that is a no-op in the mock — mirrors the real `LoadingGuard`.
 pub struct LoadingGuard;
 
+/// What a background transcription asks of whoever runs it. Mirror of the
+/// real manager's trait; CI never exercises background jobs.
+pub trait ChunkControl {
+    /// Called before each feed and each chunk decode; `false` stops it.
+    fn proceed(&self) -> bool;
+    /// `done` of `total` samples are transcribed.
+    fn progress(&self, done: usize, total: usize);
+}
+
+/// Mirror of the real manager's panic-message helper, which
+/// `transcription_jobs` imports across the swap.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Mirror of the real manager's background-setup struct; only the fields
+/// `transcription_jobs` reads exist here. `prepare_background_transcription`
+/// never succeeds under CI, so no value is ever built.
+pub(crate) struct BackgroundSetup {
+    #[allow(dead_code)]
+    pub(crate) settings: crate::settings::AppSettings,
+    #[allow(dead_code)]
+    pub(crate) active_model: String,
+    #[allow(dead_code)]
+    pub(crate) run_options: transcribe_cpp::RunOptions,
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     /// Cheap-clone supervisor handle, mirroring the real manager's `engine`
@@ -126,6 +159,41 @@ impl TranscriptionManager {
 
     pub fn is_model_loaded(&self) -> bool {
         false
+    }
+
+    /// Whether a background file job is queued or running (CI mock: never).
+    pub fn job_active(&self) -> bool {
+        false
+    }
+
+    pub fn set_job_active(&self, _active: bool) {}
+
+    pub fn ensure_model_unlocked(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    /// Background chunked transcription setup (CI mock: never runs).
+    pub fn prepare_background_transcription(&self) -> AppResult<BackgroundSetup> {
+        Err(crate::errors::AppError::ModelNotLoaded)
+    }
+
+    /// One background chunk run (CI mock: never runs).
+    pub(crate) fn run_batch(
+        &self,
+        _mark: crate::engine_supervisor::CancelMark,
+        _pcm: Vec<f32>,
+        _run_options: &transcribe_cpp::RunOptions,
+        _active_model: &str,
+    ) -> Result<transcribe_cpp::Transcript, crate::engine_supervisor::EngineError> {
+        Err(crate::engine_supervisor::EngineError::Cancelled)
+    }
+
+    /// Background chunked transcription post-processing (CI mock: empty).
+    pub(crate) fn finish_background_transcription(
+        _setup: &BackgroundSetup,
+        _transcripts: Vec<transcribe_cpp::Transcript>,
+    ) -> String {
+        String::new()
     }
 
     pub fn try_is_model_loaded(&self) -> bool {

@@ -33,6 +33,18 @@ use transcribe_cpp::{Backend, RunOptions, StreamOptions, Task, Transcript};
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+/// What a background transcription asks of whoever runs it. Fork adaptation
+/// of upstream's `managers/transcription/job.rs` trait (same shape; the fork
+/// keeps the transcription manager in one file).
+pub trait ChunkControl {
+    /// Called before each feed to the chunker and before each chunk is
+    /// decoded. Blocks while dictation is using the engine; `false` stops the
+    /// transcription.
+    fn proceed(&self) -> bool;
+    /// `done` of `total` samples are transcribed.
+    fn progress(&self, done: usize, total: usize);
+}
+
 /// Cap on live-caption audio buffered while the streaming model is still
 /// loading: 30 seconds at 16 kHz mono. Older chunks are dropped first so
 /// captions stay near the live edge; anything beyond this is better served
@@ -87,7 +99,7 @@ const TRANSCRIBING_SLOT_BG_FORCE_RELEASE_AFTER: Duration = Duration::from_secs(3
 /// indefinitely; if this fires we defensively clear the flag and fail fast.
 const MODEL_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -507,6 +519,10 @@ pub struct TranscriptionManager {
     active_stream_worker: Arc<AtomicU64>,
     /// Flag to prevent concurrent transcription calls (streaming vs final).
     is_transcribing: Arc<ParkingLotMutex<bool>>,
+    /// True while a background job (a file transcription or a re-transcription)
+    /// is queued or running. It holds the model, so one transcript is never
+    /// written by two models.
+    job_active: Arc<AtomicBool>,
     /// Loaded in-process sherpa streaming engine, present while a sherpa
     /// bundle model is loaded (`ModelManager::is_sherpa_model`). Never holds
     /// a transcribe-cpp engine — `self.engine` is untouched by the sherpa
@@ -555,6 +571,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             is_transcribing: Arc::new(ParkingLotMutex::new(false)),
+            job_active: Arc::new(AtomicBool::new(false)),
             sherpa_engine: Arc::new(Mutex::new(None)),
             tinyasr_engine: Arc::new(Mutex::new(None)),
             is_transcribing_since: Arc::new(ParkingLotMutex::new(None)),
@@ -588,12 +605,12 @@ impl TranscriptionManager {
                         continue;
                     }
 
-                    // While recording, keep the idle timer fresh so the
-                    // model is never unloaded mid-session.
+                    // While recording or transcribing a file, keep the idle
+                    // timer fresh so the model is never unloaded mid-session.
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .is_some_and(|a| a.is_recording());
-                    if is_recording {
+                    if is_recording || manager_cloned.job_active() {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -906,6 +923,11 @@ impl TranscriptionManager {
     /// is loaded. Never waits for the worker to exit, so it is safe on any
     /// thread, including the event loop.
     pub fn maybe_unload_immediately(&self, context: &str) {
+        // A background file job keeps the model for its remaining chunks; it
+        // unloads the model itself when it ends.
+        if self.job_active() {
+            return;
+        }
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
@@ -1471,6 +1493,25 @@ impl TranscriptionManager {
     /// Whether a live streaming run is currently in flight.
     pub fn is_streaming(&self) -> bool {
         self.stream_active.load(Ordering::Acquire)
+    }
+
+    /// Whether a background file job is queued or running, which holds the
+    /// model.
+    pub fn job_active(&self) -> bool {
+        self.job_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_job_active(&self, active: bool) {
+        self.job_active.store(active, Ordering::Release);
+    }
+
+    /// Refuses a model switch, unload or delete while a background file job
+    /// holds the model.
+    pub fn ensure_model_unlocked(&self) -> std::result::Result<(), String> {
+        if self.job_active() {
+            return Err("The model can't change while a file is transcribing".to_string());
+        }
+        Ok(())
     }
 
     /// Shared handle to the stream router, used by the audio recorder to feed
@@ -2843,8 +2884,10 @@ impl TranscriptionManager {
 
     /// One batch run of a transcription that began at `mark`, so a cancel
     /// since then stops it. Keeps the idle watcher from unloading the model
-    /// between the runs of a chunked transcription.
-    fn run_batch(
+    /// between the runs of a chunked transcription. Also one chunk of a
+    /// background job (`transcription_jobs` holds the manager lock only for
+    /// this call, so dictation can slip in between chunks).
+    pub(crate) fn run_batch(
         &self,
         mark: CancelMark,
         pcm: Vec<f32>,
@@ -2874,6 +2917,139 @@ impl TranscriptionManager {
                 }
                 transcript
             })
+    }
+
+    /// Read everything a background chunked transcription runs with, waiting
+    /// out any model load first. One call per job, before its first chunk:
+    /// the model can't change until the job ends (`job_active` holds it).
+    ///
+    /// Fork adaptation of upstream's `TranscriptionManager::batch_context` +
+    /// `transcribe_in_chunks` (managers/transcription/job.rs): the fork's
+    /// `TranscriptionManager` sits behind a `parking_lot::Mutex` that the
+    /// dictation path only acquires with a bounded wait, so the chunk loop
+    /// lives in `transcription_jobs` and takes this lock per chunk instead
+    /// of holding it across a whole file. Follows the fork's
+    /// `transcribe_internal` shape (bounded load wait, AppError, sherpa
+    /// guard).
+    pub fn prepare_background_transcription(&self) -> AppResult<BackgroundSetup> {
+        self.touch_activity();
+
+        // Wait out any model load, bounded like the final-transcription path:
+        // the watchdog prevents a wedged loader thread from blocking a job
+        // forever.
+        {
+            let mut is_loading = match self.is_loading.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!("Recovered poisoned is_loading mutex in prepare_background_transcription — a panic occurred earlier this session");
+                    e.into_inner()
+                }
+            };
+            let wait_start = Instant::now();
+            while *is_loading {
+                if wait_start.elapsed() >= MODEL_LOAD_WAIT_TIMEOUT {
+                    error!("[IS_LOADING-WATCHDOG] timed out waiting for model load");
+                    *is_loading = false;
+                    self.loading_condvar.notify_all();
+                    self.take_pending_model();
+                    return Err(AppError::ModelNotLoaded);
+                }
+                let guard = self
+                    .loading_condvar
+                    .wait_timeout(is_loading, Duration::from_millis(100))
+                    .unwrap();
+                is_loading = guard.0;
+            }
+        }
+        let Some(info) = self.engine.loaded() else {
+            return Err(AppError::ModelNotLoaded);
+        };
+
+        let settings = get_settings(&self.app_handle);
+        let active_model = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+
+        // Sherpa bundle models (Kroko) are live-captions-only: they load
+        // into the in-process streaming engine and have no batch
+        // transcription path (same guard as `transcribe_internal`).
+        if self.model_manager.is_sherpa_model(&active_model) {
+            return Err(AppError::Transcription {
+                message: format!(
+                    "'{}' is a live-captions-only model and cannot be used \
+                     as the main transcription model",
+                    active_model
+                ),
+                source: anyhow::anyhow!("sherpa streaming models have no batch transcription path"),
+            });
+        }
+
+        let validated_language =
+            effective_language_for_model(&settings, self.model_manager.as_ref(), &active_model);
+
+        // Read once, before the first chunk.
+        let model_supports_translate = info.capabilities.supports_translate;
+        let languages = info.capabilities.languages.clone();
+        let vocabulary = vocabulary_for_model(info.supports_vocabulary, &settings.custom_words);
+        let custom_words_prompted = !vocabulary.is_empty();
+        let run_plan = transcribe_cpp_run_plan(
+            settings.translate_to_english,
+            &validated_language,
+            &languages,
+            model_supports_translate,
+        );
+        let output_was_translated = run_plan.target_language.as_deref() == Some("en");
+        let applied_language_hint = run_plan.language.clone();
+        let run_options = RunOptions {
+            task: run_plan.task,
+            language: run_plan.language,
+            target_language: run_plan.target_language,
+            vocabulary,
+            ..Default::default()
+        };
+
+        Ok(BackgroundSetup {
+            settings,
+            active_model,
+            languages,
+            applied_language_hint,
+            output_was_translated,
+            custom_words_prompted,
+            run_options,
+        })
+    }
+
+    /// Post-process the transcripts of a background chunked transcription:
+    /// one paragraph per chunk, each with the fork's full text pipeline and
+    /// per-chunk language evidence, joined the way the final paste joins
+    /// them.
+    pub(crate) fn finish_background_transcription(
+        setup: &BackgroundSetup,
+        transcripts: Vec<Transcript>,
+    ) -> String {
+        transcripts
+            .into_iter()
+            .map(|t| {
+                let output_language = with_model_detected_language(
+                    resolve_output_language_evidence(
+                        &setup.settings,
+                        setup.applied_language_hint.as_deref(),
+                        &setup.languages,
+                        setup.output_was_translated,
+                    ),
+                    t.language,
+                );
+                post_process_transcription_text(
+                    t.text,
+                    &setup.settings,
+                    setup.custom_words_prompted,
+                    &output_language,
+                    &setup.languages,
+                )
+            })
+            .filter(|p| !p.trim().is_empty())
+            .collect::<Vec<String>>()
+            .join("\n\n")
     }
 
     /// Run a full transcription synchronously and return only the text.
@@ -3379,6 +3555,18 @@ struct RunOutcome {
     /// Chunk audio↔char spans of the joined text (multi-chunk runs only),
     /// for the voice-insert audio anchors.
     chunk_timeline: Option<ChunkTimeline>,
+}
+
+/// What a background chunked transcription runs with, read once before its
+/// first chunk (fork counterpart of upstream's `BatchContext` + `RunSetup`).
+pub(crate) struct BackgroundSetup {
+    pub(crate) settings: AppSettings,
+    pub(crate) active_model: String,
+    languages: Vec<String>,
+    applied_language_hint: Option<String>,
+    output_was_translated: bool,
+    custom_words_prompted: bool,
+    pub(crate) run_options: RunOptions,
 }
 
 /// Fork transcription post-processing: last-resort language evidence from the

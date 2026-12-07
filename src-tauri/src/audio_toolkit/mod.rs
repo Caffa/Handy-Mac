@@ -10,7 +10,7 @@ pub mod utils;
 pub mod vad;
 
 pub use audio::{
-    input_device_name, is_bluetooth_audio_active, is_bluetooth_device_name,
+    decode_audio_file, input_device_name, is_bluetooth_audio_active, is_bluetooth_device_name,
     is_bluetooth_input_active, is_bluetooth_output_device, list_output_devices, output_device_name,
     read_wav_samples, save_wav_file, validate_audio, validate_wav_file, verify_wav_file,
     AudioValidationResult, CaptureControl, CaptureSink, CaptureSinkConfig, CaptureVad,

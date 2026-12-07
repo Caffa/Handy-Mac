@@ -141,7 +141,8 @@
       "languageOnly": "{{language}} Only",
       "translation": "Can translate to English",
       "translate": "Translate to English"
-    }
+    },
+    "lockedWhileTranscribing": "You can switch models once History finishes transcribing."
   },
   "settings": {
     "modelSettings": {
@@ -533,7 +534,7 @@
       },
       "longFormChunking": {
         "title": "Long Audio Chunking",
-        "description": "Splits long recordings at pauses before transcribing, which typically improves transcription performance."
+        "description": "Splits long recordings at pauses before transcribing, which typically improves transcription performance. Transcribed files and long re-transcriptions are always split."
       },
       "liveCaptions": {
         "label": "Live Captions",
@@ -694,7 +695,6 @@
       "delete": "Delete entry",
       "deleteError": "Failed to delete entry. Please try again.",
       "retranscribe": "Re-transcribe",
-      "retranscribeError": "Failed to re-transcribe. Please try again.",
       "transcribing": "Transcribing...",
       "transcriptionFailed": "Transcription failed. You can re-transcribe using the retry icon.",
       "routed": "Routed",
@@ -705,7 +705,20 @@
       "audioSource": "Audio source",
       "rawAudio": "Raw",
       "vadAudio": "VAD-filtered",
-      "vadNotAvailable": "VAD-filtered recording not available for this entry"
+      "vadNotAvailable": "VAD-filtered recording not available for this entry",
+      "cancelTranscription": "Cancel transcription",
+      "notTranscribed": "Not transcribed. You can transcribe it using the retry icon.",
+      "transcribeFile": "Transcribe File",
+      "mediaFiles": "Audio and video",
+      "fileUnsupported": "Couldn't read audio from {{name}}.",
+      "readingFile": "Reading {{name}}...",
+      "transcribeFailed": "Transcription failed. Please try again.",
+      "waiting": "Waiting to transcribe",
+      "transcribingPercent": "Transcribing, {{percent}}%",
+      "showMore": "Show more",
+      "showLess": "Show less",
+      "dropTitle": "Drop to transcribe",
+      "dropDescription": "It'll show up in History."
     },
     "retryQueue": {
       "title": "Failed Transcriptions",

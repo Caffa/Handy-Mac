@@ -159,6 +159,11 @@ pub struct HistoryEntry {
     /// File name of the VAD-filtered WAV recording (for debugging VAD quality).
     /// The main `file_name` field now stores the raw (unfiltered) recording.
     pub file_name_vad: Option<String>,
+    /// The name of the file this entry was transcribed from; `None` for a
+    /// dictation. Set by the file-transcription jobs (upstream 73c09585);
+    /// such entries never age out of retention and never count as the "last
+    /// transcript".
+    pub source_name: Option<String>,
 }
 
 pub struct HistoryManager {
@@ -262,6 +267,35 @@ impl HistoryManager {
         // (e.g., from failed migrations that were manually patched)
         self.verify_and_fix_schema(&conn)?;
 
+        // Not a migration: a higher user_version makes released builds refuse
+        // the database, while an extra nullable column is invisible to them
+        // (upstream 73c09585, "keep history.db openable by older and newer
+        // versions").
+        Self::ensure_source_name_column(&conn)?;
+
+        Ok(())
+    }
+
+    /// Whether `transcription_history` has a column with that name.
+    fn has_column(conn: &Connection, name: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('transcription_history') WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Adds the `source_name` column if it is missing, without touching
+    /// `user_version`. Idempotent; older and newer builds can still open the
+    /// database either way.
+    fn ensure_source_name_column(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "source_name")? {
+            conn.execute(
+                "ALTER TABLE transcription_history ADD COLUMN source_name TEXT",
+                [],
+            )?;
+            info!("Added the source_name column to transcription history");
+        }
         Ok(())
     }
 
@@ -482,6 +516,10 @@ impl HistoryManager {
             quality: row.get("quality").unwrap_or(None),
             speech_speed: row.get("speech_speed").unwrap_or(None),
             file_name_vad: row.get("file_name_vad").unwrap_or(None),
+            // Optional column added without a migration (keeps user_version
+            // low so older builds can still open the database); queries that
+            // don't select it read as `None`.
+            source_name: row.get("source_name").unwrap_or(None),
         })
     }
 
@@ -582,11 +620,79 @@ impl HistoryManager {
             quality: None,
             speech_speed: None,
             file_name_vad,
+            source_name: None,
         };
 
         debug!("Saved history entry with id {}", entry.id);
 
         self.cleanup_old_entries()?;
+
+        // Emit typed event for real-time frontend updates
+        if let Err(e) = (HistoryUpdate::Added {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(entry)
+    }
+
+    /// Save the entry for a file whose audio is already at `file_name` (the
+    /// recording is written before this call, so a quit never leaves an
+    /// entry without audio). Its transcription is queued separately by the
+    /// jobs manager. Retention never removes it (only deleting it does);
+    /// never post-processed. Upstream 73c09585.
+    pub fn save_file_entry(&self, file_name: String, source_name: String) -> Result<HistoryEntry> {
+        let timestamp = Utc::now().timestamp();
+        let title = self.format_timestamp_title(timestamp);
+
+        let conn = self.get_connection()?;
+        conn.execute(
+            "INSERT INTO transcription_history (
+                file_name,
+                timestamp,
+                saved,
+                title,
+                transcription_text,
+                post_process_requested,
+                source_name
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &file_name,
+                timestamp,
+                false,
+                &title,
+                String::new(),
+                false,
+                &source_name,
+            ],
+        )?;
+
+        let entry = HistoryEntry {
+            id: conn.last_insert_rowid(),
+            file_name,
+            timestamp,
+            saved: false,
+            title,
+            transcription_text: String::new(),
+            delivered_text: None,
+            post_processed_text: None,
+            post_process_prompt: None,
+            post_process_requested: false,
+            model_id: None,
+            routed: false,
+            routing_result: None,
+            tags: None,
+            ground_truth: None,
+            quality: None,
+            speech_speed: None,
+            file_name_vad: None,
+            source_name: Some(source_name),
+        };
+
+        debug!("Saved file history entry with id {}", entry.id);
 
         // Emit typed event for real-time frontend updates
         if let Err(e) = (HistoryUpdate::Added {
@@ -811,9 +917,10 @@ impl HistoryManager {
     fn cleanup_by_count(&self, limit: usize) -> Result<()> {
         let conn = self.get_connection()?;
 
-        // Get all entries that are not saved, ordered by timestamp desc
+        // Unsaved dictations, newest first. Transcribed files are only ever
+        // deleted explicitly, and don't count toward the limit.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 ORDER BY timestamp DESC "
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source_name IS NULL ORDER BY timestamp DESC "
         )?;
 
         let rows = stmt.query_map([], |row| {
@@ -852,9 +959,10 @@ impl HistoryManager {
             _ => unreachable!("should not be reached."),
         };
 
-        // Get all unsaved entries older than the cutoff timestamp
+        // Unsaved dictations older than the cutoff; transcribed files are
+        // only ever deleted explicitly.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND timestamp < ?1",
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source_name IS NULL AND timestamp < ?1",
         )?;
 
         let rows = stmt.query_map(params![cutoff_timestamp], |row| {
@@ -890,7 +998,7 @@ impl HistoryManager {
             (Some(cursor_id), Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad, source_name
                      FROM transcription_history
                      WHERE id < ?1
                      ORDER BY id DESC
@@ -904,7 +1012,7 @@ impl HistoryManager {
             (None, Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad, source_name
                      FROM transcription_history
                      ORDER BY id DESC
                      LIMIT ?1",
@@ -916,7 +1024,7 @@ impl HistoryManager {
             }
             (_, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, delivered_text, post_processed_text, post_process_prompt, post_process_requested, model_id, routed, routing_result, tags, ground_truth, quality, speech_speed, file_name_vad, source_name
                      FROM transcription_history
                      ORDER BY id DESC ",
                 )?;
@@ -966,7 +1074,8 @@ impl HistoryManager {
         Ok(entry)
     }
 
-    /// Get the latest entry with non-empty transcription text.
+    /// Get the latest entry with non-empty transcription text. Files are
+    /// left out: a long file's transcript is never the "last transcript".
     pub fn get_latest_completed_entry(&self) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         Self::get_latest_completed_entry_with_conn(&conn)
@@ -994,7 +1103,7 @@ impl HistoryManager {
                 speech_speed,
                 file_name_vad
              FROM transcription_history
-             WHERE LENGTH(transcription_text) > 0
+             WHERE LENGTH(transcription_text) > 0 AND source_name IS NULL
              ORDER BY timestamp DESC
              LIMIT 1",
         )?;
@@ -1831,6 +1940,10 @@ mod tests {
         migrations
             .to_latest(&mut conn)
             .expect("apply history migrations ");
+        // Production adds source_name after the migrations (no version bump),
+        // so the fixture does too.
+        HistoryManager::ensure_source_name_column(&conn)
+            .expect("add the source_name column ");
         conn
     }
 
@@ -1872,6 +1985,67 @@ mod tests {
             ],
         )
         .expect("insert history entry ");
+    }
+
+    fn user_version(conn: &Connection) -> i32 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read user_version")
+    }
+
+    #[test]
+    fn migrating_adds_source_name_without_raising_the_version() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        let migrations = Migrations::new(MIGRATIONS.to_vec());
+        migrations.to_latest(&mut conn).expect("apply migrations");
+        HistoryManager::ensure_source_name_column(&conn).expect("add the source_name column");
+        assert!(HistoryManager::has_column(&conn, "source_name").expect("read table info"));
+        assert_eq!(user_version(&conn), MIGRATIONS.len() as i32);
+
+        // Opening it again changes nothing.
+        HistoryManager::ensure_source_name_column(&conn).expect("add the column again");
+        assert_eq!(user_version(&conn), MIGRATIONS.len() as i32);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_handy_still_opens() {
+        // The fork's init_database clamps a too-new user_version back to the
+        // current migrations (verify_and_fix_schema); this test covers the
+        // part this file owns: the column is still added, and the database
+        // keeps working, either way.
+        let mut conn = setup_conn();
+        conn.execute(
+            "ALTER TABLE transcription_history ADD COLUMN from_the_future TEXT",
+            [],
+        )
+        .expect("add newer column");
+        conn.pragma_update(None, "user_version", MIGRATIONS.len() as i32 + 3)
+            .expect("set newer version");
+
+        HistoryManager::ensure_source_name_column(&conn).expect("open newer database");
+        insert_entry(&conn, 100, "still works", None);
+        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
+            .expect("fetch latest entry")
+            .expect("entry exists");
+        assert_eq!(entry.transcription_text, "still works");
+    }
+
+    #[test]
+    fn get_latest_completed_entry_skips_files() {
+        let conn = setup_conn();
+        HistoryManager::ensure_source_name_column(&conn).expect("add the source_name column");
+        insert_entry(&conn, 100, "dictated", None);
+        conn.execute(
+            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text, source_name)
+             VALUES ('handy-file-1.wav', 200, 1, 'file', 'from a file', 'talk.mp3')",
+            [],
+        )
+        .expect("insert file entry");
+
+        let entry = HistoryManager::get_latest_completed_entry_with_conn(&conn)
+            .expect("fetch latest completed entry")
+            .expect("completed entry exists");
+
+        assert_eq!(entry.transcription_text, "dictated");
     }
 
     #[test]
