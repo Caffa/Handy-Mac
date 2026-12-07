@@ -528,6 +528,13 @@ impl super::ShortcutAction for TranscribeAction {
 
                 if processed_samples.is_empty() {
                     warn!("[STOP-DIAGNOSTIC] Recording produced no audio samples; hiding overlay");
+                    // Hardware-muted-since-boot mics land here with no
+                    // liveness abort earlier in the pipeline, so raise
+                    // the same notice as the other silent-take paths.
+                    crate::notices::raise(
+                        &ah,
+                        Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation),
+                    );
                     // Finalize the tracker session (same pattern as the
                     // None-branch below) so an empty stop cannot leak a
                     // ghost "still active" session.
