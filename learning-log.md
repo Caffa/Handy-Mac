@@ -1,5 +1,47 @@
 # Handy-Fork Learning Log
 
+## usb_watchdog false-triggers from blank post-process output: ordering at the overwrite site (2026-12-08)
+
+### Problem
+
+- A blank LLM post-process reply used to both overwrite good dictation text AND trip `on_silent_transcription`, so the USB watchdog treated a post-processing failure as a silent microphone and could power-cycle a healthy mic.
+
+### Root cause
+
+- The post-process overwrite site applied the processed text unconditionally, and the silent-transcription tripwire ran downstream on whatever text survived — a blanked reply was indistinguishable from no speech by the time the watchdog saw it.
+
+### Fix
+
+- Non-blank guard + fallback at the overwrite site (`process_transcription_output`, commit 07e76c7f, upstream 889fca0d): a blank/timeout/`None` post-process result never replaces the original dictation (`Option<String>` seam, ADR 2026-12-08); blank input is "skipped", anything else empty is `post_process_failed`. The watchdog now sees only final post-fallback text, so it fires on genuine silence — never on a post-processing failure.
+
+## vendored handy-keys 0.2.4-handy.1 vs pristine 0.3.4: exactly 3 fork deltas (2026-12-08)
+
+### Problem
+
+- Before adopting upstream's 0.3.6 bump, the vendored `handy-keys` crate's drift from pristine needed to be known — otherwise the upgrade would silently drop fork patches or carry hidden deltas.
+
+### Facts / Root cause
+
+- The pristine-0.3.4 diff contains exactly 3 fork deltas: (1) the `log` dependency dropped (upstream 0.3.6 ships it as optional), (2) suppressed-press logging re-applied, (3) `reset_pressed_hotkeys` re-applied. Nothing else differs.
+
+### Fix
+
+- Delta inventory byte-verified against the crates.io 0.3.4 and 0.3.6 tarballs, so the 0.3.6 adoption is a known, complete re-apply of exactly those deltas — no unknown drift remains.
+
+## coordinator stamp semantics: edge-time vs dequeue-time stamps in Command::Input handling (2026-12-08)
+
+### Problem
+
+- Tap/hold classification and busy-window math after the sync-cycle coordinator changes depended on which clock each stamp rides — mixing them misclassifies fumbles and mis-ages stages.
+
+### Root cause
+
+- `Command::Input.received_at` is stamped at the input edge (when the press/release arrived), while stage stamps are taken when the command is dequeued — the two values can diverge under queue delay.
+
+### Fix
+
+- Semantics pinned (with tests): tap/hold classification stamps ride `Command::Input.received_at` (edge time — `saturating_duration_since(p.pressed_at)` and the `since`/`started_at` anchors), while `Stage::Processing` stamps stay dequeue-time. Saturating subtraction (`saturating_duration_since` / `saturating_sub`) guards clock inversion everywhere the two clocks meet, so a dequeue after an edge can never produce a negative duration panic.
+
 ## Bottom-position live captions invisible: top-anchored tall window spilled below the screen (2026-12-07)
 
 ### Problem
