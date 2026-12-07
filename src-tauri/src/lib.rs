@@ -193,20 +193,17 @@ fn build_console_filter() -> env_filter::Filter {
 /// macOS 26+ (#1787). Launching as Accessory avoids the transition entirely;
 /// showing the window later promotes to Regular, which is the supported direction.
 ///
-/// Mirrors the show-window decision in `setup`: the app launches without a
-/// Dock icon only when it will start hidden (setting or `--start-hidden`) AND a
-/// tray icon is available (setting and not `--no-tray`). With no tray the Dock
-/// icon stays as the only way back into the app.
+/// Mirrors the show-window decision in `setup`: only a hidden start into the
+/// menu bar (start-hidden AND tray enabled) drops the Dock icon; with the tray
+/// off Handy lives in the Dock (upstream c271a64a). Headless one-shot runs are
+/// left alone.
 #[cfg(target_os = "macos")]
 fn apply_startup_activation_policy(app: &mut tauri::App) {
     let cli_args = app.state::<CliArgs>().inner().clone();
     let settings = settings::get_settings(app.handle());
 
-    let should_hide = settings.start_hidden || cli_args.start_hidden;
-    let tray_available = settings.show_tray_icon && !cli_args.no_tray;
-
-    if should_hide && tray_available {
-        log::info!("Starting hidden with tray available: launching as Accessory (no Dock icon)");
+    if tray::starts_hidden(&settings, &cli_args) && tray::tray_enabled(&settings, &cli_args) {
+        log::info!("Starting hidden in the menu bar: launching as Accessory (no Dock icon)");
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
 }
@@ -575,9 +572,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Initialize tray menu with idle state
     utils::update_tray_menu(app_handle, &utils::TrayIconState::Idle, None);
 
-    // Apply show_tray_icon setting
-    let settings = settings::get_settings_safe(app_handle);
-    if !settings.show_tray_icon {
+    // Apply the tray setting; `--no-tray` keeps the icon hidden for this run.
+    if !tray::tray_enabled_for(app_handle) {
         tray::set_tray_visibility(app_handle, false);
     }
 
@@ -619,6 +615,13 @@ fn trigger_update_check(app: AppHandle) -> Result<(), String> {
     app.emit("check-for-updates", ())
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+/// Whether `--no-tray` was passed; the settings page then treats the tray as off.
+fn is_no_tray_flag_set(app: AppHandle) -> bool {
+    app.state::<CliArgs>().no_tray
 }
 
 #[tauri::command]
@@ -832,6 +835,7 @@ pub fn run(cli_args: CliArgs) {
             secure_input::run_keyboard_diagnostic,
             trigger_update_check,
             show_main_window_command,
+            is_no_tray_flag_set,
             commands::cancel_operation,
             commands::extend_recording,
             commands::is_portable,
@@ -1317,11 +1321,6 @@ pub fn run(cli_args: CliArgs) {
                 // Start sleep/wake listener to auto-cycle USB on wake from sleep.
                 sleep_wake::start_sleep_wake_listener(app_handle.clone());
             }
-            // Hide tray icon if --no-tray was passed
-            if cli_args.no_tray {
-                tray::set_tray_visibility(&app_handle, false);
-            }
-
             // Emit structured AppStarted event with version and platform info
             {
                 let version = app_handle.package_info().version.to_string();
@@ -1337,16 +1336,13 @@ pub fn run(cli_args: CliArgs) {
                 logging::emit(logging::AppEvent::AppStarted { version, platform });
             }
 
-            // Show main window only if not starting hidden.
-            // CLI --start-hidden flag overrides the setting.
-            // But if permission onboarding is required, always show the window.
-            let should_hide = settings.start_hidden || cli_args.start_hidden;
+            // Show main window unless this launch starts hidden.
+            // Permission onboarding always opens the window.
+            // Keep in sync with `apply_startup_activation_policy` (macOS):
+            // with the tray off, macOS still lives in the Dock, so
+            // start-hidden applies there; `--start-hidden` is always honored.
             let should_force_show = should_force_show_permissions_window(&app_handle);
-
-            // If start_hidden but tray is disabled, we must show the window
-            // anyway. Without a tray icon, the dock is the only way back in.
-            let tray_available = settings.show_tray_icon && !cli_args.no_tray;
-            if should_force_show || !should_hide || !tray_available {
+            if should_force_show || !tray::starts_hidden(&settings, &cli_args) {
                 show_main_window(&app_handle);
             }
 
@@ -1386,24 +1382,27 @@ pub fn run(cli_args: CliArgs) {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                let tray_enabled = tray::tray_enabled_for(window.app_handle());
+
+                // Windows/Linux without a tray: nowhere to live, so closing quits.
+                #[cfg(not(target_os = "macos"))]
+                if !tray_enabled && window.label() == "main" {
+                    window.app_handle().exit(0);
+                    return;
+                }
+
                 api.prevent_close();
                 let _res = window.hide();
 
+                // macOS: menu bar only (tray on) or stay in the Dock (tray off).
                 #[cfg(target_os = "macos")]
-                {
-                    let settings = get_settings_safe(&window.app_handle());
-                    let tray_visible =
-                        settings.show_tray_icon && !window.app_handle().state::<CliArgs>().no_tray;
-                    if tray_visible {
-                        // Tray is available: hide the dock icon, app lives in the tray
-                        let res = window
-                            .app_handle()
-                            .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                        if let Err(e) = res {
-                            log::error!("Failed to set activation policy: {}", e);
-                        }
+                if tray_enabled {
+                    let res = window
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    if let Err(e) = res {
+                        log::error!("Failed to set activation policy: {}", e);
                     }
-                    // No tray: keep the dock icon visible so the user can reopen
                 }
             }
             tauri::WindowEvent::ThemeChanged(theme) => {

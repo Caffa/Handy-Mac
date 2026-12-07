@@ -717,6 +717,9 @@ async triggerUpdateCheck() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async isNoTrayFlagSet() : Promise<boolean> {
+    return await TAURI_INVOKE("is_no_tray_flag_set");
+},
 async showMainWindowCommand() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("show_main_window_command") };
