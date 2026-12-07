@@ -20,6 +20,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { commands } from "@/bindings";
+import type { OverlayPosition } from "@/bindings";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import type { CaptionSegment } from "../lib/captionSegments";
 import { getLanguageDirection } from "@/lib/utils/rtl";
@@ -73,6 +74,7 @@ export interface RouterResultEvent {
 interface UseOverlaySharedStateReturn {
   // Overlay settings
   overlayScale: number;
+  overlayPosition: OverlayPosition;
   direction: "ltr" | "rtl";
   recordingElapsedSecs: number;
   liveCaptionsEnabled: boolean;
@@ -154,6 +156,12 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
 
   // Overlay scale setting
   const [overlayScale, setOverlayScale] = useState(1.0);
+
+  // Overlay position setting — which screen edge the window anchors to.
+  // Default "bottom" matches the backend default (default_overlay_position,
+  // non-Linux) and the default used when the fetch fails.
+  const [overlayPosition, setOverlayPosition] =
+    useState<OverlayPosition>("bottom");
 
   const direction = getLanguageDirection(i18n.language);
 
@@ -280,16 +288,17 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
     fetchSettings();
   }, [isVisible]);
 
-  // Fetch overlay scale setting
+  // Fetch overlay scale + position settings
   useEffect(() => {
     const fetchOverlayScale = async () => {
       try {
         const result = await commands.getAppSettings();
         if (result.status === "ok" && result.data) {
           setOverlayScale(result.data.overlay_scale ?? 1.0);
+          setOverlayPosition(result.data.overlay_position ?? "bottom");
         }
       } catch {
-        // Silently ignore — default to 1.0
+        // Silently ignore — default to 1.0 / bottom
       }
     };
     fetchOverlayScale();
@@ -333,6 +342,7 @@ export function useOverlaySharedState(): UseOverlaySharedStateReturn {
     state,
     setState,
     overlayScale,
+    overlayPosition,
     direction,
     recordingElapsedSecs,
     liveCaptionsEnabled,

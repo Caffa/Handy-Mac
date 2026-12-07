@@ -39,6 +39,14 @@ interface UseCaptionPanelGrowOptions {
   active: boolean;
   /** Overlay scale setting (scales the line step and padding slack). */
   overlayScale: number;
+  /** Window-bottom space (unscaled px) the box must clear in the
+   *  bottom-anchored layout — CAPTION_BOX_BOTTOM_OFFSET_PX (292) when the
+   *  pill is flipped (OverlayPosition Bottom|None). The growth request adds
+   *  reserve·s so the grown window actually covers the box, and the word
+   *  cap uses it as the viewport reservation. 0/undefined (top-anchored)
+   *  keeps the legacy request shape: the base 280·s window already includes
+   *  the box's 80·s top offset there. */
+  bottomReservePx?: number;
   /** Receives the height-derived word cap after each resize request, and
    * null on deactivate so the next session starts unbounded (Recording-
    * Overlay funnels this into the ref useLiveCaptions reads). */
@@ -60,14 +68,19 @@ export function useCaptionPanelGrow({
   boxRef,
   active,
   overlayScale,
+  bottomReservePx = 0,
   onCapChange,
 }: UseCaptionPanelGrowOptions): void {
   // Live refs so the (per-active-period) effect always reads current values.
   const overlayScaleRef = useRef(overlayScale);
+  const bottomReservePxRef = useRef(bottomReservePx);
   const onCapChangeRef = useRef(onCapChange);
   useEffect(() => {
     overlayScaleRef.current = overlayScale;
   }, [overlayScale]);
+  useEffect(() => {
+    bottomReservePxRef.current = bottomReservePx;
+  }, [bottomReservePx]);
   useEffect(() => {
     onCapChangeRef.current = onCapChange;
   }, [onCapChange]);
@@ -82,14 +95,21 @@ export function useCaptionPanelGrow({
 
     const requestHeight = (measured: number) => {
       const scale = overlayScaleRef.current;
-      const requested = Math.ceil(measured + HEIGHT_SLACK_UNIT * scale);
+      const reserve = bottomReservePxRef.current * scale;
+      const requested = Math.ceil(measured + HEIGHT_SLACK_UNIT * scale + reserve);
       lastRequested = requested;
       commands.setOverlayCaptionContentHeight(requested).catch(() => {});
       // The word cap follows the overlay viewport (it grows with the
       // panel); the Rust screen clamp decides the true ceiling — this cap
-      // only bounds the rendered slice.
+      // only bounds the rendered slice. The reservation excludes the space
+      // the box cannot use: its 80·s top offset (top-anchored) or its
+      // 292·s bottom offset (bottom-anchored).
       onCapChangeRef.current?.(
-        computeCaptionWordCap(window.innerHeight, scale),
+        computeCaptionWordCap(
+          window.innerHeight,
+          scale,
+          bottomReservePxRef.current > 0 ? bottomReservePxRef.current : undefined,
+        ),
       );
     };
 

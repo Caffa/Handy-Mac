@@ -313,17 +313,27 @@ export const MAX_DISPLAY_WORDS = EMERGENCY_MAX_DISPLAY_WORDS;
  * `viewportHeightPx` is the available panel height in CSS px (logical
  * points — for the overlay this is the window height; do NOT scale it by
  * overlayScale here, the caller passes a scale-aware viewport). The math
- * mirrors .live-captions-box: ~80·s px reserved above the box, 18·s px
- * font with 1.4 line-height per row, and ≈12 words per rendered line
- * (an average at the box's min width — exact fitting is the Rust-side
- * screen clamp's job, this cap only keeps the slice honest).
+ * mirrors .live-captions-box: 18·s px font with 1.4 line-height per row,
+ * and ≈12 words per rendered line (an average at the box's min width —
+ * exact fitting is the Rust-side screen clamp's job, this cap only keeps
+ * the slice honest).
+ *
+ * `reservedPx` (unscaled) is the vertical space inside the viewport the box
+ * cannot use, scaled internally: `80` — the box's window-relative top
+ * offset — in the top-anchored layout (default), or
+ * `CAPTION_BOX_BOTTOM_OFFSET_PX` (292) — the pill region + gap below the
+ * box — in the bottom-anchored layout (see overlayView.ts /
+ * .overlay-position-bottom).
  */
 export function computeCaptionWordCap(
   viewportHeightPx: number,
   overlayScale: number,
+  reservedPx: number = 80,
 ): number {
   const lineStep = 18 * overlayScale * 1.4;
-  const lines = Math.floor((viewportHeightPx - 80 * overlayScale) / lineStep);
+  const lines = Math.floor(
+    (viewportHeightPx - reservedPx * overlayScale) / lineStep,
+  );
   return Math.min(EMERGENCY_MAX_DISPLAY_WORDS, Math.max(12, lines * 12));
 }
 

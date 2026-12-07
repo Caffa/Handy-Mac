@@ -30,6 +30,7 @@ import "./RecordingOverlay.css";
 import { commands } from "@/bindings";
 import { useOverlaySharedState } from "./hooks/useOverlayState";
 import { useAppState } from "./hooks/useAppState";
+import { useOsType } from "@/hooks/useOsType";
 import { useVisualizer } from "./hooks/useVisualizer";
 import { useLiveCaptions } from "./hooks/useLiveCaptions";
 import { useCaptionPanelGrow } from "./hooks/useCaptionPanelGrow";
@@ -38,7 +39,12 @@ import { useRouterPreview } from "./hooks/useRouterPreview";
 import { useUSBRecovery } from "./hooks/useUSBRecovery";
 import { useWriteForMe } from "./hooks/useWriteForMe";
 import { useRecordingTimeoutWarning } from "./hooks/useRecordingTimeoutWarning";
-import { deriveOverlayView } from "./lib/overlayView";
+import {
+  deriveOverlayView,
+  isBottomCaptionPosition,
+  shouldFlipPillForBottom,
+  CAPTION_BOX_BOTTOM_OFFSET_PX,
+} from "./lib/overlayView";
 import {
   VisualizerBars,
   LiveCaptionsBox,
@@ -62,6 +68,7 @@ const RecordingOverlay: React.FC = () => {
     state: legacyState,
     setState,
     overlayScale,
+    overlayPosition,
     direction,
     recordingElapsedSecs,
     // State owned by useOverlaySharedState, shared with sub-hooks
@@ -139,6 +146,21 @@ const RecordingOverlay: React.FC = () => {
   useEffect(() => {
     setIsVisible(backendState.isVisible);
   }, [backendState.isVisible, setIsVisible]);
+
+  // ─── Bottom-anchored layout (macOS) ─────────────────────────────────
+  // In OverlayPosition::Bottom|None the backend pins the window's BOTTOM
+  // edge (overlay_window_y in src-tauri/src/overlay.rs), so the frontend
+  // renders flipped: the pill at the window's bottom edge and the caption
+  // box above it, growth extending upward. The router's tall preview
+  // canvas (confirming/processing) keeps the legacy top-anchored window
+  // and must NOT flip (shouldFlipPillForBottom). macOS only: the overlay
+  // geometry constants are macOS-owned in this fork; other platforms keep
+  // today's layout.
+  const osType = useOsType();
+  const isMacOS = osType === "macos";
+  const flipPill =
+    shouldFlipPillForBottom(overlayPosition, state, isRouter) && isMacOS;
+  const bottomCaptions = isBottomCaptionPosition(overlayPosition) && isMacOS;
 
   // ─── Sync backend state to legacy setState ───────────────────────────
   // Sub-hooks like useUSBRecovery and useRouterPreview still use setState
@@ -274,6 +296,12 @@ const RecordingOverlay: React.FC = () => {
       liveCaptionsEnabled &&
       !routerResultActive,
     overlayScale,
+    // In the bottom-anchored layout the box hangs CAPTION_BOX_BOTTOM_OFFSET
+    // px (scaled) above the window's bottom edge — the grow request must
+    // reserve that space or the grown window never covers the box (the
+    // top-anchored layout needs no reserve: the base 280·s window already
+    // includes the box's 80·s top offset).
+    bottomReservePx: bottomCaptions ? CAPTION_BOX_BOTTOM_OFFSET_PX : 0,
     onCapChange: handleCaptionCapChange,
   });
 
@@ -363,6 +391,7 @@ const RecordingOverlay: React.FC = () => {
     const classes = ["recording-overlay"];
     if (isVisible) classes.push("fade-in");
     if (isRouter) classes.push("routing-mode");
+    if (flipPill) classes.push("overlay-position-bottom");
     if ((micDeadWarning || lowAudioWarning) && state === "recording")
       classes.push("mic-dead-overlay");
     if (state === "usb-cycling") classes.push("usb-cycling-overlay");
@@ -490,7 +519,10 @@ const RecordingOverlay: React.FC = () => {
           Upstream 417dc6ac: while recording with no text yet, a slow model
           load (>2s) opens the panel with a "Loading model..." notice, so
           speech that isn't transcribing yet doesn't look ignored. Warm loads
-          never flash it. */}
+          never flash it. Both branches share one LiveCaptionsBox type in the
+          same tree position, so React reuses the DOM node across the
+          notice→text swap and captionBoxRef (observed by useCaptionPanelGrow)
+          stays attached — the notice site therefore carries the ref too. */}
       {isVisible &&
         backendState.appState.state === "Recording" &&
         liveCaptionsEnabled &&
@@ -504,14 +536,17 @@ const RecordingOverlay: React.FC = () => {
             overlayScale={overlayScale}
             isRouter={isRouter}
             streaming={streaming}
+            flipForBottom={bottomCaptions}
           />
         ) : (
           modelLoadSlow && (
             <LiveCaptionsBox
+              ref={captionBoxRef}
               notice={t("overlay.loadingModel")}
               direction={direction}
               overlayScale={overlayScale}
               isRouter={isRouter}
+              flipForBottom={bottomCaptions}
             />
           )
         ))}

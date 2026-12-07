@@ -30,6 +30,10 @@ interface LiveCaptionsBoxProps {
   /** Optional notice (e.g. "Loading model...") rendered in place of text
    *  while the model is still loading and no transcription has arrived. */
   notice?: string;
+  /** Appends the bottom-anchored layout class for OverlayPosition
+   *  Bottom|None (pill at the window bottom, box above it — see
+   *  shouldFlipPillForBottom / .overlay-position-bottom). */
+  flipForBottom?: boolean;
 }
 
 /** Render caption text, coloring [[...]] voice-insert tokens. */
@@ -79,7 +83,7 @@ function renderCaptionSegments(segments: CaptionSegment[]): React.ReactNode[] {
 export const LiveCaptionsBox = React.memo(
   React.forwardRef<HTMLDivElement, LiveCaptionsBoxProps>(
     function LiveCaptionsBox(
-      { text, segments, direction, overlayScale, isRouter, streaming = false, notice },
+      { text, segments, direction, overlayScale, isRouter, streaming = false, notice, flipForBottom = false },
       ref,
     ) {
       const { t } = useTranslation();
@@ -88,7 +92,7 @@ export const LiveCaptionsBox = React.memo(
         <div
           ref={ref}
           dir={direction}
-          className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}`}
+          className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}${flipForBottom ? " overlay-position-bottom" : ""}`}
           style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
           role="status"
           aria-live="polite"

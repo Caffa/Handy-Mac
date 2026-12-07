@@ -152,6 +152,34 @@
   opacity: 1;
 }
 
+/* ─── Bottom-anchored overlay (OverlayPosition::Bottom|None, macOS) ────
+   The backend pins the window's BOTTOM edge at the constant
+   W_b = y0 + 280·s, where y0 is the legacy top-anchored y
+   (overlay_window_y in src-tauri/src/overlay.rs). The pill therefore
+   renders at the window's bottom edge: its container (60·s tall) at
+   `bottom: 216·s` spans window rows [216·s, 276·s] from the bottom —
+   screen rows [y0 + 4·s, y0 + 64·s] for ANY window height, exactly the
+   rows the top-anchored layout renders at base geometry, so the flip
+   never moves the pill. The caption box rides at `bottom: 292·s`
+   (box bottom at screen row y0 − 12·s — the same 16·s gap between pill
+   and box the Top layout keeps), so panel growth extends upward.
+   left/right: 0 + the existing auto margins center the fixed-position
+   pill (normal-flow margin centering doesn't center fixed elements);
+   margin-block: 0 drops the 4px top margin the flip makes meaningless. */
+.recording-overlay.overlay-position-bottom {
+  position: fixed;
+  top: auto;
+  bottom: calc(216px * var(--overlay-scale));
+  left: 0;
+  right: 0;
+  margin-block: 0;
+}
+
+.live-captions-box.overlay-position-bottom {
+  top: auto;
+  bottom: calc(292px * var(--overlay-scale));
+}
+
 /* Voice-insert tokens ([[...]] wikilinks, brackets stripped, alias applied)
    render as colored inline spans. Indigo accent (#818cf8) matches the
    overlay's existing accent palette and stays distinct from warning
