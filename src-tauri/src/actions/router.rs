@@ -330,6 +330,12 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
 
         let binding_id_spawn = binding_id.to_string(); // Clone for async task
 
+        let live_captions_model = get_settings(app).live_captions_model.clone();
+        let live_captions_enabled = !live_captions_model.is_empty();
+        let live_captions_tm: Option<Arc<Mutex<TranscriptionManager>>> = app
+            .try_state::<crate::LiveCaptionsTranscriptionManager>()
+            .map(|s| Arc::clone(&s.0));
+
         // CRITICAL: Spawn the recording-stop work IMMEDIATELY, before any UI/feedback
         // call that might synchronously block (e.g. AppleScript mute, overlay JS).
         // See the matching comment in TranscribeAction::stop for full rationale.
@@ -359,6 +365,23 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                     registry.finalize(s);
                 }
             }
+
+            // Live-captions cleanup: router dictations never open a live stream
+            // (only TranscribeAction::start's START-KICK calls start_stream), so
+            // their armed frames park in the StreamRouter while recording. Clear
+            // them here — mirroring TranscribeAction::stop's cancel_stream — so
+            // the NEXT normal recording cannot replay this dictation's audio as
+            // its own live captions. A single call at the top of the task covers
+            // every exit path below (empty samples, empty transcription,
+            // write-for-me, router subprocess, failure).
+            if live_captions_enabled {
+                if let Some(ref live_tm) = live_captions_tm {
+                    let guard = live_tm.lock();
+                    guard.cancel_stream();
+                    drop(guard);
+                }
+            }
+
             if let Some((processed_samples, raw_samples)) = recording_result {
                 debug!(
                     "Recording stopped, processed: {}, raw: {}",
