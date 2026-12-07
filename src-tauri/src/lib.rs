@@ -883,6 +883,7 @@ pub fn run(cli_args: CliArgs) {
             commands::audio::is_recording,
             commands::audio::get_microphone_channels,
             commands::audio::set_selected_channel,
+            commands::audio::change_airpods_mode_setting,
             commands::audio::is_usb_watchdog_available,
             commands::audio::list_usb_devices,
             commands::audio::change_usb_watchdog_enabled_setting,

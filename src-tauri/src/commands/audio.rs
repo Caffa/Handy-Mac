@@ -409,6 +409,23 @@ pub async fn set_selected_channel(app: AppHandle, channel: Option<u16>) -> Resul
     Ok(())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn change_airpods_mode_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    // Same ordering as `set_selected_channel`: reopen off the main run loop,
+    // persist only once the reopen succeeds.
+    let manager = app.state::<Arc<AudioRecordingManager>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.update_airpods_mode(enabled))
+        .await
+        .map_err(|e| format!("audio task join failed: {e}"))?
+        .map_err(|e| format!("Failed to update AirPods mode: {e}"))?;
+
+    crate::settings::patch_settings(&app, |s| {
+        s.airpods_mode = enabled;
+    });
+    Ok(())
+}
+
 // ============================================================================
 // USB Watchdog Commands
 // ============================================================================

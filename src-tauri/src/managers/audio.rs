@@ -730,16 +730,19 @@ fn create_capture_vad(
 
 /// 16 kHz mono in VAD-frame chunks, from `device` (`None`: the system
 /// default). `channel` picks one zero-based input channel; `None` averages
-/// them all.
+/// them all. `take_headset` moves a Bluetooth headset to this Mac while
+/// recording (AirPods Mode).
 fn microphone_config(
     device: Option<String>,
     channel: Option<u16>,
+    take_headset: bool,
     frames_per_chunk: usize,
 ) -> RecorderConfig {
     RecorderConfig {
         device,
         channels: channel.map_or(Channels::MixToMono, Channels::Only),
         frames_per_chunk: Some(frames_per_chunk),
+        take_headset,
         ..RecorderConfig::speech()
     }
 }
@@ -760,12 +763,23 @@ fn open_microphone(config: RecorderConfig) -> Result<OpenMicrophone, handy_recor
 fn open_microphone_on_channel(
     device: Option<String>,
     channel: Option<u16>,
+    take_headset: bool,
     frames_per_chunk: usize,
 ) -> Result<OpenMicrophone, handy_recorder::Error> {
-    match open_microphone(microphone_config(device.clone(), channel, frames_per_chunk)) {
+    match open_microphone(microphone_config(
+        device.clone(),
+        channel,
+        take_headset,
+        frames_per_chunk,
+    )) {
         Err(error) if error.kind() == ErrorKind::InvalidChannel => {
             warn!("{error}; averaging all input channels instead");
-            open_microphone(microphone_config(device, None, frames_per_chunk))
+            open_microphone(microphone_config(
+                device,
+                None,
+                take_headset,
+                frames_per_chunk,
+            ))
         }
         result => result,
     }
@@ -806,6 +820,9 @@ pub struct AudioRecordingManager {
     /// Held here rather than read from settings, which are persisted only
     /// after a channel change reopens successfully.
     selected_channel: Arc<Mutex<Option<u16>>>,
+    /// Hold a Bluetooth headset on this Mac while recording (AirPods Mode).
+    /// Held here for the same reason as `selected_channel`.
+    airpods_mode: Arc<AtomicBool>,
     /// Shared between the manager and the active sink: telemetry, pre-buffer,
     /// smart-stop sensors, and the live-captions batch gates.
     capture: Arc<CaptureControl>,
@@ -1432,6 +1449,7 @@ impl AudioRecordingManager {
             recorder: Arc::new(Mutex::new(None)),
             vad: Arc::new(Mutex::new(VadSlot::Unloaded)),
             selected_channel: Arc::new(Mutex::new(settings.selected_channel)),
+            airpods_mode: Arc::new(AtomicBool::new(settings.airpods_mode)),
             capture: Arc::clone(&capture),
             batch_buffer,
             fallback_seam,
@@ -2693,10 +2711,12 @@ impl AudioRecordingManager {
         let vad_elapsed = vad_started.elapsed();
 
         let channel = *self.selected_channel.lock();
+        let take_headset = self.airpods_mode.load(Ordering::Acquire);
         let open_started = Instant::now();
         let open_result = match open_microphone_on_channel(
             resolution.device.clone(),
             channel,
+            take_headset,
             frames_per_chunk,
         ) {
             Err(first_err) if resolution.from_cache => {
@@ -2706,7 +2726,12 @@ impl AudioRecordingManager {
                 warn!("Recorder open failed ({first_err}); re-resolving device and retrying once");
                 self.invalidate_device_cache();
                 resolution = self.resolve_microphone_device(&settings);
-                open_microphone_on_channel(resolution.device.clone(), channel, frames_per_chunk)
+                open_microphone_on_channel(
+                    resolution.device.clone(),
+                    channel,
+                    take_headset,
+                    frames_per_chunk,
+                )
             }
             result => result,
         };
@@ -2738,6 +2763,7 @@ impl AudioRecordingManager {
                     open_microphone_on_channel(
                         resolution.device.clone(),
                         channel,
+                        take_headset,
                         frames_per_chunk,
                     )?
                 } else {
@@ -3350,6 +3376,41 @@ impl AudioRecordingManager {
         if reopen {
             if let Err(error) = self.start_microphone_stream() {
                 *self.selected_channel.lock() = previous_channel;
+                return Err(error);
+            }
+        }
+        drop(state);
+        Ok(())
+    }
+
+    /// Takes effect on the next open, so a warm stream is reopened.
+    pub fn update_airpods_mode(&self, enabled: bool) -> Result<(), anyhow::Error> {
+        // Serialize against recording start/stop, same as
+        // `update_selected_channel`: restarting an active capture would
+        // discard its samples and leave the manager's recording state out of
+        // sync with the new recorder.
+        let state = self.state.lock();
+        if !matches!(*state, RecordingState::Idle) {
+            return Err(anyhow::anyhow!(
+                "Cannot change AirPods mode while recording"
+            ));
+        }
+
+        let was_open = *self.is_open.lock();
+        // Same standing-stream rule as update_selected_channel: a Bluetooth
+        // input device never holds the stream open (upstream
+        // cjpais/Handy#2045), so stop-if-open runs but the reopen happens
+        // only when the stream should be held open or a recording is live.
+        // AirPods Mode still applies on the next open (recording start).
+        let reopen = was_open && (self.wants_stream_held_open() || self.is_recording());
+        if was_open {
+            self.close_generation.fetch_add(1, Ordering::SeqCst);
+            self.stop_microphone_stream();
+        }
+        let previous = self.airpods_mode.swap(enabled, Ordering::AcqRel);
+        if reopen {
+            if let Err(error) = self.start_microphone_stream() {
+                self.airpods_mode.store(previous, Ordering::Release);
                 return Err(error);
             }
         }
@@ -4172,15 +4233,21 @@ mod tests {
 
     #[test]
     fn microphone_config_maps_the_selected_channel() {
-        let all = microphone_config(None, None, 480);
+        let all = microphone_config(None, None, false, 480);
         assert_eq!(all.channels, Channels::MixToMono);
         assert_eq!(all.sample_rate, Some(16_000));
         assert_eq!(all.frames_per_chunk, Some(480));
 
-        let second = microphone_config(Some("id".into()), Some(1), 256);
+        let second = microphone_config(Some("id".into()), Some(1), false, 256);
         assert_eq!(second.channels, Channels::Only(1));
         assert_eq!(second.device.as_deref(), Some("id"));
         assert_eq!(second.frames_per_chunk, Some(256));
+    }
+
+    #[test]
+    fn microphone_config_takes_the_headset_only_in_airpods_mode() {
+        assert!(!microphone_config(None, None, false, 480).take_headset);
+        assert!(microphone_config(None, None, true, 480).take_headset);
     }
 
     #[test]

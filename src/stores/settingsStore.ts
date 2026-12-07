@@ -211,6 +211,14 @@ const settingUpdaters: {
     commands.changeExperimentalEnabledSetting(value as boolean),
   lazy_stream_close: (value) =>
     commands.changeLazyStreamCloseSetting(value as boolean),
+  airpods_mode: async (value) => {
+    const result = await commands.changeAirpodsModeSetting(value as boolean);
+    if (result.status === "error") {
+      // Rejected changes (e.g. mid-recording) roll the toggle back via the
+      // throw below.
+      throw new Error(result.error);
+    }
+  },
   show_tray_icon: (value) =>
     commands.changeShowTrayIconSetting(value as boolean),
   transcribe_accelerator: (value) =>
