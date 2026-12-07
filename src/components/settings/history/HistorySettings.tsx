@@ -42,7 +42,11 @@ import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
 import { RetryQueue } from "./RetryQueue";
 import { copyToClipboard } from "./clipboard";
-import { pickAndTranscribeFiles } from "./transcribeFiles";
+import {
+  pickAndTranscribeFiles,
+  useFileReadsStore,
+  type FileRead,
+} from "./transcribeFiles";
 
 const IconButton: React.FC<{
   onClick: () => void;
@@ -69,6 +73,40 @@ const PAGE_SIZE = 30;
 
 // Long text folds to this many lines until "Show more".
 const FOLDED_LINES = 4;
+
+// The pulse of an entry's text while it's being transcribed.
+const TRANSCRIBE_PULSE = {
+  animation: "transcribe-pulse 3s ease-in-out infinite",
+};
+
+const TranscribePulseKeyframes: React.FC = () => (
+  <style>{`
+    @keyframes transcribe-pulse {
+      0%, 100% { color: color-mix(in srgb, var(--color-text) 40%, transparent); }
+      50% { color: color-mix(in srgb, var(--color-text) 90%, transparent); }
+    }
+  `}</style>
+);
+
+// A dropped or picked file while its audio is read, before it's an entry.
+const FileReadRow: React.FC<{ read: FileRead }> = ({ read }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="px-4 py-2 pb-5 flex flex-col gap-3">
+      <span
+        className="flex items-center gap-1 min-w-0 h-7 text-sm text-text/40"
+        title={read.name}
+      >
+        <FileAudio width={14} height={14} className="shrink-0" />
+        <span className="truncate">{read.name}</span>
+      </span>
+      <p className="italic text-sm w-full" style={TRANSCRIBE_PULSE}>
+        <TranscribePulseKeyframes />
+        {t("settings.history.readingFile")}
+      </p>
+    </div>
+  );
+};
 
 // Safe JSON parse for routing_result
 const parseRoutingResult = (
@@ -115,6 +153,7 @@ const HeaderButton: React.FC<HeaderButtonProps> = ({
 export const HistorySettings: React.FC = () => {
   const { t } = useTranslation();
   const jobs = useTranscriptionJobsStore((state) => state.jobs);
+  const reads = useFileReadsStore((state) => state.reads);
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -365,7 +404,7 @@ export const HistorySettings: React.FC = () => {
         </button>
       </div>
     );
-  } else if (entries.length === 0) {
+  } else if (entries.length === 0 && reads.length === 0) {
     content = (
       <div className="px-4 py-3 text-center text-text/60">
         {t("settings.history.empty")}
@@ -381,6 +420,9 @@ export const HistorySettings: React.FC = () => {
     content = (
       <>
         <div className="divide-y divide-mid-gray/20">
+          {reads.map((read) => (
+            <FileReadRow key={`read-${read.id}`} read={read} />
+          ))}
           {filteredEntries.map((entry) => (
             <HistoryEntryComponent
               key={entry.id}
@@ -689,7 +731,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           }`}
           style={
             retrying
-              ? { animation: "transcribe-pulse 3s ease-in-out infinite" }
+              ? TRANSCRIBE_PULSE
               : folded
                 ? {
                     display: "-webkit-box",
@@ -700,14 +742,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
                 : undefined
           }
         >
-          {retrying && (
-            <style>{`
-            @keyframes transcribe-pulse {
-              0%, 100% { color: color-mix(in srgb, var(--color-text) 40%, transparent); }
-              50% { color: color-mix(in srgb, var(--color-text) 90%, transparent); }
-            }
-          `}</style>
-          )}
+          {retrying && <TranscribePulseKeyframes />}
           {retrying
             ? progressText
             : hasTranscription
