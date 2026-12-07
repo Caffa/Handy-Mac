@@ -32,6 +32,7 @@ import { useOverlaySharedState } from "./hooks/useOverlayState";
 import { useAppState } from "./hooks/useAppState";
 import { useVisualizer } from "./hooks/useVisualizer";
 import { useLiveCaptions } from "./hooks/useLiveCaptions";
+import { useCaptionPanelGrow } from "./hooks/useCaptionPanelGrow";
 import { useModelLoadIndicator } from "./hooks/useModelLoadIndicator";
 import { useRouterPreview } from "./hooks/useRouterPreview";
 import { useUSBRecovery } from "./hooks/useUSBRecovery";
@@ -237,6 +238,14 @@ const RecordingOverlay: React.FC = () => {
     setLowAudioWarning,
   });
 
+  // ─── Live caption panel growth state ──────────────────────────────────
+  // Declared before useLiveCaptions so the options can read the ref.
+  const captionBoxRef = useRef<HTMLDivElement | null>(null);
+  const captionWordLimitRef = useRef<number | null>(null);
+  const handleCaptionCapChange = useCallback((cap: number | null) => {
+    captionWordLimitRef.current = cap;
+  }, []);
+
   // ─── Live captions (streaming transcription) ──────────────────────────
   const { streaming } = useLiveCaptions({
     state,
@@ -245,9 +254,27 @@ const RecordingOverlay: React.FC = () => {
     liveCaptionsEnabled,
     micDeadWarning,
     lowAudioWarning,
+    captionWordLimitRef,
     streamingText,
     setStreamingText,
     setCaptionSegments,
+  });
+
+  // ─── Live caption panel growth ─────────────────────────────────────────
+  // The caption box measures its own content height; this hook reports it
+  // to the backend so the NSPanel grows with speech (words stay visible
+  // instead of scrolling out of the fixed 280px canvas). Same gate as the
+  // LiveCaptionsBox render below. The word cap the hook derives is fed to
+  // useLiveCaptions via captionWordLimitRef.
+  useCaptionPanelGrow({
+    boxRef: captionBoxRef,
+    active:
+      isVisible &&
+      backendState.appState.state === "Recording" &&
+      liveCaptionsEnabled &&
+      !routerResultActive,
+    overlayScale,
+    onCapChange: handleCaptionCapChange,
   });
 
   // ─── Model load indicator (upstream 20a6685e + 417dc6ac) ───────────────
@@ -470,6 +497,7 @@ const RecordingOverlay: React.FC = () => {
         !routerResultActive &&
         (streamingText?.trim() ? (
           <LiveCaptionsBox
+            ref={captionBoxRef}
             text={streamingText}
             segments={captionSegments}
             direction={direction}

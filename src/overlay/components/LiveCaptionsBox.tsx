@@ -76,44 +76,42 @@ function renderCaptionSegments(segments: CaptionSegment[]): React.ReactNode[] {
   ));
 }
 
-export const LiveCaptionsBox: React.FC<LiveCaptionsBoxProps> = React.memo(
-  function LiveCaptionsBox({
-    text,
-    segments,
-    direction,
-    overlayScale,
-    isRouter,
-    streaming = false,
-    notice,
-  }: LiveCaptionsBoxProps) {
-    const { t } = useTranslation();
+export const LiveCaptionsBox = React.memo(
+  React.forwardRef<HTMLDivElement, LiveCaptionsBoxProps>(
+    function LiveCaptionsBox(
+      { text, segments, direction, overlayScale, isRouter, streaming = false, notice },
+      ref,
+    ) {
+      const { t } = useTranslation();
 
-    return (
-      <div
-        dir={direction}
-        className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}`}
-        style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
-        role="status"
-        aria-live="polite"
-        aria-label="Live transcription"
-      >
-        {streaming && (
-          <span
-            className="live-captions-indicator"
-            aria-label={t("overlay.liveIndicator")}
-          >
-            <span className="live-captions-dot" aria-hidden="true" />
-            <span className="live-captions-label">{t("overlay.live")}</span>
-          </span>
-        )}
-        {notice ? (
-          <span className="live-captions-loading">{notice}</span>
-        ) : segments?.length ? (
-          renderCaptionSegments(segments)
-        ) : text ? (
-          renderCaptionText(text)
-        ) : null}
-      </div>
-    );
-  },
+      return (
+        <div
+          ref={ref}
+          dir={direction}
+          className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}`}
+          style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
+          role="status"
+          aria-live="polite"
+          aria-label="Live transcription"
+        >
+          {streaming && (
+            <span
+              className="live-captions-indicator"
+              aria-label={t("overlay.liveIndicator")}
+            >
+              <span className="live-captions-dot" aria-hidden="true" />
+              <span className="live-captions-label">{t("overlay.live")}</span>
+            </span>
+          )}
+          {notice ? (
+            <span className="live-captions-loading">{notice}</span>
+          ) : segments?.length ? (
+            renderCaptionSegments(segments)
+          ) : text ? (
+            renderCaptionText(text)
+          ) : null}
+        </div>
+      );
+    },
+  ),
 );
