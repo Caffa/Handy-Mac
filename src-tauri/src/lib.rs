@@ -34,6 +34,8 @@ mod session;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub mod sherpa;
+#[cfg(target_os = "macos")]
+pub mod tinyasr;
 pub mod shortcut;
 mod signal_handle;
 mod sleep_wake;
