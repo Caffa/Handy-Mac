@@ -2603,6 +2603,7 @@ dependencies = [
  "enigo",
  "env_filter",
  "ferrous-opencc",
+ "flate2",
  "futures-util",
  "gtk",
  "gtk-layer-shell",
@@ -2660,6 +2661,7 @@ dependencies = [
  "tauri-specta",
  "tempfile",
  "thiserror 2.0.18",
+ "tinyasr",
  "tokio",
  "transcribe-cpp",
  "uuid",
@@ -7283,6 +7285,11 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=e4faba513ab85def7327b09df39feb0edb06e3d6#e4faba513ab85def7327b09df39feb0edb06e3d6"
 
 [[package]]
 name = "tinystr"

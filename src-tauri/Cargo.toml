@@ -94,6 +94,8 @@ specta-typescript = "0.0.9"
 tauri-specta = { version = "=2.0.0-rc.21", features = ["derive", "typescript"] }
 tauri-plugin-dialog = "2.6"
 tauri-plugin-notification = "2"
+# Gz unpacking of tinyasr model packs at engine load.
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
@@ -133,6 +135,10 @@ objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSNotification"
 # vendor it via SHERPA_ONNX_ARCHIVE_DIR (dir holding the archive under its
 # exact expected filename) or point at extracted libs via SHERPA_ONNX_LIB_DIR.
 sherpa-onnx = { version = "=2.0.3" }
+
+# EXPERIMENT (private fork, user-approved): Telegram tinyasr live engine.
+# GPL-3.0-or-later — linked into the binary; distributed builds of this branch carry GPL obligations.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "e4faba513ab85def7327b09df39feb0edb06e3d6" }
 
 # Whisper backend per macOS arch. Apple Silicon links the static Metal build.
 # Intel Macs are CPU-only: ggml-metal compiles its embedded shader library at
