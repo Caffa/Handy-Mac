@@ -1596,17 +1596,25 @@ impl TranscriptionManager {
             let perf = Arc::clone(&perf);
             let app_handle = self.app_handle.clone();
             let languages = languages.clone();
+            let router = Arc::clone(&self.router);
             let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
             move |progress: StreamProgress| {
                 let mut perf = lock_perf(&perf);
                 perf.record_compute(progress.elapsed);
                 perf.record_update(&progress.update);
                 if let Some(text) = progress.text {
-                    perf.record_emit();
-                    let (committed, tentative) =
-                        preview_script.convert(&text.committed, &text.tentative, &languages);
-                    // Transcribe-cpp streams carry no word timings.
-                    emit_stream_text(&app_handle, &committed, &tentative, None);
+                    // Suppress the emission once the stream router is closed
+                    // (finalize/cancel already ran): a late result arriving
+                    // after the session ended must not land in the next
+                    // recording's captions. Compute/update bookkeeping stays
+                    // unconditional.
+                    if router.is_open() {
+                        perf.record_emit();
+                        let (committed, tentative) =
+                            preview_script.convert(&text.committed, &text.tentative, &languages);
+                        // Transcribe-cpp streams carry no word timings.
+                        emit_stream_text(&app_handle, &committed, &tentative, None);
+                    }
                 }
                 perf.maybe_log();
             }
@@ -1781,6 +1789,7 @@ impl TranscriptionManager {
                 &self.app_handle,
                 &languages,
                 &pcm,
+                self.router.is_open(),
             );
         }
 
@@ -1794,6 +1803,7 @@ impl TranscriptionManager {
                         &self.app_handle,
                         &languages,
                         &pcm,
+                        self.router.is_open(),
                     );
                 }
                 StreamCmd::Finalize(reply) => {
@@ -3360,8 +3370,16 @@ fn sherpa_feed_and_emit(
     app_handle: &AppHandle,
     languages: &[String],
     pcm: &[f32],
+    emit: bool,
 ) {
     if let Some(snapshot) = engine.feed(pcm) {
+        if !emit {
+            // The engine is still fed so a following `Finalize` flushes the
+            // full audio, but the display emission is suppressed: the stream
+            // session already ended (router closed) and this text must not
+            // land in the next recording's captions.
+            return;
+        }
         let (committed, tentative) =
             preview_script.convert(&snapshot.committed, &snapshot.tentative, languages);
         // Word timings are display-only; `emit_stream_text`
