@@ -84,7 +84,11 @@ fn tinyasr_streaming_spike() {
     let models_dir = Path::new(&models_dir);
     let asr_path = models_dir.join("en-ru-uk.tzf.gz");
     let vad_path = models_dir.join("silero_vad.onnx.gz");
-    assert!(asr_path.is_file(), "missing ASR pack {}", asr_path.display());
+    assert!(
+        asr_path.is_file(),
+        "missing ASR pack {}",
+        asr_path.display()
+    );
     assert!(
         vad_path.is_file(),
         "missing VAD bundle {}",

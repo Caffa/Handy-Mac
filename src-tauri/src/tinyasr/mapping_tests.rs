@@ -79,9 +79,7 @@ fn commit_displaces_tentative() {
     );
     let snapshot = drain(
         &mut tracker,
-        vec![tinyasr::Event::Commit(vec![word(
-            "Done.", 0.5, 1.0, false,
-        )])],
+        vec![tinyasr::Event::Commit(vec![word("Done.", 0.5, 1.0, false)])],
     );
     assert_eq!(snapshot.committed, "Done.");
     assert!(snapshot.tentative.is_empty());
@@ -165,10 +163,7 @@ fn eou_events_are_diagnostics_only() {
     let after = drain(
         &mut tracker,
         vec![
-            tinyasr::Event::Eou {
-                at: 1.0,
-                p: 0.9,
-            },
+            tinyasr::Event::Eou { at: 1.0, p: 0.9 },
             tinyasr::Event::Language("en".to_string()),
         ],
     );
@@ -177,10 +172,16 @@ fn eou_events_are_diagnostics_only() {
 
 #[test]
 fn tinyasr_model_ids_match_the_registry_family() {
-    assert!(crate::tinyasr::is_tinyasr_model_id("dkaraush/tinyasr-en-ru-uk"));
-    assert!(crate::tinyasr::is_tinyasr_model_id("dkaraush/tinyasr-uz_cyrillic"));
+    assert!(crate::tinyasr::is_tinyasr_model_id(
+        "dkaraush/tinyasr-en-ru-uk"
+    ));
+    assert!(crate::tinyasr::is_tinyasr_model_id(
+        "dkaraush/tinyasr-uz_cyrillic"
+    ));
     // No prefixes: exact family only.
     assert!(!crate::tinyasr::is_tinyasr_model_id("dkaraush/tinyasr"));
     assert!(!crate::tinyasr::is_tinyasr_model_id("dkaraush/other"));
-    assert!(!crate::tinyasr::is_tinyasr_model_id("csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"));
+    assert!(!crate::tinyasr::is_tinyasr_model_id(
+        "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+    ));
 }

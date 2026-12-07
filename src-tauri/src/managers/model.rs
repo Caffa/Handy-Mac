@@ -2205,7 +2205,9 @@ impl ModelManager {
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "Cannot derive the bundle URL for '{}' from primary {} ({})",
-                        bundle_name, model_info.filename, url
+                        bundle_name,
+                        model_info.filename,
+                        url
                     )
                 })?;
             Self::download_bundle_file(

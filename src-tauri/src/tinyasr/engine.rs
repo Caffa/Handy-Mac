@@ -31,15 +31,18 @@ impl TinyasrModels {
     pub fn load(asr_gz: &Path, vad_gz: &Path) -> anyhow::Result<Self> {
         let asr = read_gz(asr_gz)?;
         let vad = read_gz(vad_gz)?;
-        let mut models = tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &vad })
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Failed to load tinyasr models (asr {}, vad {}): {}",
-                    asr_gz.display(),
-                    vad_gz.display(),
-                    error
-                )
-            })?;
+        let mut models = tinyasr::Models::load(tinyasr::Files {
+            asr: &asr,
+            vad: &vad,
+        })
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to load tinyasr models (asr {}, vad {}): {}",
+                asr_gz.display(),
+                vad_gz.display(),
+                error
+            )
+        })?;
         models.set_threads(TINYASR_NUM_THREADS);
         Ok(Self { models })
     }
@@ -91,10 +94,7 @@ impl TinyasrTracker {
 
     /// Fold one batch of tinyasr events in, then return the display snapshot
     /// the preview pipeline consumes (same shape the sherpa worker emits).
-    pub fn on_events(
-        &mut self,
-        events: impl Iterator<Item = tinyasr::Event>,
-    ) -> StreamSnapshot {
+    pub fn on_events(&mut self, events: impl Iterator<Item = tinyasr::Event>) -> StreamSnapshot {
         for event in events {
             match event {
                 tinyasr::Event::Commit(words) => {
@@ -120,7 +120,10 @@ impl TinyasrTracker {
                     // (`Session::finish` re-formats the committed words).
                     // There is no tinypar in this experiment; map it
                     // defensively anyway so a surprise can't desync.
-                    debug!("tinyasr: Replace event rewrite{} words (unreachable without tinypar)", words.len());
+                    debug!(
+                        "tinyasr: Replace event rewrite{} words (unreachable without tinypar)",
+                        words.len()
+                    );
                     self.committed_text = join_word_text(&words);
                     self.committed_words = words;
                 }

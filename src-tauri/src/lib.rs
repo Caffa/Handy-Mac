@@ -35,12 +35,12 @@ mod session;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub mod sherpa;
-#[cfg(target_os = "macos")]
-pub mod tinyasr;
 pub mod shortcut;
 mod signal_handle;
 mod sleep_wake;
 mod streaming_cancel_flag;
+#[cfg(target_os = "macos")]
+pub mod tinyasr;
 mod transcription_coordinator;
 mod tray;
 mod tray_i18n;

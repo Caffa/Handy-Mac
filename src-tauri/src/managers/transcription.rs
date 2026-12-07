@@ -648,9 +648,7 @@ impl TranscriptionManager {
         // across sessions — finalize recycles it in place and returns it to
         // the slot warm (see `run_sherpa_stream_worker`). The tinyasr slot
         // counts the same way: the models sit in-process across sessions.
-        self.engine.loaded().is_some()
-            || self.sherpa_loaded()
-            || self.tinyasr_loaded()
+        self.engine.loaded().is_some() || self.sherpa_loaded() || self.tinyasr_loaded()
     }
 
     /// Whether the in-process sherpa engine slot holds a model.
