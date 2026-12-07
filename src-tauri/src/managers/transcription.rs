@@ -1723,8 +1723,9 @@ impl TranscriptionManager {
     /// engine out of the slot for the session so a concurrent unload can't
     /// drop it mid-stream. Finalize recycles the engine in place
     /// (`SherpaEngine::finalize`) and returns it to the slot so the next
-    /// session reuses the warm model; cancel likewise returns it. Emissions
-    /// reuse the Moonshine preview pipeline (Chinese-script
+    /// session reuses the warm model; cancel likewise returns it, but only
+    /// after a discard-finalize that clears the session's text state.
+    /// Emissions reuse the Moonshine preview pipeline (Chinese-script
     /// conversion + `emit_stream_text`), attaching word timings only when
     /// voice-insert tokens are inactive. Text is display-only — the final
     /// paste path is the caller's unchanged batch flow.
@@ -1825,6 +1826,11 @@ impl TranscriptionManager {
                 // never resurrect it over an unload/model switch that won
                 // the race.
                 StreamCmd::Cancel => {
+                    // Snapshot discarded (cancel must not produce text):
+                    // finalize recycles the engine in place so no text
+                    // state (`protocol`, `fed_samples`, `last_emitted`,
+                    // `scratch`) rides back into the slot.
+                    let _ = engine.finalize();
                     self.reinsert_sherpa_engine(engine, model_id);
                     return;
                 }
@@ -1832,12 +1838,17 @@ impl TranscriptionManager {
         }
         // Channel closed without finalize/cancel: return the engine (same
         // guarded reinsert — an unload/switch that raced us wins).
+        // Snapshot discarded (cancel must not produce text): finalize
+        // recycles the engine in place so no text state (`protocol`,
+        // `fed_samples`, `last_emitted`, `scratch`) rides back into the slot.
+        let _ = engine.finalize();
         self.reinsert_sherpa_engine(engine, model_id);
     }
 
     /// Return a still-loaded sherpa engine to its slot after a stream ends
-    /// without finalize (cancel / dropped channel), unless the slot state has
-    /// moved on:
+    /// without finalize (cancel / dropped channel — both discard the
+    /// session's text state via a thrown-away finalize before reinserting),
+    /// unless the slot state has moved on:
     /// - a model switch already loaded a different engine into the slot, or
     /// - an explicit unload (or a switch's "drop previous engine first"
     ///   step) emptied it deliberately.
