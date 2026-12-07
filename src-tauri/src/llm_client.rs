@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug, Serialize)]
 struct ChatMessage {
@@ -602,6 +603,7 @@ pub async fn fetch_models(
 
     let response = client
         .get(&url)
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| report_reqwest_error("Failed to fetch models", &e))?;
