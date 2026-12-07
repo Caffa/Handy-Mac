@@ -3,8 +3,9 @@ import {
   assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
+  computeCaptionWordCap,
+  EMERGENCY_MAX_DISPLAY_WORDS,
   filterStreamingText,
-  MAX_DISPLAY_WORDS,
   sliceCaptionTail,
 } from "./captionSegments";
 
@@ -417,26 +418,28 @@ const fromWords = (words: Array<[string, boolean]>) =>
 
 // Keeps the LAST N segments and preserves their keys: the cap only scrolls
 // old words out of view, visible words are untouched (no re-key, no
-// re-animation).
+// re-animation). Uses an explicit 60-word limit — the default is now the
+// emergency bound (500); the practical cap is height-derived.
 {
   const wordList = Array.from(
     { length: 70 },
     (_, i) => [`w${i}`, i >= 60] as [string, boolean],
   );
   const segments = fromWords(wordList);
-  const tail = sliceCaptionTail(segments);
-  assert.equal(tail.length, MAX_DISPLAY_WORDS);
+  const tail = sliceCaptionTail(segments, 60);
+  assert.equal(tail.length, 60);
   assert.deepEqual(
     tail.map((s) => s.text),
-    segments.slice(segments.length - MAX_DISPLAY_WORDS).map((s) => s.text),
+    segments.slice(segments.length - 60).map((s) => s.text),
   );
   assert.deepEqual(
     tail.map((s) => s.key),
-    segments.slice(segments.length - MAX_DISPLAY_WORDS).map((s) => s.key),
+    segments.slice(segments.length - 60).map((s) => s.key),
   );
 }
 
-// Below the cap: the same array is returned untouched.
+// Below the cap: the same array is returned untouched (default = the
+// emergency bound, far above any real recording).
 {
   const segments = fromWords([
     ["hello", false],
@@ -444,6 +447,7 @@ const fromWords = (words: Array<[string, boolean]>) =>
   ]);
   assert.equal(sliceCaptionTail(segments), segments);
   assert.deepEqual(sliceCaptionTail([]), []);
+  assert.equal(EMERGENCY_MAX_DISPLAY_WORDS, 500);
 }
 
 // A custom cap slices to exactly the last N.
@@ -457,6 +461,33 @@ const fromWords = (words: Array<[string, boolean]>) =>
     sliceCaptionTail(segments, 2).map((s) => s.text),
     ["b", "c"],
   );
+}
+
+// ── computeCaptionWordCap (height-derived word cap) ──
+
+// At the old fixed canvas (280px window, scale 1) the formula lands at 84
+// words — same order as the historical 60-word cap, slightly roomier.
+{
+  assert.equal(computeCaptionWordCap(280, 1), 84);
+}
+
+// Tiny/negative viewport: the floor is 12 words — a minimum slice keeps
+// recent speech visible no matter how small the panel reports.
+{
+  assert.equal(computeCaptionWordCap(90, 1), 12);
+  assert.equal(computeCaptionWordCap(0, 1), 12);
+  assert.equal(computeCaptionWordCap(-100, 1), 12);
+}
+
+// Huge viewport: clamped to the emergency renderer/memory bound.
+{
+  assert.equal(computeCaptionWordCap(50000, 1), EMERGENCY_MAX_DISPLAY_WORDS);
+}
+
+// Scale invariance: a 2x-scaled viewport of 560 is the same physical
+// panel as 280 at 1x — same line count, same cap.
+{
+  assert.equal(computeCaptionWordCap(560, 2), computeCaptionWordCap(280, 1));
 }
 
 // ── filler regression: growing committed never strips new heads ──

@@ -19,8 +19,8 @@ import {
   assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
+  EMERGENCY_MAX_DISPLAY_WORDS,
   filterStreamingText,
-  MAX_DISPLAY_WORDS,
   sliceCaptionTail,
   type CaptionSegment,
 } from "../lib/captionSegments";
@@ -34,6 +34,11 @@ interface UseLiveCaptionsOptions {
   liveCaptionsEnabled: boolean;
   micDeadWarning: boolean;
   lowAudioWarning: boolean;
+  /** Optional live word cap, read at event time from the ref's `.current`
+   * (stable ref object owned by RecordingOverlay, updated by
+   * useCaptionPanelGrow from the panel's measured height). `null` or a
+   * missing ref falls back to EMERGENCY_MAX_DISPLAY_WORDS. */
+  captionWordLimitRef?: { current: number | null };
   streamingText: string;
   setStreamingText: React.Dispatch<React.SetStateAction<string>>;
   setCaptionSegments: React.Dispatch<React.SetStateAction<CaptionSegment[]>>;
@@ -55,6 +60,7 @@ export function useLiveCaptions(
     liveCaptionsEnabled,
     micDeadWarning,
     lowAudioWarning,
+    captionWordLimitRef,
     streamingText,
     setStreamingText,
     setCaptionSegments,
@@ -222,12 +228,16 @@ export function useLiveCaptions(
               assignCaptionKeys(buildCaptionSegmentsFromWords(words))
             : assignCaptionKeys(buildCaptionSegments(committed, tentative));
 
-        // Display tail cap: once the caption grows past MAX_DISPLAY_WORDS,
-        // old words scroll out of the box while `committed` keeps
-        // accumulating invisibly on the backend. Sliced after key
-        // assignment, so kept words' keys (and their cool state) are
-        // untouched.
-        const tailSegments = sliceCaptionTail(segments, MAX_DISPLAY_WORDS);
+        // Display tail cap: once the caption grows past the effective word
+        // cap, old words scroll out of the box while `committed` keeps
+        // accumulating invisibly on the backend. The cap is height-derived
+        // (useCaptionPanelGrow → captionWordLimitRef) so words only scroll
+        // away once the grown panel hits its screen clamp; without a ref
+        // (or while it reads null) the emergency bound applies. Sliced
+        // after key assignment, so kept words' keys (and their cool state)
+        // are untouched.
+        const effectiveCap = captionWordLimitRef?.current ?? EMERGENCY_MAX_DISPLAY_WORDS;
+        const tailSegments = sliceCaptionTail(segments, effectiveCap);
         setCaptionSegments(tailSegments);
 
         if (tailSegments !== segments) {

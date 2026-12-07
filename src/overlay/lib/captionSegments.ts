@@ -292,12 +292,40 @@ export function buildCaptionSegments(
   return segmentsFromWords(words, tokens, committedCount);
 }
 
-/** Rendered caption tail cap: ~60 words / ~4–6 lines at default scale.
- * The backend `committed` prefix keeps accumulating invisibly; older words
- * scroll out of the box like Telegram/Apple live captions (the box has no
- * max-height, and the batch fallback's 15 s window used to cap it
- * implicitly). */
-export const MAX_DISPLAY_WORDS = 60;
+/** Emergency renderer/memory bound for the rendered caption tail: 500
+ * words ≈ 40+ lines. This exists only so a pathological stream (or a
+ * missing height signal) can never grow the DOM unboundedly — the
+ * practical bound is the height-derived word cap ([computeCaptionWordCap])
+ * fed from the live panel's measured height via the Rust-side content
+ * height override. The backend `committed` prefix keeps accumulating
+ * invisibly; older words scroll out of the box like Telegram/Apple live
+ * captions only once this emergency bound (or the viewport-derived cap)
+ * binds. */
+export const EMERGENCY_MAX_DISPLAY_WORDS = 500;
+
+/** Back-compat alias for the emergency bound. Prefer passing an explicit
+ * height-derived cap ([computeCaptionWordCap]) to [sliceCaptionTail]. */
+export const MAX_DISPLAY_WORDS = EMERGENCY_MAX_DISPLAY_WORDS;
+
+/**
+ * Pure estimate of how many caption words fit the current panel viewport.
+ *
+ * `viewportHeightPx` is the available panel height in CSS px (logical
+ * points — for the overlay this is the window height; do NOT scale it by
+ * overlayScale here, the caller passes a scale-aware viewport). The math
+ * mirrors .live-captions-box: ~80·s px reserved above the box, 18·s px
+ * font with 1.4 line-height per row, and ≈12 words per rendered line
+ * (an average at the box's min width — exact fitting is the Rust-side
+ * screen clamp's job, this cap only keeps the slice honest).
+ */
+export function computeCaptionWordCap(
+  viewportHeightPx: number,
+  overlayScale: number,
+): number {
+  const lineStep = 18 * overlayScale * 1.4;
+  const lines = Math.floor((viewportHeightPx - 80 * overlayScale) / lineStep);
+  return Math.min(EMERGENCY_MAX_DISPLAY_WORDS, Math.max(12, lines * 12));
+}
 
 /**
  * Slice the rendered segments to the last `max` segments. Applied AFTER
@@ -307,7 +335,7 @@ export const MAX_DISPLAY_WORDS = 60;
  */
 export function sliceCaptionTail(
   segments: CaptionSegment[],
-  max: number = MAX_DISPLAY_WORDS,
+  max: number = EMERGENCY_MAX_DISPLAY_WORDS,
 ): CaptionSegment[] {
   if (segments.length <= max) return segments;
   return segments.slice(segments.length - max);
