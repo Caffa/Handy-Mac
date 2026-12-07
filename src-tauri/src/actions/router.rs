@@ -146,6 +146,17 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
             let lock_dt = start_time.elapsed();
             tm_guard.clear_streaming_cancel();
             let before_init = Instant::now();
+            // An empty selection has nothing to load: say so with a
+            // NoModelSelected notice instead of a blank "Model not found: "
+            // load failure (upstream d6543027). Same gate as the plain
+            // transcribe start; a model that is already loaded still
+            // transcribes, so the gate only fires when nothing is loaded.
+            // Bails before the tray and overlay state below are touched.
+            if !tm_guard.is_model_loaded() && settings.selected_model.is_empty() {
+                warn!("Not starting router recording: no model is selected");
+                tm_guard.raise_no_model_selected();
+                return;
+            }
             // A dictation variant reports its own load failure.
             tm_guard.initiate_model_load(true);
             let init_dt = before_init.elapsed();
@@ -443,6 +454,13 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
 
                 if processed_samples.is_empty() {
                     debug!("Recording produced no audio samples; skipping");
+                    // Hardware-muted-since-boot mics land here with no
+                    // liveness abort earlier in the pipeline, so raise
+                    // the same notice as the other silent-take paths.
+                    crate::notices::raise(
+                        &ah,
+                        Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation),
+                    );
                     if let (Some(ref s), Some(tracker)) =
                         (&sid, ah.try_state::<Arc<SessionTracker>>())
                     {
@@ -582,6 +600,21 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                         // ── Handle empty transcription in router mode ──
                         if transcription_text.is_empty() {
                             warn!("Router transcription returned empty text - skipping routing");
+
+                            // Fork adaptation of upstream 70f490ec: an
+                            // empty take raises MicrophoneSilent. The
+                            // router path does not run post-process at
+                            // all (no blank-rescue to sit in front of
+                            // this check), so empty text here means the
+                            // raw dictation was empty — same condition
+                            // as the transcribe path.
+                            crate::notices::raise(
+                                &ah,
+                                Notice::new(
+                                    NoticeCode::MicrophoneSilent,
+                                    NoticeSource::Dictation,
+                                ),
+                            );
 
                             let duration_secs = raw_sample_count as f32 / 16000.0;
                             if rm.usb_watchdog.on_silent_transcription(duration_secs) {
