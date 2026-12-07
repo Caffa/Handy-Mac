@@ -6,10 +6,17 @@ use crate::apple_intelligence;
 use crate::chinese_script::{convert_chinese_script, ChineseVariety};
 use crate::settings::{get_settings, AppSettings, ChineseScript, APPLE_INTELLIGENCE_PROVIDER_ID};
 use log::{debug, error, warn};
+use std::time::Duration;
 use tauri::AppHandle;
 
 /// Field name for structured output JSON schema
 const TRANSCRIPTION_FIELD: &str = "transcription";
+
+/// Deadline for the whole post-processing step, retries included. The HTTP
+/// client only bounds connecting, so an endpoint that accepts the request and
+/// never answers would otherwise hold the dictation until a proxy gives up.
+/// Kept as a tunable knob for slow local models; not a user-facing setting.
+const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Strip invisible Unicode characters that some LLMs may insert
 pub fn strip_invisible_chars(s: &str) -> String {
@@ -348,10 +355,25 @@ pub async fn process_transcription_output(
     }
 
     if post_process {
-        if let Some(processed_text) = post_process_transcription(&settings, &final_text)
-            .await
-            .and_then(non_blank_post_processed_text)
+        // A reply that's blank once cleaned is no better than none, and a
+        // reply that never arrives is no better than either: bound the whole
+        // step so the dictation still pastes.
+        let processed = match tokio::time::timeout(
+            POST_PROCESS_TIMEOUT,
+            post_process_transcription(&settings, &final_text),
+        )
+        .await
         {
+            Ok(processed) => processed.and_then(non_blank_post_processed_text),
+            Err(_) => {
+                warn!(
+                    "Post-processing timed out after {:?}; pasting the original transcription",
+                    POST_PROCESS_TIMEOUT
+                );
+                None
+            }
+        };
+        if let Some(processed_text) = processed {
             post_processed_text = Some(processed_text.clone());
             final_text = processed_text;
 
