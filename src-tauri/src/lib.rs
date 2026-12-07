@@ -15,6 +15,7 @@ mod emergency_save;
 pub mod engine_supervisor;
 pub mod error_events;
 pub mod errors;
+mod fallback_captions;
 mod focus;
 mod health;
 mod helpers;
