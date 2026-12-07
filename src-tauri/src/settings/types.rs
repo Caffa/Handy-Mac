@@ -1217,4 +1217,30 @@ mod tests {
             PostProcessApiFormat::OpenAi
         );
     }
+
+    /// The live-as-final flag must default to false (both in
+    /// `get_default_settings()` and when absent from an older store's JSON)
+    /// and round-trip a stored `true` back intact.
+    #[test]
+    fn live_captions_as_transcription_defaults_and_roundtrips() {
+        assert!(!get_default_settings().live_captions_as_transcription);
+
+        // Stored `true` survives a serialize → deserialize round-trip.
+        let mut settings = get_default_settings();
+        settings.live_captions_as_transcription = true;
+        let json = serde_json::to_string(&settings).unwrap();
+        let deserialized: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.live_captions_as_transcription);
+
+        // A store saved before the field existed (key absent) loads as false.
+        let json = serde_json::to_string(&get_default_settings()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value
+            .as_object_mut()
+            .expect("settings serialize to an object")
+            .remove("live_captions_as_transcription");
+        let json = serde_json::to_string(&value).unwrap();
+        let deserialized: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(!deserialized.live_captions_as_transcription);
+    }
 }

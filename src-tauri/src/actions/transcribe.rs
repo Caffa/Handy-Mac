@@ -247,8 +247,7 @@ impl super::ShortcutAction for TranscribeAction {
                         // Only a dictation raises the load-failure notice; the
                         // bool says whether a load actually started. An empty
                         // selection skips the pointless load attempt.
-                        let load_started =
-                            !selected_model_empty && guard.initiate_model_load(true);
+                        let load_started = !selected_model_empty && guard.initiate_model_load(true);
                         debug!(
                             "[START-KICK] main model load kicked (attempt {}, started: {})",
                             attempt + 1,
@@ -1184,5 +1183,48 @@ impl super::ShortcutAction for TranscribeAction {
             "[STOP-DIAGNOSTIC] TranscribeAction::stop UI/feedback dispatched in {:?}",
             stop_time.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A non-blank finalize reply is adopted as the transcription verbatim.
+    #[test]
+    fn classify_adopts_non_blank_live_text() {
+        match classify_live_finalize_reply(Ok(Some("hello".to_string()))) {
+            LiveFinalOutcome::LiveText(text) => assert_eq!(text, "hello"),
+            LiveFinalOutcome::FallBackToMain => {
+                panic!("non-blank text must become the transcription")
+            }
+        }
+    }
+
+    /// Whitespace-only text is blank: fall back to the main model.
+    #[test]
+    fn classify_falls_back_on_blank_live_text() {
+        assert!(matches!(
+            classify_live_finalize_reply(Ok(Some("  ".to_string()))),
+            LiveFinalOutcome::FallBackToMain
+        ));
+    }
+
+    /// No finalized reply (stream never produced one) falls back.
+    #[test]
+    fn classify_falls_back_on_missing_reply() {
+        assert!(matches!(
+            classify_live_finalize_reply(Ok(None)),
+            LiveFinalOutcome::FallBackToMain
+        ));
+    }
+
+    /// A failed finalize falls back instead of erroring the session.
+    #[test]
+    fn classify_falls_back_on_error() {
+        assert!(matches!(
+            classify_live_finalize_reply(Err(anyhow::anyhow!("stream worker died"))),
+            LiveFinalOutcome::FallBackToMain
+        ));
     }
 }
