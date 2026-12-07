@@ -1,5 +1,21 @@
 # Handy-Fork Learning Log
 
+## Bottom-position live captions invisible: top-anchored tall window spilled below the screen (2026-12-07)
+
+### Problem
+
+- With `OverlayPosition::Bottom|None`, the live caption box rendered ~11·s px BELOW the screen bottom edge (invisible), and every panel growth pushed it further off. Top position was unaffected.
+
+### Root cause
+
+- The overlay window's y was independent of its height (top-anchored at `y0 = screenbottom − OVERLAY_BOTTOM_OFFSET − (pill+4)·s`), so the 280·s canvas extended DOWNWARD: box top at y0 + 80·s = screenbottom + 26·s − 15 — off-screen. The pill (at the window's top edge) was the only thing visible.
+
+### Fix
+
+- Anchor the window's BOTTOM edge instead (`overlay_window_y`, commits e4994950/74f7a726/8a754d1d, ADR 2026-12-07): `y = (y0 + 280·s) − actual_height` for live-captions geometry — constant bottom edge, pill pixel-invariant across heights. Frontend flips for Bottom|None: pill container `bottom: 216·s` (lands on the exact base-geometry rows), caption box `bottom: 292·s`, growth extends upward. Router preview canvas keeps the legacy top-anchored y (both sides derive "which canvas" from one predicate, `is_router_preview_state`).
+- Gotcha the plan missed: the grow hook's request (`measured + 32·s` slack) assumed the box hangs from the window's TOP. Flipped, the box hangs 292·s above the window's BOTTOM edge, so the request must add that reserve (`bottomReservePx`) or the grown window never covers the box. Same for the word cap's viewport reservation (`computeCaptionWordCap` `reservedPx`: 80 top-anchored / 292 bottom-anchored).
+- The "Loading model..." notice box previously carried no ref, so the ResizeObserver never saw it; now both caption branches share the ref (React reuses the node across the notice→text swap, so the observer survives).
+
 ## Batch-fallback captions: front dropped past 15 s + per-tick remount storms (Parakeet path) (2026-12-07)
 
 ### Problem

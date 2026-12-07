@@ -1,5 +1,27 @@
 # Architecture Decisions
 
+## 2026-12-07: Bottom-anchored overlay window — pill glued to the screen, captions grow upward
+
+### Status
+
+**Accepted** — commits e4994950 (overlay_window_y extraction), 74f7a726 (Bottom anchor), 8a754d1d (frontend flip). macOS-only.
+
+### Context
+
+In `OverlayPosition::Bottom|None` the top-anchored 280·s live-captions window spilled below the screen: the caption box (window-relative top 80·s) rendered ~11·s px BELOW the screen bottom edge — invisible. Growth made it worse.
+
+### Decision
+
+- **`overlay_window_y` (src-tauri/src/overlay.rs) pins the window's BOTTOM edge at the constant `W_b = y0 + 280·s` for live-captions geometry** (`y = W_b − actual_height`): the pill is pixel-invariant across window heights, growth moves only the top. The router preview canvas (confirming/processing) keeps the legacy top-anchored y0; the live-captions-geometry flag derives from the same `is_router_preview_state` predicate the height decision uses, so y and height cannot disagree.
+- **The frontend flips for Bottom|None** (`.overlay-position-bottom`): pill container `bottom: 216·s` — screen rows [y0+4·s, y0+64·s] for ANY height, exactly the base-geometry rows — caption box `bottom: 292·s` (16·s gap above the pill, same as Top's gap). Router tall states and non-macOS never flip (`shouldFlipPillForBottom`, `useOsType`).
+- **The caption grow hook reserves the box's 292·s bottom offset** (`bottomReservePx` in useCaptionPanelGrow; `computeCaptionWordCap` gained optional `reservedPx`): the box hangs 292·s above the window bottom, so the request must be `measured + 292·s + 32·s` or the grown window never covers the box. Top-anchored behavior is byte-preserved (reserve 0, reservedPx 80 default).
+
+### Reconsider when
+
+- OVERLAY_PILL_HEIGHT or the pill container height (60·s) changes — the 216·s / 292·s constants and `y0`'s `(OVERLAY_PILL_HEIGHT + 4.0)·s` all encode it; recompute from the CSS container rows.
+- The caption box's base-geometry top offset (80·s) or the base window height (280·s) changes — `W_b = y0 + 280·s` and the grow hook's default `reservedPx = 80` encode them.
+- The overlay ever needs to run its Bottom layout on Windows/Linux — the flip is macOS-gated while the Rust anchor is cross-platform; drop the `useOsType` gate and re-verify the GTK layer-shell anchor interplay first.
+
 ## 2026-12-07: Batch-fallback committed-prefix seam — commit-at-exit alignment; StreamTextEvent reuse for the Parakeet window path
 
 ### Status
