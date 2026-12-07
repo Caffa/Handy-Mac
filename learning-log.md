@@ -1,5 +1,20 @@
 # Handy-Fork Learning Log
 
+## tinyasr engine interface facts: Files-bytes API, borrowed Sessions, no-reset recycle (2026-12-07)
+
+### Problem
+
+- Wiring the Telegram tinyasr engine (`tinyasr` crate, rev e4faba5) behind the live-captions seam required facts about its API shape that aren't documented anywhere but the source — recording them here so the next touch doesn't re-derive them from the checkout.
+
+### Facts / Patterns (the "fix")
+
+- **Files-bytes API:** `tinyasr::Models::load(tinyasr::Files { asr: &[u8], vad: &[u8] }) -> Result<Models, &'static str>` takes UNCOMPRESSED bytes. Handy downloads `.tzf.gz`/`.onnx.gz` packs, so `tinyasr/engine.rs::read_gz` gunzips into memory at load (`TinyasrModels::load`); the decoded buffers are never stored — tinyasr parses them into compact structures (~33 MB pack loads in ~250 ms release). `models.set_threads(2)` sizes its thread pool (started conservative vs sherpa's 4; measure on tagged data before changing).
+- **`Session<'m>` borrows `&'m Models`:** `Session::new(&Models, &[&str], Options)` holds the borrow for its whole life, so a Session can NEVER live in the manager slot — the slot holds `TinyasrModels`, and the stream worker builds a worker-local `Session` over `models.models()` (pub accessor) per stream, dropping it on every exit path before reinsert. `Options.clock: Option<Box<dyn Fn() -> f64>>` (monotonic seconds) paces re-decodes; Handy passes `mono_ms()/1000.0` so tinyasr's pacing shares the app's trace clock.
+- **No-reset → drop-and-recreate IS the recycle pattern:** tinyasr has no `recognizer.reset` (its word timeline never restarts, unlike sherpa where endpoint harvests reset segments). A canceled stream discards state by dropping the Session + `TinyasrTracker` (both cheap next to the decoded pack) and the next stream builds fresh ones over the SAME models. Never try to "clean" a Session in place.
+- **Tracker recycle pattern:** all Event→display mapping lives in `TinyasrTracker` (`tinyasr/engine.rs`), a pure state machine folding `Vec<Event>` from `push`/`finish` into the shared `sherpa::protocol::StreamSnapshot`, so the preview pipeline (`PreviewScript`, word timings, `emit_stream_text`) is reused unchanged from the sherpa worker. One tracker per recorded stream; models outlive trackers.
+- **Bundle-URL derivation rule:** a tinyasr pack's VAD file lives BESIDE the ASR pack in the same repo directory, so the bundle URL is the primary URL with the trailing primary filename swapped (`derive_bundle_url` in `managers/model.rs`, suffix-strip; None on miss → loud download failure, never a wrong-URL fetch). `ModelInfo.sha256` is primary-only by design — bundles are pinned by the commit revision embedded in the URL.
+- **Worker profiling seam:** `[TINYASR-PROF]` logs chunk_ms at session start and cumulative push RTF at finalize (debug-level per-push); the env-gated `tests/tinyasr_spike.rs` is the measurement harness (release-mode only for RTF — debug ORT runs ~7× real time).
+
 ## Live captions never appeared in router mode: router action never armed the dedicated stream (2026-12-07)
 
 ### Problem

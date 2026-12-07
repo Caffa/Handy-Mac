@@ -1,5 +1,30 @@
 # Architecture Decisions
 
+## 2026-12-07: tinyasr experimental live engine — GPL accepted for private fork; id-gated parallel slot; weights runtime-downloaded, never redistributed
+
+### Status
+
+**Accepted** — experiment track. Commits e1ce3191 (T1+T2 engine wrapper), fbe0465c (T3 registry), 5cd16918 (T4 bundle download/delete), 9e5a296b (T5 model slot), d5605ab7 (T6 stream worker), 83e4e00b (T7 spike).
+
+### Context
+
+The live-captions cadence work ([live-stream-primary ADR](#2026-12-07-live-stream-primary-display-re-decode-passes-revise-committed-only)) pointed at chunk-cadence emission as the quality lever; Telegram's `tinyasr` crate ships an EN pack with ~320 ms chunks, end-of-turn freezing, and a committed/tentative event stream — measured RTF 0.195 and exact-transcript accuracy on our doubled zipformer clip (see `tests/tinyasr_spike.rs`). But: the crate is GPL-3.0-or-later (Handy is MIT), the weights are GPL-licensed model packs hosted in the upstream repo, and the engine is a third streaming backend alongside transcribe-cpp workers and the sherpa engine.
+
+### Decision
+
+- **GPL accepted for this private fork only.** The `tinyasr` crate links into the binary, which carries GPL obligations for any distribution of this branch. No upstreaming of any tinyasr-touching commit; release builds must not include it until a license decision changes. This is a user-approved private-fork experiment.
+- **Id-gated parallel slot, not a third backend path.** The engine owns `tinyasr_engine: Arc<Mutex<Option<TinyasrStreamModels>>>`, structurally parallel to `sherpa_engine`; dispatch (`load_model`, stream worker) is a pure id-prefix check (`dkaraush/tinyasr-` via `is_tinyasr_model`, macOS-gated like the module). The families are disjoint prefixes, so exactly one of the two slots can hold a model, and every load path cross-clears the other slot. No sherpa file changes beyond the single cross-clear line in `load_sherpa_model`; transcribe-cpp paths are untouched.
+- **Weights are runtime-downloaded, never redistributed.** The registry entry points at the upstream repo's raw URLs (commit-pinned e4faba5; primary sha256 recorded, bundle byte-count verified); no `.tzf`/`.gz` binary ever enters the repo, releases, or the DMG.
+- **Session borrow discipline:** `tinyasr::Session<'m>` borrows `&'m Models`, so the slot holds models only; the worker builds a per-stream session and drop-and-recreate (no in-place reset exists) is the documented recycle pattern. All Event→display mapping stays in `TinyasrTracker` so the preview pipeline is shared with sherpa unchanged.
+- **URL-source bundle download:** the VAD pack is fetched via `derive_bundle_url` (trailing-filename swap on the primary URL, same cancel token, `.partial` + content-length check, no sha — bundle integrity is pinned by the commit revision in the URL); `delete_model` loops every pack file + partial via the T3 `model_files` helper.
+
+### Reconsider when
+
+- The experiment fails Handy's tagged-data scoring (EXPERIMENTS.md flow) or upstream abandons the crate: drop the registry entry + slot (revert commits above; no shared file was restructured for it), keeping the sherpa pipeline untouched.
+- A Handy release line wants tinyasr: resolve the GPL question first (dual-build without the crate, or license purchase/replacement) — do not distribute the current branch.
+- tinyasr gains a reset/timeline API or an owned-Session constructor: revisit the drop-and-recreate recycle (a warm in-place session could cut the per-stream tracker rebuild).
+- Thread pool (`TINYASR_NUM_THREADS = 2`) or re-decode pacing measurably differs on ARM vs the spike numbers: retune from spike evidence, not intuition.
+
 ## 2026-12-07: Live-stream-primary display; re-decode passes revise committed only
 
 ### Status
