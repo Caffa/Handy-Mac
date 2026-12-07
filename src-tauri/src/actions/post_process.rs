@@ -42,6 +42,20 @@ fn is_blank_transcription(transcription: &str) -> bool {
     transcription.trim().is_empty()
 }
 
+/// A reply that's blank once cleaned is no better than none: pasting it would
+/// destroy good dictation. Returns `None` so the caller falls back to the
+/// original transcription.
+fn non_blank_post_processed_text(text: String) -> Option<String> {
+    if is_blank_transcription(&text) {
+        warn!(
+            "Post-processing returned an empty response. Falling back to original transcription."
+        );
+        None
+    } else {
+        Some(text)
+    }
+}
+
 pub async fn post_process_transcription(
     settings: &AppSettings,
     transcription: &str,
@@ -334,7 +348,10 @@ pub async fn process_transcription_output(
     }
 
     if post_process {
-        if let Some(processed_text) = post_process_transcription(&settings, &final_text).await {
+        if let Some(processed_text) = post_process_transcription(&settings, &final_text)
+            .await
+            .and_then(non_blank_post_processed_text)
+        {
             post_processed_text = Some(processed_text.clone());
             final_text = processed_text;
 
@@ -361,7 +378,46 @@ pub async fn process_transcription_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_invisible_chars, strip_think_block};
+    use super::{
+        is_blank_transcription, non_blank_post_processed_text, strip_invisible_chars,
+        strip_think_block,
+    };
+
+    #[test]
+    fn blank_transcription_detection() {
+        assert!(is_blank_transcription(""));
+        assert!(is_blank_transcription("   "));
+        assert!(!is_blank_transcription("  hello  "));
+    }
+
+    #[test]
+    fn blank_post_processed_text_is_rejected() {
+        for text in ["", "   ", "\t\n\r\n", "\u{00A0}\u{2003}"] {
+            assert_eq!(non_blank_post_processed_text(text.to_string()), None);
+        }
+    }
+
+    #[test]
+    fn cleaned_empty_post_processed_text_is_rejected() {
+        for text in [
+            "\u{200B}\u{200C}\u{200D}\u{FEFF}",
+            "<think>reasoning only</think>",
+            "<think>reasoning only</think>\n\u{200B} ",
+        ] {
+            let text = strip_invisible_chars(strip_think_block(text));
+            assert_eq!(non_blank_post_processed_text(text), None);
+        }
+    }
+
+    #[test]
+    fn non_blank_post_processed_text_is_preserved() {
+        for text in ["Cleaned text.", "  정리된 문장입니다.\n", "0"] {
+            assert_eq!(
+                non_blank_post_processed_text(text.to_string()),
+                Some(text.to_string())
+            );
+        }
+    }
 
     #[test]
     fn leading_think_block_is_stripped() {
