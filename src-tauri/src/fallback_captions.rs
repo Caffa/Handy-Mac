@@ -50,7 +50,6 @@ const ANCHOR_MAX_WORDS: usize = 5;
 /// One display snapshot of the seam: the append-only committed prefix and
 /// the volatile open reading, words joined with single spaces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Unwired until M2 wires the fallback emit.
 pub(crate) struct SeamSnapshot {
     pub committed: String,
     pub tentative: String,
@@ -59,7 +58,6 @@ pub(crate) struct SeamSnapshot {
 /// Batch-fallback caption seam state (per recording session; `reset()` at
 /// `arm_capture` and `set_router_attached`).
 #[derive(Debug, Default)]
-#[allow(dead_code)] // Unwired until M2 wires the fallback emit.
 pub(crate) struct FallbackCaptionsSeam {
     /// Append-only frozen words.
     committed: Vec<String>,
@@ -132,14 +130,12 @@ fn suffix_anchor_append(open: &mut Vec<String>, words: &[String]) {
 }
 
 impl FallbackCaptionsSeam {
-    #[allow(dead_code)] // Unwired until M2 wires the fallback emit.
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Clear all protocol state (new recording session, or a live-model ↔
     /// fallback branch flip mid-session).
-    #[allow(dead_code)] // Unwired until M2 wires the fallback emit.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -149,7 +145,6 @@ impl FallbackCaptionsSeam {
     /// voice-insert splicing, so alignment never sees token text).
     ///
     /// Returns the display snapshot AFTER updating the protocol state.
-    #[allow(dead_code)] // Unwired until M2 wires the fallback emit.
     pub(crate) fn on_decode(&mut self, speech_len: usize, text: &str) -> SeamSnapshot {
         let words = tokenize(text);
         let dt_samples = speech_len.saturating_sub(self.prev_speech_len);

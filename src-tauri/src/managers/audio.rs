@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
+use tauri_specta::Event;
 
 use crate::audio_toolkit::audio::{AudioFrameCallback, LevelCallback};
 
@@ -709,6 +710,10 @@ pub struct AudioRecordingManager {
     /// Accumulated post-VAD slices of the current capture session, drained by
     /// the batch live-captions callback.
     batch_buffer: Arc<Mutex<Vec<f32>>>,
+    /// Committed/tentative protocol state for the batch live-captions
+    /// fallback (see `fallback_captions`): shared with the `on_audio`
+    /// callback's decode task.
+    fallback_seam: Arc<Mutex<crate::fallback_captions::FallbackCaptionsSeam>>,
     /// Spectrum levels for the overlay.
     on_levels: LevelCallback,
     /// VAD-passed frames for the batch live-captions fallback.
@@ -1075,6 +1080,9 @@ impl AudioRecordingManager {
             .store(settings.live_captions_enabled, Ordering::Release);
 
         let batch_buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+        let fallback_seam: Arc<Mutex<crate::fallback_captions::FallbackCaptionsSeam>> = Arc::new(
+            Mutex::new(crate::fallback_captions::FallbackCaptionsSeam::new()),
+        );
 
         let on_levels: LevelCallback = {
             let app_handle = app.clone();
@@ -1092,6 +1100,7 @@ impl AudioRecordingManager {
         let on_audio: AudioFrameCallback = {
             let capture = Arc::clone(&capture);
             let batch_buffer = Arc::clone(&batch_buffer);
+            let fallback_seam = Arc::clone(&fallback_seam);
             let app_handle = app.clone();
             let seam = Arc::new(StreamingSeamState::new(
                 app_handle.clone(),
@@ -1142,12 +1151,19 @@ impl AudioRecordingManager {
 
                 // Decode only the most recent window, not the whole buffer:
                 // full re-decodes made every partial O(n) and big-jumpy.
-                let samples = {
+                // speech_len is the buffer length AT CAPTURE — the seam's
+                // window-front arithmetic must use this, not the buffer the
+                // decode task sees later (the buffer keeps growing during
+                // the decode).
+                let (samples, speech_len) = {
                     let buffered = batch_buffer.lock();
-                    window_tail(
-                        &buffered,
-                        FALLBACK_WINDOW_SAMPLES,
-                        FALLBACK_WINDOW_PAD_SAMPLES,
+                    (
+                        window_tail(
+                            &buffered,
+                            FALLBACK_WINDOW_SAMPLES,
+                            FALLBACK_WINDOW_PAD_SAMPLES,
+                        ),
+                        buffered.len(),
                     )
                 };
                 if samples.is_empty() {
@@ -1176,6 +1192,7 @@ impl AudioRecordingManager {
                 let app_handle = app_handle.clone();
                 let cancel_flag = cancel_flag.clone();
                 let tm = Arc::clone(&tm);
+                let fallback_seam = Arc::clone(&fallback_seam);
                 let capture_in_flight = Arc::clone(&capture);
                 tauri::async_runtime::spawn_blocking(move || {
                     // Clear the in-flight flag on every exit path, including
@@ -1204,11 +1221,31 @@ impl AudioRecordingManager {
                     drop(guard);
 
                     match transcription_result {
-                        Ok(mut result) if !result.text.is_empty() => {
+                        Ok(result) if !result.text.is_empty() => {
                             if cancel_flag.load_flag() {
                                 debug!("[STREAM-CB] Discarding streaming transcription result — cancelled");
                                 return;
                             }
+                            // Seam: fold the window reading into the
+                            // append-only committed prefix + volatile
+                            // tentative tail, on the RAW decode text (before
+                            // voice-insert splicing, so alignment never sees
+                            // token text). Leaf-only lock — never held
+                            // across a TM lock.
+                            let snap = fallback_seam.lock().on_decode(speech_len, &result.text);
+
+                            // Combined display text (single-space join — the
+                            // frontend renders committed + tentative the
+                            // same way).
+                            let mut combined = String::with_capacity(
+                                snap.committed.len() + snap.tentative.len() + 1,
+                            );
+                            combined.push_str(&snap.committed);
+                            if !snap.committed.is_empty() && !snap.tentative.is_empty() {
+                                combined.push(' ');
+                            }
+                            combined.push_str(&snap.tentative);
+
                             // Voice insert: feed the display meter (monotonic max —
                             // these batch rewrites are non-monotonic) and splice
                             // submitted tokens into the displayed text. Meter keeps
@@ -1221,23 +1258,42 @@ impl AudioRecordingManager {
                             // display only (splice_display clamps; accepted).
                             // Final paste is unaffected: it uses audio-time
                             // anchors against the full recording.
-                            if let Some(registry) = app_handle
-                                .try_state::<std::sync::Arc<crate::voice_insert::VoiceInsertRegistry>>()
-                            {
-                                registry.note_display_chars(result.text.chars().count());
-                                let tokens = registry.tokens_for_display();
-                                if !tokens.is_empty() {
-                                    result.text =
-                                        crate::voice_insert::splice_display(&result.text, &tokens);
-                                }
-                            }
+                            let (emit_committed, emit_tentative) =
+                                match app_handle.try_state::<std::sync::Arc<
+                                    crate::voice_insert::VoiceInsertRegistry,
+                                >>() {
+                                    Some(registry) => {
+                                        registry.note_display_chars(combined.chars().count());
+                                        let tokens = registry.tokens_for_display();
+                                        if tokens.is_empty() {
+                                            (snap.committed, snap.tentative)
+                                        } else {
+                                            // Spliced token text shifts the
+                                            // committed/tentative coordinate split,
+                                            // so the spliced line ships as one
+                                            // committed blob — today's whole-text
+                                            // splice semantics carried over.
+                                            (
+                                                crate::voice_insert::splice_display(
+                                                    &combined, &tokens,
+                                                ),
+                                                String::new(),
+                                            )
+                                        }
+                                    }
+                                    None => (snap.committed, snap.tentative),
+                                };
                             info!(
-                                "[Live Captions] Emitting partial-transcription event: text_len={}",
-                                result.text.len()
+                                "[SEAM] emit committed_len={} tentative_len={}",
+                                emit_committed.len(),
+                                emit_tentative.len()
                             );
-                            if let Err(e) = app_handle.emit("partial-transcription", &result) {
-                                warn!("Failed to emit partial-transcription event: {}", e);
+                            let _ = crate::managers::transcription::StreamTextEvent {
+                                committed: emit_committed,
+                                tentative: emit_tentative,
+                                words: None,
                             }
+                            .emit(&app_handle);
                         }
                         Ok(_) => {
                             debug!("[Live Captions] Streaming transcription returned empty text");
@@ -1274,6 +1330,7 @@ impl AudioRecordingManager {
             selected_channel: Arc::new(Mutex::new(settings.selected_channel)),
             capture: Arc::clone(&capture),
             batch_buffer,
+            fallback_seam,
             on_levels,
             on_audio,
             is_open: Arc::new(Mutex::new(false)),
@@ -2795,6 +2852,9 @@ impl AudioRecordingManager {
         *self.capture.policy.lock() = vad_policy;
         self.capture.arm(binding_id);
         self.batch_buffer.lock().clear();
+        // New recording session: the caption seam's committed prefix is
+        // per-recording, so it must not carry across sessions.
+        self.fallback_seam.lock().reset();
         if let Some(backup) = crate::emergency_save::get_emergency_backup() {
             backup.start_recording(binding_id);
         }
@@ -3803,6 +3863,9 @@ impl AudioRecordingManager {
         self.capture
             .router_attached
             .store(attached, Ordering::Release);
+        // A live-model ↔ fallback branch flip mid-session must not carry
+        // caption-seam protocol state across models.
+        self.fallback_seam.lock().reset();
         info!(
             "[Live Captions] Dedicated-model stream router {}",
             if attached { "attached" } else { "detached" }
