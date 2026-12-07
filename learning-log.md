@@ -1,5 +1,16 @@
 # Handy-Fork Learning Log
 
+## Live captions never appeared in router mode: router action never armed the dedicated stream (2026-12-07)
+
+### Problem
+
+- Live captions streamed in the overlay for immediate transcribe mode but never during router dictations — no partial-transcription events, empty caption area.
+
+### Root Cause / Fix
+
+- `TranscribeWithRouterAction::start` never kicked the dedicated live-captions TranscriptionManager (the `[START-KICK]` existed only in `TranscribeAction::start`), so armed frames parked in the StreamRouter awaiting `start_stream()` that never came; `TranscribeWithRouterAction::stop` also never finalized the stream. Fix (1ac9362e): mirror transcribe.rs — capability-gated `[START-KICK]` on a detached thread (`clear_streaming_cancel → initiate_model_load_for → start_stream`, gated by a new `live_captions_kick_target` helper delegating to `should_attach_router`), and `detach_finalize_stream()` at stop placed BEFORE d8d6139f's `cancel_stream()`: `begin_finalize` takes the router channel sender deterministically, so the following `cancel_stream()` is an intentional no-op flag-clear (swapped order would Cancel and discard the flush).
+- Lesson: concurrent agents on a shared working tree will stash each other's work — a `git stash` sweep ate a fully verified, uncommitted fix mid-build. Commit-first (small atomic edits committed before running long verification suites) is the only defense; guard scripts listing "session editors" can't see an agent that bypasses coordination.
+
 ## Reach-bounded install: re-decode passes deleted words beyond their decode reach (2026-12-07)
 
 ### Problem

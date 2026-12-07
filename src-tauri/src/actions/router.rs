@@ -413,14 +413,16 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                 }
             }
 
-            // Live-captions cleanup: router dictations never open a live stream
-            // (only TranscribeAction::start's START-KICK calls start_stream), so
-            // their armed frames park in the StreamRouter while recording. Clear
-            // them here — mirroring TranscribeAction::stop's cancel_stream — so
-            // the NEXT normal recording cannot replay this dictation's audio as
-            // its own live captions. A single call at the top of the task covers
-            // every exit path below (empty samples, empty transcription,
-            // write-for-me, router subprocess, failure).
+            // Live-captions cleanup: router start NOW kicks the live stream
+            // (see the [START-KICK] block in start() above), so at stop the
+            // stream may be running. Ordering is load-bearing: the
+            // detach_finalize_stream() call above deterministically wins the
+            // router channel sender-take (begin_finalize takes the sender),
+            // so this cancel_stream() is a no-op flag-clear by design — do
+            // NOT swap the order: swapped, Cancel would win and discard the
+            // flush. As a flag-clear it still covers every exit path below
+            // (empty samples, empty transcription, write-for-me, router
+            // subprocess, failure) and any stream that never got finalized.
             if live_captions_enabled {
                 if let Some(ref live_tm) = live_captions_tm {
                     let guard = live_tm.lock();
@@ -2237,8 +2239,8 @@ mod tests {
 
     #[test]
     fn test_live_captions_kick_target_empty_model_is_none() {
-        // "" means "same as main transcription model": the main model's
-        // stream is already kicked, so no dedicated live stream may start.
+        // With an empty live-captions model no stream is kicked at all:
+        // captions fall back to the main transcription model's batch path.
         assert_eq!(live_captions_kick_target("", |_| true), None);
     }
 
