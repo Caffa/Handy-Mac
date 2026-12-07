@@ -53,11 +53,30 @@ pub struct ModelStateEvent {
     pub error: Option<String>,
 }
 
+/// One timed word in a streaming snapshot. Only the sherpa streaming engine
+/// produces these (transcribe-cpp streams omit `words` entirely).
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+pub struct StreamWordTiming {
+    pub text: String,
+    /// Absolute milliseconds on the recording timeline.
+    pub start_ms: u64,
+    /// Next word's start; `None` for the still-open last word.
+    pub end_ms: Option<u64>,
+    /// Whether this word belongs to the volatile tentative suffix (re-decode
+    /// rewrites it wholesale) as opposed to the append-only committed prefix.
+    pub tentative: bool,
+}
+
 /// Live transcription snapshot emitted to the overlay during a streaming run.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamTextEvent {
     pub committed: String,
     pub tentative: String,
+    /// Word timings from the sherpa engine. CI never streams, so this is
+    /// always `None` here; the field exists because audio.rs constructs the
+    /// event with `words: None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<StreamWordTiming>>,
 }
 
 /// Phase of the streaming overlay card, emitted to drive its UI state.

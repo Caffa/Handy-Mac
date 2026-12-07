@@ -91,10 +91,7 @@ pub async fn delete_model(
     let settings = get_settings_safe(&app_handle);
     if settings.selected_model == model_id {
         // A background file job holds the model; refuse instead of racing it.
-        transcription_manager
-            .lock()
-            .ensure_model_unlocked()
-            .map_err(|e| e)?;
+        transcription_manager.lock().ensure_model_unlocked()?;
         // Waits for the transcription worker to exit (behind any transcription
         // in progress) before the file is deleted, so keep it off the async
         // workers via spawn_blocking.
