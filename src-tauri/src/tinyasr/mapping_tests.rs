@@ -171,6 +171,35 @@ fn eou_events_are_diagnostics_only() {
 }
 
 #[test]
+fn change_gate_drops_identical_repeats() {
+    let mut tracker = TinyasrTracker::new();
+    // First snapshot from a fresh tracker always emits (nothing recorded yet).
+    let first = drain(
+        &mut tracker,
+        vec![tinyasr::Event::Partial {
+            open: vec![word("hello", 0.0, 1.0, false)],
+            tail: Vec::new(),
+        }],
+    );
+    assert!(tracker.snapshot_if_changed(first).is_some());
+    // Identical repeat (same committed+tentative): nothing new to show.
+    let repeat = drain(&mut tracker, Vec::new());
+    assert!(tracker.snapshot_if_changed(repeat).is_none());
+    // Tentative growth passes the gate and re-arms the comparison.
+    let grown = drain(
+        &mut tracker,
+        vec![tinyasr::Event::Partial {
+            open: vec![word("hello", 0.0, 1.0, false)],
+            tail: vec![word("world", 1.0, 1.5, false)],
+        }],
+    );
+    assert!(tracker.snapshot_if_changed(grown).is_some());
+    // The gate compares against the LATEST emission, not the first.
+    let repeat_after_growth = drain(&mut tracker, Vec::new());
+    assert!(tracker.snapshot_if_changed(repeat_after_growth).is_none());
+}
+
+#[test]
 fn tinyasr_model_ids_match_the_registry_family() {
     assert!(crate::tinyasr::is_tinyasr_model_id(
         "dkaraush/tinyasr-en-ru-uk"

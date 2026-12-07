@@ -3783,6 +3783,16 @@ fn tinyasr_feed_and_emit(
     );
 
     let snapshot = tracker.on_events(events.into_iter());
+    // Sherpa's twin gates emissions inside the engine feed (see
+    // `SherpaStreamEngine::feed`'s `last_emitted`): a snapshot identical to
+    // the last emitted one is dropped so the event channel only carries
+    // real changes. The gate runs BEFORE the `emit` suppression check, same
+    // as sherpa, and only skips the display emission — the [TINYASR-PROF]
+    // accounting above and the state feeding stay untouched.
+    let snapshot = match tracker.snapshot_if_changed(snapshot) {
+        Some(snapshot) => snapshot,
+        None => return,
+    };
     if !emit {
         return;
     }

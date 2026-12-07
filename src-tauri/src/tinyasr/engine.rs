@@ -85,6 +85,11 @@ pub struct TinyasrTracker {
     committed_words: Vec<tinyasr::Word>,
     committed_text: String,
     tentative: Vec<tinyasr::Word>,
+    /// Last (committed, tentative) display pair the stream helper emitted —
+    /// the change-gate state (twin of `SherpaStreamEngine::last_emitted`).
+    /// Fresh per session (`new()`), and the finalize fold never passes
+    /// through the gate, so it cannot skew the comparison.
+    last_emitted: Option<(String, String)>,
 }
 
 impl TinyasrTracker {
@@ -136,6 +141,29 @@ impl TinyasrTracker {
             }
         }
         self.snapshot()
+    }
+
+    /// Sherpa's change gate (see `SherpaStreamEngine::feed`'s `last_emitted`
+    /// check): a snapshot whose committed+tentative pair is identical to the
+    /// last recorded emission carries nothing new to display, so the stream
+    /// helper must skip its `emit_stream_text` call. Returns the snapshot
+    /// when it is new — recording it as the last emission — or `None` when
+    /// it is an identical repeat. Unlike sherpa there is no sample/wall-clock
+    /// throttle pair here: tinyasr pushes are whole decode steps, so
+    /// per-feed gating needs no pacing.
+    pub fn snapshot_if_changed(&mut self, snapshot: StreamSnapshot) -> Option<StreamSnapshot> {
+        let (committed_changed, tentative_changed) = match &self.last_emitted {
+            Some((committed, tentative)) => (
+                &snapshot.committed != committed,
+                &snapshot.tentative != tentative,
+            ),
+            None => (true, true),
+        };
+        if !committed_changed && !tentative_changed {
+            return None;
+        }
+        self.last_emitted = Some((snapshot.committed.clone(), snapshot.tentative.clone()));
+        Some(snapshot)
     }
 
     /// The frozen prefix, for the finalize path (`finish`'s Commit events
