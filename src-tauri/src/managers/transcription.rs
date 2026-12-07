@@ -1672,6 +1672,13 @@ impl TranscriptionManager {
 
         let model_id = self.get_current_model().unwrap_or_default();
 
+        // Tinyasr registry models stream through their own in-process
+        // engine (models slot + worker-local `Session`), structurally
+        // parallel to the sherpa branch below.
+        if self.model_manager.is_tinyasr_model(&model_id) {
+            return self.run_tinyasr_stream_worker(rx, &model_id, pending);
+        }
+
         // Sherpa bundle models stream through the in-process engine instead
         // of the transcribe-cpp supervisor. Moonshine ids never take this
         // branch (`is_sherpa_model` is bundle-gated).
@@ -2053,6 +2060,196 @@ impl TranscriptionManager {
     /// failed transcribe-cpp stream (drain to `Ok(None)` batch fallback).
     #[cfg(not(target_os = "macos"))]
     fn run_sherpa_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        model_id: &str,
+        pending: VecDeque<Vec<f32>>,
+    ) {
+        let _ = model_id;
+        drop(pending);
+        self.router.clear();
+        drain_until_finalize(rx);
+    }
+
+    /// Tinyasr stream worker: structural twin of [`run_sherpa_stream_worker`]
+    /// over a worker-local [`tinyasr::Session`]. `tinyasr::Session<'m>`
+    /// borrows the models, so the session is built here per stream over the
+    /// slot-taken models and dropped on every exit; only the MODELS return
+    /// to the slot. tinyasr has no in-place recycle (unlike the sherpa
+    /// engine's `finalize` — it never resets its word timeline), so
+    /// drop-and-recreate of session + tracker IS the recycle pattern, and
+    /// it is cheap next to holding the decoded pack.
+    #[cfg(target_os = "macos")]
+    fn run_tinyasr_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        model_id: &str,
+        mut pending: VecDeque<Vec<f32>>,
+    ) {
+        // Blind take is safe — same argument as `run_sherpa_stream_worker`:
+        // the slot+id pair is written together by `load_tinyasr_model`, and
+        // we only get here after resolution confirmed current == configured
+        // and loaded. Empty slot (unload/switch raced us) = batch fallback.
+        let models = match self.tinyasr_engine.lock().unwrap().take() {
+            Some(models) => models,
+            None => {
+                info!(
+                    "Live preview: tinyasr models slot empty for '{}'; using batch transcription",
+                    model_id
+                );
+                self.router.clear();
+                drain_until_finalize(rx);
+                return;
+            }
+        };
+
+        let languages = vec!["en".to_string()];
+        let settings = get_settings(&self.app_handle);
+        // A single-language model has a known output language without a
+        // hint — the same evidence the Moonshine path derives for
+        // monolingual models.
+        let output_language = resolve_output_language_evidence(&settings, None, &languages, false);
+        let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+
+        self.stream_active.store(true, Ordering::Release);
+        self.touch_activity();
+        info!(
+            "Live streaming transcription started (model '{}', in-process tinyasr engine)",
+            model_id
+        );
+
+        // Worker-local session: fresh per stream, dropped on every exit
+        // path. The clock feeds tinyasr's re-decode spacing (monotonic
+        // seconds); Handy's `mono_ms` keeps tinyasr's pacing tied to the
+        // same clock as Handy's trace markers.
+        let mut session = tinyasr::Session::new(
+            models.models(),
+            &["en"],
+            tinyasr::Options {
+                clock: Some(Box::new(|| (crate::logging::mono_ms() as f64) / 1000.0)),
+                ..Default::default()
+            },
+        );
+        let mut tracker = crate::tinyasr::engine::TinyasrTracker::new();
+        let mut prof = TinyasrProf::default();
+        info!(
+            "[TINYASR-PROF] session start (model '{}', chunk_ms={})",
+            model_id,
+            models.chunk_ms()
+        );
+
+        // Replay audio buffered while the model loaded, before any live
+        // frames, so the committed prefix starts at the first recorded word.
+        for pcm in pending.drain(..) {
+            self.touch_activity();
+            tinyasr_feed_and_emit(
+                &mut session,
+                &mut tracker,
+                &mut preview_script,
+                &self.app_handle,
+                &languages,
+                &pcm,
+                self.router.is_open(),
+                &mut prof,
+            );
+        }
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                StreamCmd::Feed(pcm) => {
+                    self.touch_activity();
+                    tinyasr_feed_and_emit(
+                        &mut session,
+                        &mut tracker,
+                        &mut preview_script,
+                        &self.app_handle,
+                        &languages,
+                        &pcm,
+                        self.router.is_open(),
+                        &mut prof,
+                    );
+                }
+                StreamCmd::Finalize(reply) => {
+                    // `finish` re-decodes the open region with full context;
+                    // its events fold the final text into the tracker.
+                    let final_events = session.finish();
+                    let _ = tracker.on_events(final_events.into_iter());
+                    let text = tracker.committed_text().to_string();
+                    info!(
+                        "[TINYASR-PROF] finalize ({} chars): {}ms push over {:.2}s fed → rtf={:.3}",
+                        text.chars().count(),
+                        prof.push_ms,
+                        prof.fed_s,
+                        if prof.fed_s > 0.0 {
+                            prof.push_ms as f64 / (prof.fed_s * 1000.0)
+                        } else {
+                            0.0
+                        },
+                    );
+                    info!(
+                        "Live tinyasr stream finalized ({} chars); models recycled to slot",
+                        text.chars().count()
+                    );
+                    let _ = reply.send(Ok(Some(FinalizedStreamText {
+                        text,
+                        output_language,
+                        supported_languages: languages,
+                        // No vocabulary hook in the tinyasr engine; fuzzy
+                        // correction stays active, as for non-vocabulary
+                        // transcribe-cpp models.
+                        custom_words_prompted: false,
+                    })));
+                    // Drop the session (ends the models borrow) and return
+                    // the models to the slot so the next session skips the
+                    // pack decode (never resurrecting them over an
+                    // unload/model switch that won the race).
+                    drop(session);
+                    self.reinsert_tinyasr_models(models, model_id);
+                    return;
+                }
+                // Cancel: the models are still loaded — return them to the
+                // slot so the next stream reuses them without re-decoding
+                // the pack, but never resurrect them over an unload/switch
+                // that won the race. Dropping the session discards all text
+                // state (cancel must not produce text).
+                StreamCmd::Cancel => {
+                    drop(session);
+                    self.reinsert_tinyasr_models(models, model_id);
+                    return;
+                }
+            }
+        }
+        // Channel closed without finalize/cancel: return the models (same
+        // guarded reinsert — an unload/switch that raced us wins). Dropping
+        // the session discards all text state.
+        drop(session);
+        self.reinsert_tinyasr_models(models, model_id);
+    }
+
+    /// Return still-loaded tinyasr models to their slot after a stream
+    /// ends — twin of [`reinsert_sherpa_engine`] (same current-id guard +
+    /// empty-slot guard; see its doc for the slot/id pairing safety
+    /// invariant).
+    #[cfg(target_os = "macos")]
+    fn reinsert_tinyasr_models(&self, models: TinyasrStreamModels, model_id: &str) {
+        let model_still_current =
+            self.current_model_id.lock().unwrap().as_deref() == Some(model_id);
+        if model_still_current {
+            let mut slot = self.tinyasr_engine.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(models);
+                return;
+            }
+            // Slot occupied by a newer pack (a switch landed first).
+        }
+        drop(models);
+    }
+
+    /// Non-macOS fallback: no tinyasr model is ever registered off-macOS,
+    /// so this branch is unreachable. Degrade exactly like a failed
+    /// transcribe-cpp stream (drain to `Ok(None)` batch fallback).
+    #[cfg(not(target_os = "macos"))]
+    fn run_tinyasr_stream_worker(
         &self,
         rx: mpsc::Receiver<StreamCmd>,
         model_id: &str,
@@ -3544,6 +3741,67 @@ fn sherpa_feed_and_emit(
             (!words.is_empty()).then_some(words),
         );
     }
+}
+
+/// Per-session tinyasr worker profiler: cumulative `Session::push` time and
+/// fed audio seconds, logged as RTF at finalize (`[TINYASR-PROF]` markers).
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TinyasrProf {
+    push_ms: u128,
+    fed_s: f64,
+}
+
+/// tinyasr's fixed input sample rate (16 kHz mono; `tinyasr::SR` is
+/// crate-private) — used only for the profiler's fed-seconds accounting.
+#[cfg(target_os = "macos")]
+const TINYASR_SAMPLE_RATE: f64 = 16_000.0;
+
+/// Feed one chunk into the worker-local tinyasr session and emit any
+/// snapshot it produced. Structural twin of [`sherpa_feed_and_emit`]: the
+/// same preview conversion, word timings, and `emit=false` suppression —
+/// the session is still fed so `finish` flushes the full audio, but the
+/// display emission is suppressed once the router closed (this text must
+/// not land in the next recording's captions).
+#[cfg(target_os = "macos")]
+fn tinyasr_feed_and_emit(
+    session: &mut tinyasr::Session<'_>,
+    tracker: &mut crate::tinyasr::engine::TinyasrTracker,
+    preview_script: &mut PreviewScript,
+    app_handle: &AppHandle,
+    languages: &[String],
+    pcm: &[f32],
+    emit: bool,
+    prof: &mut TinyasrProf,
+) {
+    let start = std::time::Instant::now();
+    let events = session.push(pcm);
+    let push_ms = start.elapsed().as_millis();
+    prof.push_ms += push_ms;
+    prof.fed_s += pcm.len() as f64 / TINYASR_SAMPLE_RATE;
+    debug!(
+        "[TINYASR-PROF] push {}ms (cum {}ms over {:.2}s fed)",
+        push_ms, prof.push_ms, prof.fed_s
+    );
+
+    let snapshot = tracker.on_events(events.into_iter());
+    if !emit {
+        return;
+    }
+    let (committed, tentative) =
+        preview_script.convert(&snapshot.committed, &snapshot.tentative, languages);
+    // Word timings are display-only; `emit_stream_text`
+    // drops them whenever voice-insert tokens are
+    // active (splicing shifts display coordinates).
+    let words = stream_word_timings(&snapshot.committed_words, &snapshot.tentative_words);
+    emit_stream_text(
+        app_handle,
+        &committed,
+        &tentative,
+        // Empty-words→None: no timings, no `Some([])` noise (same guard as
+        // the sherpa worker).
+        (!words.is_empty()).then_some(words),
+    );
 }
 
 /// Drain a stream command channel, ignoring fed audio, until the caller

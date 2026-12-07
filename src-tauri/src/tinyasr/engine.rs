@@ -48,6 +48,14 @@ impl TinyasrModels {
     pub fn chunk_ms(&self) -> u32 {
         self.models.chunk_ms()
     }
+
+    /// Borrow the underlying tinyasr models for building a worker-local
+    /// `Session`. `tinyasr::Session<'m>` borrows `&'m Models`, so the session
+    /// lives only inside the stream worker and is NEVER stored in the
+    /// manager slot — the slot holds these `TinyasrModels` instead.
+    pub(crate) fn models(&self) -> &tinyasr::Models {
+        &self.models
+    }
 }
 
 /// Read a `.gz` file and unpack it to the raw bytes tinyasr expects.
