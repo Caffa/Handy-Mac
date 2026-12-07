@@ -310,6 +310,15 @@ impl TranscriptionJobManager {
     fn run_job(&self, entry_id: i64, cancelled: &AtomicBool) -> Result<()> {
         let hm = Arc::clone(&self.app.state::<Arc<HistoryManager>>());
         let tm = self.transcription_manager();
+        // Kick the model load first, as the retry command did before this
+        // queue: `prepare_background_transcription` only waits out loads
+        // already in flight, so with the engine idle-unloaded (the idle
+        // timeout, or after every dictation under `Immediately`) a job
+        // would fail with ModelNotLoaded and never attempt a load. The
+        // kick is idempotent — it resolves the selected model and skips
+        // when the model is loaded or already loading — and the prepare
+        // step below waits it out, bounded by its 60s watchdog.
+        tm.lock().initiate_model_load();
         let entry = tauri::async_runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
         let samples = read_wav_samples(hm.get_audio_file_path(&entry.file_name))
