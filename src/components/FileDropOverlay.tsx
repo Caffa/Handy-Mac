@@ -26,9 +26,15 @@ export const FileDropOverlay: React.FC<FileDropOverlayProps> = ({
       } else if (payload.type === "drop") {
         setDragging(false);
         if (payload.paths.length === 0) return;
-        // History shows each file while it's read.
+        // History shows each file while it's read. The queue reports its
+        // own progress and failures, so the read is not awaited here — a
+        // large file must not hold the drop event open. Per-file errors
+        // toast inside transcribeFiles; a rejection of the whole run is
+        // unexpected, and is only logged.
         onDropped();
-        await transcribeFiles(payload.paths);
+        transcribeFiles(payload.paths).catch((e) =>
+          console.error("Failed to transcribe dropped files:", e),
+        );
       }
     });
     return () => {
