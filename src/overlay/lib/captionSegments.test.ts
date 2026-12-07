@@ -3,8 +3,9 @@ import {
   assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
-  captionSegmentsFromText,
   filterStreamingText,
+  MAX_DISPLAY_WORDS,
+  sliceCaptionTail,
 } from "./captionSegments";
 
 // Basic split: committed words final, tentative words hot, spaces attach to
@@ -206,120 +207,6 @@ import {
       ["how", true],
     ],
   );
-}
-
-// ── captionSegmentsFromText (partial-transcription fallback path) ──
-
-// Raw text with a multi-word alias token: brackets stripped, one isToken
-// span, alias applied, every word committed.
-{
-  const segments = captionSegmentsFromText(
-    "hello [[Char - Alice|Alice]] world",
-  );
-  assert.deepEqual(
-    segments.map((s) => [s.text, s.isToken, s.isTentative, s.spaceAfter]),
-    [
-      ["hello", false, false, " "],
-      ["Alice", true, false, " "],
-      ["world", false, false, ""],
-    ],
-  );
-  assert.equal(
-    segments.map((s) => s.text + s.spaceAfter).join(""),
-    "hello Alice world",
-  );
-}
-
-// Leading filler stripped from raw text: the surviving token keeps its
-// token styling (this is what the pre-filtered-text contract lost).
-{
-  const segments = captionSegmentsFromText(
-    "okay [[Note A]] and [[Char - Bob|Bob]]",
-  );
-  assert.deepEqual(
-    segments.map((s) => [s.text, s.isToken, s.isTentative]),
-    [
-      ["Note A", true, false],
-      ["and", false, false],
-      ["Bob", true, false],
-    ],
-  );
-}
-
-// Regression: the joined segment text stays byte-identical to the legacy
-// string path for the same raw input (true by construction now, but cheap
-// to guard).
-{
-  const inputs = [
-    "hello [[Char - Alice|Alice]] world",
-    "okay [[Note A]] and [[Char - Bob|Bob]]",
-    "um hello there",
-    "one  two",
-    "okay",
-    "",
-  ];
-  for (const text of inputs) {
-    const segments = captionSegmentsFromText(text);
-    assert.equal(
-      segments.map((s) => s.text + s.spaceAfter).join(""),
-      filterStreamingText(text),
-      `invariant failed for text=${JSON.stringify(text)}`,
-    );
-  }
-}
-
-// Plain text passes through with attached spaces (whole runs preserved);
-// empty text yields nothing.
-{
-  const segments = captionSegmentsFromText("one  two");
-  assert.deepEqual(
-    segments.map((s) => s.text + s.spaceAfter),
-    ["one  ", "two"],
-  );
-  assert.deepEqual(captionSegmentsFromText(""), []);
-}
-
-// Content-based keys: a re-emitted prefix keeps stable keys, so only new
-// words mount/animate (the fallback used to remount every span per
-// partial — all words re-cooled, the line flickered).
-{
-  const first = captionSegmentsFromText("hello there world");
-  const second = captionSegmentsFromText("hello there world again");
-  assert.deepEqual(
-    first.map((s) => s.key),
-    ["p:hello#0", "p:there#0", "p:world#0"],
-  );
-  assert.deepEqual(
-    second.map((s) => s.key),
-    ["p:hello#0", "p:there#0", "p:world#0", "p:again#0"],
-  );
-  // Repeated words get occurrence ordinals, so both instances stay
-  // distinct and stable.
-  const repeats = captionSegmentsFromText("copy copy copy");
-  assert.deepEqual(
-    repeats.map((s) => s.key),
-    ["p:copy#0", "p:copy#1", "p:copy#2"],
-  );
-}
-
-// Changed middle word: only the changed word re-keys; the unchanged prefix
-// AND tail keep their keys (occurrence ordinals only shift when the changed
-// word duplicates a later word's text).
-{
-  const before = captionSegmentsFromText("the quick brown fox");
-  const after = captionSegmentsFromText("the slow brown fox");
-  assert.deepEqual(
-    before.map((s) => s.key),
-    ["p:the#0", "p:quick#0", "p:brown#0", "p:fox#0"],
-  );
-  assert.deepEqual(
-    after.map((s) => s.key),
-    ["p:the#0", "p:slow#0", "p:brown#0", "p:fox#0"],
-  );
-  assert.equal(before[0].key, after[0].key);
-  assert.notEqual(before[1].key, after[1].key);
-  assert.equal(before[2].key, after[2].key);
-  assert.equal(before[3].key, after[3].key);
 }
 
 // Word-timing path (sherpa engine): one word per segment, tentative flags
@@ -524,6 +411,108 @@ const fromWords = (words: Array<[string, boolean]>) =>
   );
   assert.equal(revised[0].key, segments[0].key);
   assert.equal(revised[1].key, segments[1].key);
+}
+
+// ── sliceCaptionTail (display tail cap) ──
+
+// Keeps the LAST N segments and preserves their keys: the cap only scrolls
+// old words out of view, visible words are untouched (no re-key, no
+// re-animation).
+{
+  const wordList = Array.from(
+    { length: 70 },
+    (_, i) => [`w${i}`, i >= 60] as [string, boolean],
+  );
+  const segments = fromWords(wordList);
+  const tail = sliceCaptionTail(segments);
+  assert.equal(tail.length, MAX_DISPLAY_WORDS);
+  assert.deepEqual(
+    tail.map((s) => s.text),
+    segments.slice(segments.length - MAX_DISPLAY_WORDS).map((s) => s.text),
+  );
+  assert.deepEqual(
+    tail.map((s) => s.key),
+    segments.slice(segments.length - MAX_DISPLAY_WORDS).map((s) => s.key),
+  );
+}
+
+// Below the cap: the same array is returned untouched.
+{
+  const segments = fromWords([
+    ["hello", false],
+    ["world", true],
+  ]);
+  assert.equal(sliceCaptionTail(segments), segments);
+  assert.deepEqual(sliceCaptionTail([]), []);
+}
+
+// A custom cap slices to exactly the last N.
+{
+  const segments = fromWords([
+    ["a", false],
+    ["b", false],
+    ["c", true],
+  ]);
+  assert.deepEqual(
+    sliceCaptionTail(segments, 2).map((s) => s.text),
+    ["b", "c"],
+  );
+}
+
+// ── filler regression: growing committed never strips new heads ──
+// Mirrors the backend seam fixtures (fallback_captions_tests.rs fixtures 2
+// and 3). Pre-seam, each sliding window re-emitted its own head, so the
+// filler filter ate a fresh mid-recording head on every event; with the
+// seam's monotonic committed prefix, combined always starts at the
+// recording's true head, so the filter can only strip the opening filler,
+// once.
+
+// Fixture 2 (stable slide): committed grows by append; every event's full
+// display survives the filter unchanged.
+{
+  const events: [string, string][] = [
+    ["A B", "C D E F G H X Y"],
+    ["A B C D", "E F G H X Y Z"],
+    ["A B C D E F", "G H X Y Z W"],
+  ];
+  for (const [committed, tentative] of events) {
+    const combined = `${committed} ${tentative}`;
+    assert.equal(
+      filterStreamingText(combined),
+      combined,
+      `growing committed must not strip mid-recording words: ${combined}`,
+    );
+  }
+}
+
+// The only strippable head is the recording's OPENING filler — "Okay so…"
+// is stripped while it leads, and a word that survived one event is never
+// eaten by a later event.
+{
+  assert.equal(
+    filterStreamingText("okay so the meeting starts"),
+    "the meeting starts",
+  );
+  assert.equal(
+    filterStreamingText("okay so the meeting starts now"),
+    "the meeting starts now",
+  );
+  assert.equal(filterStreamingText("the meeting starts"), "the meeting starts");
+  assert.equal(
+    filterStreamingText("starts now okay"),
+    "starts now okay",
+    "mid-stream filler is never stripped",
+  );
+}
+
+// Fixture 3 (wobble): a garbage window-edge token never enters committed
+// (the seam drops it at the alignment), so it can never reach the filter
+// at all.
+{
+  const committed = "A B";
+  const tentative = "C D E F G H X";
+  const combined = `${committed} ${tentative}`;
+  assert.equal(filterStreamingText(combined), combined);
 }
 
 console.log("captionSegments: all assertions passed");

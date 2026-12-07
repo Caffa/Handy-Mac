@@ -83,7 +83,6 @@ const RecordingOverlay: React.FC = () => {
     setTranscriptionPreview,
     setStreamingText,
     setCaptionSegments,
-    setStreamingSegments,
     setRouterResult,
     setIsEditing,
     setEditedText,
@@ -249,7 +248,6 @@ const RecordingOverlay: React.FC = () => {
     streamingText,
     setStreamingText,
     setCaptionSegments,
-    setStreamingSegments,
   });
 
   // ─── Model load indicator (upstream 20a6685e + 417dc6ac) ───────────────

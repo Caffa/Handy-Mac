@@ -1,28 +1,27 @@
 /**
  * useLiveCaptions — Streaming transcription display logic.
  *
- * Manages the partial-transcription event listener and segment merging.
- * The streamingText, captionSegments and streamingSegments state are owned
- * by the parent (useOverlaySharedState) and updated via setters — this
- * ensures that resets propagate correctly.
+ * Listens for the backend's stream-text-event (append-only committed
+ * prefix + volatile tentative suffix) and derives the caption display
+ * state: streamingText, captionSegments and the streaming indicator.
+ * The streamingText and captionSegments state are owned by the parent
+ * (useOverlaySharedState) and updated via setters — this ensures that
+ * resets propagate correctly.
  *
  * Scope: Live caption display during recording.
- * Dependencies: React hooks, PartialTranscriptionEvent and StreamTextEvent types.
- * Side effects: partial-transcription and stream-text-event event listeners, debug logging.
+ * Dependencies: React hooks, StreamTextEvent type.
+ * Side effects: stream-text-event event listener, debug logging.
  */
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
-import {
-  PartialTranscriptionEvent,
-  StreamTextEvent,
-  TranscriptionSegment,
-} from "@/lib/types/events";
+import { StreamTextEvent } from "@/lib/types/events";
 import {
   assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
-  captionSegmentsFromText,
   filterStreamingText,
+  MAX_DISPLAY_WORDS,
+  sliceCaptionTail,
   type CaptionSegment,
 } from "../lib/captionSegments";
 import type { OverlayState } from "./useOverlayState";
@@ -37,9 +36,6 @@ interface UseLiveCaptionsOptions {
   lowAudioWarning: boolean;
   streamingText: string;
   setStreamingText: React.Dispatch<React.SetStateAction<string>>;
-  setStreamingSegments: React.Dispatch<
-    React.SetStateAction<TranscriptionSegment[]>
-  >;
   setCaptionSegments: React.Dispatch<React.SetStateAction<CaptionSegment[]>>;
 }
 
@@ -61,16 +57,12 @@ export function useLiveCaptions(
     lowAudioWarning,
     streamingText,
     setStreamingText,
-    setStreamingSegments,
     setCaptionSegments,
   } = options;
 
   // During migration: prefer backend-derived isRecording when provided,
   // otherwise fall back to state === "recording"
   const effectivelyRecording = isRecording ?? state === "recording";
-
-  // Use ref for segments since we need the accumulated value in the event handler
-  const segmentsRef = useRef<TranscriptionSegment[]>([]);
 
   // Last raw stream-text payload seen, for a skip-guard: identical payloads
   // arrive at the parent's re-render cadence and rebuilding state for them
@@ -104,12 +96,10 @@ export function useLiveCaptions(
     isVisibleRef.current = isVisible;
   }, [isVisible]);
 
-  // Clear accumulated segments and the streaming indicator when recording
-  // stops or overlay hides to prevent state from a previous recording bleeding
-  // into the next.
+  // Clear the streaming indicator and the skip-guard when recording stops
+  // or the overlay hides so the next recording starts fresh.
   useEffect(() => {
     if (!effectivelyRecording || !isVisible) {
-      segmentsRef.current = [];
       prevRawRef.current = { committed: "", tentative: "", wordsCount: 0 };
       setStreaming(false);
     }
@@ -157,112 +147,10 @@ export function useLiveCaptions(
     }
   }, [effectivelyRecording, liveCaptionsEnabled]);
 
-  // Listen for partial transcription events
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-
-    console.log(
-      "[Live Captions] Registering partial-transcription event listener",
-    );
-
-    const setup = async () => {
-      unlisten = await listen<PartialTranscriptionEvent>(
-        "partial-transcription",
-        (event) => {
-          const { text, segments } = event.payload;
-          // Read current values from refs to avoid stale closure
-          const currentLiveCaptionsEnabled = liveCaptionsEnabledRef.current;
-          const currentState = stateRef.current;
-          const currentIsVisible = isVisibleRef.current;
-
-          console.log("[Live Captions] Event received:", {
-            hasText: !!text,
-            textLength: text?.length || 0,
-            hasSegments: !!segments,
-            segmentCount: segments?.length || 0,
-            liveCaptionsEnabled: currentLiveCaptionsEnabled,
-            currentState,
-            isVisible: currentIsVisible,
-          });
-
-          // Ignore late events that arrive after captions are disabled or the
-          // overlay is hidden. The refs are kept in sync by parent effects.
-          if (!currentLiveCaptionsEnabled || !currentIsVisible) {
-            console.log(
-              `[Live Captions] Ignoring stale event — captions disabled or hidden (currentLiveCaptionsEnabled=${currentLiveCaptionsEnabled}, currentIsVisible=${currentIsVisible})`,
-            );
-            return;
-          }
-
-          if (segments && segments.length > 0) {
-            // Merge segments
-            const merged = [...segmentsRef.current];
-            for (const ns of segments) {
-              const kept = merged.filter(
-                (es) => !(es.start < ns.end && es.end > ns.start),
-              );
-              kept.push(ns);
-              merged.splice(0, merged.length, ...kept);
-            }
-            merged.sort((a, b) => a.start - b.start);
-
-            const displayText = merged.map((s) => s.text).join(" ");
-            const filtered = filterStreamingText(displayText);
-
-            // Always update streamingText with the filtered display text.
-            // Single filler words ARE dropped at the head by the filter,
-            // and multi-word filler continuations keep the remainder, so
-            // the box should not blank mid-stream unless the backend
-            // genuinely returns empty.
-            console.log(
-              "[Live Captions] streamingText set to:",
-              JSON.stringify(filtered),
-            );
-            setStreamingText(filtered);
-            setCaptionSegments(assignCaptionKeys(captionSegmentsFromText(displayText)));
-
-            segmentsRef.current = merged;
-            setStreamingSegments([...merged]);
-          } else {
-            // Fallback for models without timestamps
-            if (text) {
-              // Compute the filtered display here (the state updater below
-              // must stay pure); captionSegmentsFromText filters internally
-              // from the raw event text.
-              const filtered = filterStreamingText(text);
-              setStreamingText((prev) => {
-                if (prev === text) {
-                  console.log(
-                    "[Live Captions] Text unchanged from previous — skipping update",
-                  );
-                  return prev;
-                }
-                console.log(
-                  "[Live Captions] streamingText set to (fallback):",
-                  JSON.stringify(filtered),
-                );
-                return filtered;
-              });
-              // Rebuilding segments for unchanged text is content-identical
-              // (new array identity only), so this is safe on the skip path.
-              setCaptionSegments(captionSegmentsFromText(text));
-            }
-          }
-        },
-      );
-    };
-
-    setup();
-
-    return () => {
-      unlisten?.();
-    };
-  }, []);
-
-  // Listen for stream-text-event events from the backend's streaming pipeline.
-  // These provide low-latency live captions with an append-only committed
-  // prefix plus a volatile tentative suffix. The partial-transcription
-  // listener above continues to serve as the 2.5s batch fallback.
+  // Listen for stream-text-event events from the backend's streaming
+  // pipeline. This is the ONLY live-caption event: both the sherpa streaming
+  // engine and the batch fallback (via the fallback_captions seam) emit the
+  // same append-only committed prefix + volatile tentative suffix payload.
   //
   // IMPORTANT: The event name MUST match the tauri-specta kebab-case derivation
   // of the Rust StreamTextEvent struct (StreamTextEvent → "stream-text-event").
@@ -322,20 +210,41 @@ export function useLiveCaptions(
           JSON.stringify(filtered),
         );
 
-        setStreamingText(filtered);
         // Word timings from the sherpa engine (present only when
         // voice-insert tokens are inactive — the Rust emit site omits
         // `words` in that case) are the authoritative segmentation;
         // otherwise diff-segment the strings as before.
-        if (words && words.length > 0) {
-          // Content keys: a backend revision of committed words re-cools
-          // exactly the changed words (per-word remount), unchanged words
-          // keep their keys.
-          setCaptionSegments(assignCaptionKeys(buildCaptionSegmentsFromWords(words)));
-        } else {
-          setCaptionSegments(
-            assignCaptionKeys(buildCaptionSegments(committed, tentative)),
+        const segments =
+          words && words.length > 0
+            ? // Content keys: a backend revision of committed words re-cools
+              // exactly the changed words (per-word remount), unchanged words
+              // keep their keys.
+              assignCaptionKeys(buildCaptionSegmentsFromWords(words))
+            : assignCaptionKeys(buildCaptionSegments(committed, tentative));
+
+        // Display tail cap: once the caption grows past MAX_DISPLAY_WORDS,
+        // old words scroll out of the box while `committed` keeps
+        // accumulating invisibly on the backend. Sliced after key
+        // assignment, so kept words' keys (and their cool state) are
+        // untouched.
+        const tailSegments = sliceCaptionTail(segments, MAX_DISPLAY_WORDS);
+        setCaptionSegments(tailSegments);
+
+        if (tailSegments !== segments) {
+          // Cap bound: keep streamingText consistent with the rendered
+          // tail — the joined segment text is the word-aligned tail of the
+          // same content (byte-identical to `filtered` when no cap binds).
+          const tailText = tailSegments
+            .map((s) => s.text + s.spaceAfter)
+            .join("")
+            .trimEnd();
+          console.log(
+            "[Live Captions] caption tail capped:",
+            JSON.stringify(tailText),
           );
+          setStreamingText(tailText);
+        } else {
+          setStreamingText(filtered);
         }
         setStreaming(true);
       });

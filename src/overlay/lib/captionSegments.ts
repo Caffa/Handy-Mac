@@ -292,35 +292,23 @@ export function buildCaptionSegments(
   return segmentsFromWords(words, tokens, committedCount);
 }
 
+/** Rendered caption tail cap: ~60 words / ~4–6 lines at default scale.
+ * The backend `committed` prefix keeps accumulating invisibly; older words
+ * scroll out of the box like Telegram/Apple live captions (the box has no
+ * max-height, and the batch fallback's 15 s window used to cap it
+ * implicitly). */
+export const MAX_DISPLAY_WORDS = 60;
+
 /**
- * Build segments from a single raw caption string (the partial-transcription
- * fallback path): mask [[...]] tokens, run the filler filter on the masked
- * form, split, then restore tokens so token spans keep their styling even
- * when they survive a stripped leading filler. Every word is committed. The
- * joined segment text is byte-identical to filterStreamingText(text).
- *
- * Each segment gets a content-based key `p:<word>#<n>` (n = prior
- * occurrences of that word). Partial-transcription events re-emit the
- * whole line, so positional indexes remount every span on each partial —
- * all words re-cool and the line flickers. Word text + occurrence ordinal
- * keep an unchanged prefix's keys stable across partials; only new words
- * mount/animate. Mirrors the stream path's assignCaptionKeys, with the
- * `p:` prefix keeping the fallback namespace separate (a later
- * assignCaptionKeys — the sherpa word path — overwrites these harmlessly).
+ * Slice the rendered segments to the last `max` segments. Applied AFTER
+ * assignCaptionKeys so the kept words' keys are untouched: the cap only
+ * scrolls old text out of view, it never re-keys or re-animates a visible
+ * word. Pure: returns the same array when nothing needs slicing.
  */
-export function captionSegmentsFromText(text: string): CaptionSegment[] {
-  const { masked, tokens } = maskTokenSpans(text);
-  const filtered = filterFillerWords(masked);
-  const segments = segmentsFromWords(
-    splitMaskedWords(filtered),
-    tokens,
-    Number.MAX_SAFE_INTEGER,
-  );
-  const occurrences = new Map<string, number>();
-  return segments.map((segment) => {
-    const normalized = normalizeKey(segment.text);
-    const occurrence = occurrences.get(normalized) ?? 0;
-    occurrences.set(normalized, occurrence + 1);
-    return { ...segment, key: `p:${normalized}#${occurrence}` };
-  });
+export function sliceCaptionTail(
+  segments: CaptionSegment[],
+  max: number = MAX_DISPLAY_WORDS,
+): CaptionSegment[] {
+  if (segments.length <= max) return segments;
+  return segments.slice(segments.length - max);
 }
