@@ -1,6 +1,6 @@
 # Batch-Fallback Caption Seam — Fix Plan
 
-**Status:** PLANNING (complete, not yet implemented)
+**Status:** IMPLEMENTED (M1–M4) — live-session verification pending
 **Date:** 2026-12-07
 **Branch:** `sync/upstream-2026-12`
 **Symptoms:** Parakeet live captions (batch-fallback path) — (1) front text vanishes once speech > 15 s, (2) cool-animation replay storms / ordinal-shift remounts, (3) filler filter eats genuine openings per sliding window, (4) window-edge word damage. Speed is GOOD — cadence (~900 ms) and Metal batch decode must stay.

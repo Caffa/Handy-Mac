@@ -1,5 +1,29 @@
 # Architecture Decisions
 
+## 2026-12-07: Batch-fallback committed-prefix seam — commit-at-exit alignment; StreamTextEvent reuse for the Parakeet window path
+
+### Status
+
+**Accepted** — live-session verification pending (≥60 s dictation, read `[SEAM]` stats). Commits 41e87fd6 (M1 pure protocol + fixtures), 7ee6b80c (M2 fallback wiring), ccc75bc4 (M3 frontend dead-path removal + tail cap). Plan: `research/batch-fallback-caption-seam-plan.md`.
+
+### Context
+
+Parakeet TDT v2 is batch-only in transcribe-cpp (`supports_streaming: false`), so its live captions run on the batch-fallback path in `AudioRecordingManager::new` (`window_tail` 15 s re-decode every 900 ms, introduced by 0ac03a2d). Each tick emitted the ENTIRE window transcript as a flat `partial-transcription` string that the frontend wholesale-replaced. Consequences: the caption front vanished once speech exceeded 15 s (older text is in no future partial); content+occurrence keys (the 2026-12-05 fix for whole-buffer re-decodes) shifted ordinals for repeated words on every window slide → mass span remounts → the 700 ms `caption-word-cool` animation replayed blue→black across the line per tick; `filterFillerWords` re-stripped a leading filler from each new sliding head. The sherpa path already solved this shape of problem with a committed/tentative protocol (`sherpa/protocol.rs`).
+
+### Decision
+
+- **Commit-at-exit with wobble-tolerant alignment** (pure module `src-tauri/src/fallback_captions.rs`, state machine `FallbackCaptionsSeam::on_decode`): consecutive window decodes share a long stable middle, so the longest suffix-of-open ↔ prefix-of-words match (word-normalized) is the alignment; words that left the window commit from their PREVIOUS full-context reading, window-edge wobble (≤ `WOBBLE_SKIP_MAX = 3` words) is skipped and never displayed. Under-commit is lossless (uncommitted exited words ride in `carry` and drain), over-commit is capped (`MAX_COMMIT_PER_TICK = 10`, logged `[SEAM-CAP]`), diverged decodes freeze the tail (never blank) and rebase after `WEAK_RESET_TICKS = 3` (`[SEAM-WEAK]`). `MIN_MATCH_WORDS = 6`.
+- **The commit point tracks the window front, so the correction window stays the full ~15 s** — committed words have survived ~16 decodes (the Telegram "old + agreed" rule, implicit). No extra hysteresis knob: the window IS the guard.
+- **The fallback emits the existing `StreamTextEvent { committed, tentative, words: None }`** instead of `partial-transcription` (whose sole emitter this was). The frontend's stream-text path — content keys, blue→ink cool-once, filler filter on the stable combined head — works unchanged; `partial-transcription`'s dead listener and `captionSegmentsFromText`/`p:` key namespace are deleted. Zero edits to `managers/transcription.rs`/`managers/model.rs` (tinyasr sessions active there).
+- **60-word rendered tail cap** (`sliceCaptionTail` after `assignCaptionKeys`, streamingText rebuilt from the sliced tail when the cap binds): the box has no max-height and previously relied on the 15 s window as an implicit cap; `committed` keeps accumulating invisibly on the backend.
+
+### Reconsider when
+
+- Real-session `[SEAM-WEAK]`/`[SEAM-CAP]` rates are high: the stable-middle assumption (consecutive Parakeet window decodes agree on the shared ~14 s) is failing — do NOT retune constants before reading a real session's stats; first try word timestamps.
+- transcribe-cpp `Transcript.words` timestamps get threaded out (M5 probe: env-gated `tests/` spike): the alignment cut becomes exact and the wobble/anchor machinery can shrink.
+- Per-tick decode cost matters: decode only `[commit_point − pad, live edge]` (M5 deferral) — the seam makes the commit point explicit, so the open-tail scope reduction becomes safe.
+- A streaming-capable Parakeet export becomes viable (today `parakeet-unified-en` RTF 1.4–2.0): route it through `should_attach_router` instead of the seam.
+
 ## 2026-12-07: tinyasr experimental live engine — GPL accepted for private fork; id-gated parallel slot; weights runtime-downloaded, never redistributed
 
 ### Status

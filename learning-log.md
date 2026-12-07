@@ -1,5 +1,19 @@
 # Handy-Fork Learning Log
 
+## Batch-fallback captions: front dropped past 15 s + per-tick remount storms (Parakeet path) (2026-12-07)
+
+### Problem
+
+- With Parakeet TDT v2 as the live-captions source, the caption front vanished once dictation passed ~15 s of speech, the whole line re-cooled/flashed every ~900 ms tick (repeated words' occurrence keys shifted per window slide → mass span remounts), and genuine openings ("so/like/okay…") were eaten by the filler filter on every window replacement.
+
+### Root cause
+
+- Parakeet is batch-only, so captions ran on the batch-fallback path (`0ac03a2d`): every 900 ms the LAST 15 s of speech audio is re-encoded + re-decoded and the ENTIRE window transcript replaces the caption (single `partial-transcription` emitter). Text older than 15 s is in no future partial; the display-side content+occurrence key fix (2026-12-05) handled re-emitted prefixes but not constant ordinal shifts; `filterFillerWords` re-applied to each new sliding head.
+
+### Fix
+
+- Committed-prefix seam (`fallback_captions.rs`, plan `research/batch-fallback-caption-seam-plan.md`, commits 41e87fd6/7ee6b80c/ccc75bc4, ADR 2026-12-07): append-only `committed` built by wobble-tolerant suffix↔prefix alignment between consecutive decodes (exit words commit from their previous full-context reading; carry drains under-commits; over-commit capped + logged); fallback emits `StreamTextEvent {committed, tentative}` so the frontend's stable content keys work by construction; dead partial path deleted; 60-word rendered tail cap. Stable-middle assumption is unverified — `[SEAM]` logs measure it on the first real dictation; verification pending.
+
 ## tinyasr engine interface facts: Files-bytes API, borrowed Sessions, no-reset recycle (2026-12-07)
 
 ### Problem
