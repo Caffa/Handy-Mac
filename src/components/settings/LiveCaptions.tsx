@@ -190,35 +190,54 @@ export const LiveCaptions: React.FC<LiveCaptionsProps> = React.memo(
           grouped={grouped}
         />
         {enabled && (
-          <SettingContainer
-            title={t("settings.advanced.liveCaptions.modelLabel")}
-            description={t("settings.advanced.liveCaptions.modelDescription")}
-            descriptionMode={descriptionMode}
-            grouped={grouped}
-            layout="horizontal"
-          >
-            {loadingModels ? (
-              <span className="text-sm text-mid-gray">
-                {t("common.loading")}
-              </span>
-            ) : modelError ? (
-              <span className="text-sm text-red-500">{modelError}</span>
-            ) : modelOptions.length === 0 ? (
-              <span className="text-sm text-mid-gray">
-                {t("settings.advanced.liveCaptions.noStreamingModels")}
-              </span>
-            ) : (
-              <Dropdown
-                options={modelOptions}
-                selectedValue={selectedValue}
-                onSelect={handleModelChange}
-                disabled={isModelUpdating}
-                placeholder={t(
-                  "settings.advanced.liveCaptions.modelPlaceholder",
+          <>
+            <SettingContainer
+              title={t("settings.advanced.liveCaptions.modelLabel")}
+              description={t("settings.advanced.liveCaptions.modelDescription")}
+              descriptionMode={descriptionMode}
+              grouped={grouped}
+              layout="horizontal"
+            >
+              {loadingModels ? (
+                <span className="text-sm text-mid-gray">
+                  {t("common.loading")}
+                </span>
+              ) : modelError ? (
+                <span className="text-sm text-red-500">{modelError}</span>
+              ) : modelOptions.length === 0 ? (
+                <span className="text-sm text-mid-gray">
+                  {t("settings.advanced.liveCaptions.noStreamingModels")}
+                </span>
+              ) : (
+                <Dropdown
+                  options={modelOptions}
+                  selectedValue={selectedValue}
+                  onSelect={handleModelChange}
+                  disabled={isModelUpdating}
+                  placeholder={t(
+                    "settings.advanced.liveCaptions.modelPlaceholder",
+                  )}
+                />
+              )}
+            </SettingContainer>
+            {/* Only meaningful with a dedicated live model: "Same as main"
+                has no dedicated stream to finalize. */}
+            {selectedValue !== "" && (
+              <ToggleSwitch
+                checked={getSetting("live_captions_as_transcription") ?? false}
+                onChange={(value) =>
+                  updateSetting("live_captions_as_transcription", value)
+                }
+                isUpdating={isUpdating("live_captions_as_transcription")}
+                label={t("settings.advanced.liveCaptions.asTranscriptionLabel")}
+                description={t(
+                  "settings.advanced.liveCaptions.asTranscriptionDescription",
                 )}
+                descriptionMode={descriptionMode}
+                grouped={grouped}
               />
             )}
-          </SettingContainer>
+          </>
         )}
         {enabled && selectedModelDownloading && (
           <span className="text-xs text-mid-gray">

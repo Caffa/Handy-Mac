@@ -244,6 +244,8 @@ const settingUpdaters: {
     commands.changeLongFormChunkingSetting(value as boolean),
   live_captions_enabled: (value) =>
     commands.changeLiveCaptionsEnabledSetting(value as boolean),
+  live_captions_as_transcription: (value) =>
+    commands.changeLiveCaptionsAsTranscriptionSetting(value as boolean),
   trigger_phrase_fallback_enabled: (value) =>
     commands.changeTriggerPhraseFallbackEnabledSetting(value as boolean),
   trigger_scan_model: (value) =>

@@ -554,6 +554,8 @@
         "noStreamingModels": "No streaming-capable models found. Download a streaming model from the Models tab.",
         "modelUseMainModel": "Same as main transcription model",
         "modelUseMainModelDescription": "Uses the main transcription model with the 2.5s batch fallback (not true streaming).",
+        "asTranscriptionLabel": "Use live captions model for final transcription",
+        "asTranscriptionDescription": "Paste the live captions model's finished text when you stop recording instead of running the main transcription model a second time. Post-processing still applies.",
         "nonStreamingModel": "not a streaming model — using main model",
         "nonStreamingModelDescription": "This saved model can't stream captions. Live captions are using the main transcription model's batch fallback instead.",
         "streaming": "Streaming"
