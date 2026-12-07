@@ -182,6 +182,7 @@ Open-tail decode-scope reduction (decode `[commit_point−pad, cur_len]` once se
 - **Tinyasr conflicts**: zero edits to `transcription.rs`/`model.rs`; one additive `lib.rs` mod line; audio.rs edits confined to the post-decode emit block + two one-line resets. The audio.rs `on_audio` region is where tinyasr's router work *may* land next — keep the diff surgical and mention the coordination in commit messages. Rebase, don't merge blindly.
 - **Simplification traps**: (a) don't "fix" the clock/anchors with sample↔word proportional math — rejected option, only the per-tick cap uses counts; (b) don't add per-word animation-delay cascades (CSS comment forbids — changing delays restart completed animations); (c) don't touch `assignCaptionKeys`/CSS — stable keys now come from the backend invariant; (d) don't strip the wobble-skip `w` — it keeps window-edge garbage out of both display and commit; (e) CJK alignment coarseness is accepted, not a bug to fix here.
 - **Display cap vs. i18n/RTL**: slicing by word count is script-agnostic; RTL direction already handled by the box's `dir` attribute.
+- **Unspaced-CJK granularity limitation** (deep review 2026-12-07): alignment is whitespace-token-granular, so real unspaced CJK/Thai-style decodes (whole window = ONE token) can never match nor anchor — `committed` stays empty and the display degrades to wholesale-replace with ~2-tick freezes (no garbling, asserted by `unspaced_cjk_degrades_gracefully`). Char-split alignment is the planned follow-up, not part of this change.
 
 ## 6. Open questions (defaults chosen)
 

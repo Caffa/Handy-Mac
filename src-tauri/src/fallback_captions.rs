@@ -20,7 +20,19 @@
 //! Under-commit is lossless: un-committed exited words ride in the carry
 //! (still displayed) and drain on later ticks. Over-commit is bounded by a
 //! per-tick cap. Weak/diverged decodes freeze the tail (never blank — the
-//! "empty reading is NoChange" lesson) and re-base after three ticks.
+//! "empty reading is NoChange" lesson) and re-base after three ticks; a
+//! rebase commits the head words the fresh reading cannot cover (they were
+//! displayed and have exited any decode scope), so a rebase never erases
+//! shown text.
+//!
+//! Alignment granularity is the whitespace token. Unspaced scripts (CJK,
+//! Thai-style) decode a whole window as ONE token: such readings can never
+//! suffix–prefix-match (k ≤ 1 < MIN_MATCH_WORDS) nor anchor-append, so
+//! `committed` stays empty and the display degrades to wholesale-replace
+//! with ~2-tick freezes between weak rebases. The seam never garbles text —
+//! the display is always exactly one decode reading — it just cannot
+//! guarantee monotonic display there. Char-level alignment is a planned
+//! follow-up (not implemented here; English-only Parakeet v2 in production).
 //!
 //! Pure module: no I/O, no Tauri types — tests script word sequences
 //! directly (`fallback_captions_tests.rs`, `include!` pattern per
@@ -231,8 +243,19 @@ impl FallbackCaptionsSeam {
                     self.weak_streak,
                     self.committed.len()
                 );
+                // Commit the head words the fresh reading cannot cover
+                // BEFORE rebasing: they already exited the window (no later
+                // decode scope can recover them) and were displayed —
+                // dropping them would erase shown text permanently (deep
+                // review 2026-12-07: a repeated-word run hitting k=5 for
+                // three ticks lost 4 displayed "the"s). Bounded over-commit,
+                // same class as MAX_COMMIT_PER_TICK (plan §2 D1).
+                let keep = words.len().min(self.open.len());
+                let exiting = self.open.len() - keep;
+                self.committed.extend(self.open[..exiting].iter().cloned());
                 self.open = words;
                 self.carry = 0;
+                self.weak_streak = 0;
             }
         }
 
