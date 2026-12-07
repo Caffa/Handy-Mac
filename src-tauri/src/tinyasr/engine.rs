@@ -52,8 +52,9 @@ impl TinyasrModels {
     /// Borrow the underlying tinyasr models for building a worker-local
     /// `Session`. `tinyasr::Session<'m>` borrows `&'m Models`, so the session
     /// lives only inside the stream worker and is NEVER stored in the
-    /// manager slot — the slot holds these `TinyasrModels` instead.
-    pub(crate) fn models(&self) -> &tinyasr::Models {
+    /// manager slot — the slot holds these `TinyasrModels` instead. Public
+    /// so the `tinyasr_spike` integration test can drive the raw API too.
+    pub fn models(&self) -> &tinyasr::Models {
         &self.models
     }
 }
