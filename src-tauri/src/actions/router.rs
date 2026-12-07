@@ -7,8 +7,10 @@ use crate::audio_toolkit::VadPolicy;
 use crate::errors::AppError;
 use crate::logging::{self, AppEvent, SessionId};
 use crate::managers::audio::recording_error_type;
+use crate::managers::audio::should_attach_router;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
+use crate::managers::model::ModelManager;
 use crate::managers::transcription::{TranscriptionManager, TRANSCRIBING_SLOT_WAIT_TIMEOUT};
 use crate::managers::transcription_retry::{TranscriptionFailure, TranscriptionRetryQueue};
 use crate::overlay::OverlayMode;
@@ -21,6 +23,7 @@ use crate::utils::{
     self, show_processing_overlay_with_mode, show_recording_overlay_with_mode,
     show_transcribing_overlay_with_mode,
 };
+use crate::LiveCaptionsTranscriptionManager;
 use crate::TranscriptionCoordinator;
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
@@ -160,6 +163,34 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                 binding_id
             );
         }
+
+        // Live captions: kick the dedicated live-captions stream so partial
+        // transcriptions arrive during router recordings too. Mirrors the
+        // [START-KICK] in TranscribeAction::start — without this, audio frames
+        // park in the StreamRouter awaiting start_stream() that never comes.
+        // The lock here is a blocking parking_lot lock, so the kick runs on a
+        // detached thread: it must never delay the coordinator/shortcut path.
+        let settings = get_settings(app);
+        let live_captions_model = settings.live_captions_model.clone();
+        let live_model_id_for_kick = live_captions_kick_target(&live_captions_model, |id| {
+            app.try_state::<Arc<ModelManager>>()
+                .map(|mm| mm.model_supports_streaming(id))
+                .unwrap_or_else(|| crate::catalog::catalog_supports_streaming(id))
+        });
+        let live_tm_for_kick = live_model_id_for_kick.as_ref().and_then(|_| {
+            app.try_state::<LiveCaptionsTranscriptionManager>()
+                .map(|live_tm| Arc::clone(&live_tm.0))
+        });
+        std::thread::spawn(move || {
+            if let Some((live_tm, live_model_id)) = live_tm_for_kick.zip(live_model_id_for_kick) {
+                let guard = live_tm.lock();
+                guard.clear_streaming_cancel();
+                guard.initiate_model_load_for(&live_model_id);
+                guard.start_stream();
+                debug!("[START-KICK] live-captions model load and stream kicked (router)");
+            }
+        });
+
         let rm_clone = Arc::clone(&rm);
         std::thread::spawn(move || {
             if let Err(e) = rm_clone.preload_vad() {
@@ -363,6 +394,22 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                     ah.try_state::<Arc<crate::voice_insert::VoiceInsertRegistry>>()
                 {
                     registry.finalize(s);
+                }
+            }
+
+            // Finalize the live captions stream WITHOUT blocking the routing path —
+            // mirrors TranscribeAction::stop: the flush runs in a detached waiter.
+            // MUST run BEFORE the cleanup below: begin_finalize takes the router
+            // sender, so a stream armed by this action's START-KICK is flushed
+            // here and the subsequent cancel_stream becomes a harmless no-op.
+            // Ordering swapped would discard the stream and lose the final
+            // captions flush.
+            if live_captions_enabled {
+                if let Some(ref live_tm) = live_captions_tm {
+                    let guard = live_tm.lock();
+                    guard.detach_finalize_stream();
+                    drop(guard);
+                    debug!("Live captions stream finalize detached to background (router)");
                 }
             }
 
@@ -1326,6 +1373,22 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
     }
 }
 
+/// Returns the live-captions model to kick a dedicated stream for, if any.
+/// Pure decision seam mirroring [`should_attach_router`] semantics exactly:
+/// the model must be configured AND streaming-capable; anything else falls
+/// back to main-model (batch) mode — kicking a stream a batch-only model can
+/// never serve would leave the router double-captioning or blank.
+fn live_captions_kick_target(
+    live_captions_model: &str,
+    supports_streaming: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if should_attach_router(live_captions_model, supports_streaming) {
+        Some(live_captions_model.to_string())
+    } else {
+        None
+    }
+}
+
 const ROUTER_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ROUTER_VERIFY_DELAY: Duration = Duration::from_secs(60);
@@ -2170,6 +2233,50 @@ mod tests {
         assert_eq!(parsed[0].classification, "diary_entry");
         assert_eq!(parsed[1].status, "🔁");
         assert_eq!(parsed[2].status, "❌");
+    }
+
+    #[test]
+    fn test_live_captions_kick_target_empty_model_is_none() {
+        // "" means "same as main transcription model": the main model's
+        // stream is already kicked, so no dedicated live stream may start.
+        assert_eq!(live_captions_kick_target("", |_| true), None);
+    }
+
+    #[test]
+    fn test_live_captions_kick_target_streaming_model_is_some() {
+        // Configured AND streaming-capable → the dedicated stream gets kicked.
+        let target = live_captions_kick_target("parakeet-flash", |_| true);
+        assert_eq!(target, Some("parakeet-flash".to_string()));
+    }
+
+    #[test]
+    fn test_live_captions_kick_target_non_streaming_model_is_none() {
+        // Configured but batch-only: kicking a stream it can never serve is
+        // the double-captions/blank-captions guard — must resolve to None.
+        assert_eq!(live_captions_kick_target("whisper-large", |_| false), None);
+    }
+
+    #[test]
+    fn test_live_captions_kick_target_matches_should_attach_router() {
+        // Delegation parity: for every (model, capability) combination the
+        // kick target is Some iff should_attach_router is true.
+        let cases: &[(&str, bool)] = &[
+            ("", true),
+            ("", false),
+            ("parakeet-flash", true),
+            ("parakeet-flash", false),
+            ("whisper-large", false),
+        ];
+        for (model, streaming) in cases {
+            let is_streaming = |_: &str| *streaming;
+            assert_eq!(
+                live_captions_kick_target(model, is_streaming).is_some(),
+                should_attach_router(model, is_streaming),
+                "kick target must mirror should_attach_router for model={:?} streaming={}",
+                model,
+                streaming
+            );
+        }
     }
 
     #[test]
