@@ -229,16 +229,30 @@ impl super::ShortcutAction for TranscribeAction {
         });
 
         // Don't open the mic if nothing can transcribe the recording; the load
-        // kicked off above fails and reports why.
-        if !tm.lock().is_model_loaded() {
-            let selected_model = get_settings(app).selected_model;
-            if let Err(e) = app
-                .state::<Arc<ModelManager>>()
-                .get_model_path(&selected_model)
-            {
-                warn!("Not starting recording: no model can transcribe it ({})", e);
-                return;
+        // kicked off above fails and reports why. The check is bounded: a
+        // background job's chunk or its setup load can hold the manager lock
+        // for up to 40s (chunk cap) or 60s (load wait), and the hotkey must
+        // not freeze behind it. On a timeout, skip the pre-check and start
+        // anyway — a lock held that long means a job or dictation is running
+        // on a loaded (or loading) model, and the transcription paths handle
+        // a missing model themselves.
+        match tm.try_lock_for(Duration::from_secs(2)) {
+            Some(guard) if !guard.is_model_loaded() => {
+                let selected_model = get_settings(app).selected_model;
+                if let Err(e) = app
+                    .state::<Arc<ModelManager>>()
+                    .get_model_path(&selected_model)
+                {
+                    warn!("Not starting recording: no model can transcribe it ({})", e);
+                    return;
+                }
             }
+            None => {
+                debug!(
+                    "Model check skipped: manager lock busy after 2s — a job or dictation holds the model, starting anyway"
+                );
+            }
+            _ => {}
         }
 
         let binding_id = binding_id.to_string();
