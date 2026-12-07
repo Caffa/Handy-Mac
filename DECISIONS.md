@@ -1,5 +1,66 @@
 # Architecture Decisions
 
+## 2026-12-08: Post-process seam returns Option<String> — fallback at the overwrite site, not an outcome enum
+
+### Status
+
+**Accepted** — commits 07e76c7f (blank-rescue, upstream 889fca0d) and the sync-2026-12 adoption of upstream b99b9af2's seam, refactored to the fork's shape.
+
+### Context
+
+Upstream b99b9af2 models post-processing as a `PostProcessOutcome` enum at the `process_transcription_output` call site. The fork's seam instead returns `Option<String>` (`actions/post_process.rs`): the LLM step yields `Some(text)` or `None`, where `None` covers every "no usable reply" case — a reply that is blank once cleaned, and a reply that never arrives (the whole step is bounded by `POST_PROCESS_TIMEOUT` and the timeout arm returns `None`). The fork also already distinguished "nothing to process" from "processing failed" for the notices framework, which an outcome enum would have had to encode as variant identity.
+
+### Decision
+
+- **The seam returns `Option<String>`; blank, timeout, and `None` all fall back to the original dictation at the overwrite site** (`final_text = processed_text` runs only on `Some`). The dictation always pastes; no failure mode can blank the user's text.
+- **blank=skipped vs timeout/empty=failed is distinguished by the `post_process_failed` bool computed inside `process_transcription_output`**: `!is_blank_transcription(&final_text) && processed.is_none()` — a blank input means there was no speech to process (not a failure), anything else that yields nothing is a failure the user hears about via the notices framework. `ProcessedTranscription` carries both the bool and the doc comment explaining the fold.
+- No fork code constructs upstream's enum; the bool is the only skip/fail signal consumers (`actions/transcribe.rs`, `managers/transcription_jobs.rs`) see.
+
+### Reconsider when
+
+- Upstream's `PostProcessOutcome` gains fork-relevant variants (e.g. distinguishable retryable-vs-permanent failures, or a "used fallback" state history needs) — then re-fold the bool into an enum at the seam, not before.
+
+## 2026-12-08: Error-surface boundary — notices, sonner toasts, error_events, and the overlay never mix
+
+### Status
+
+**Accepted** — notices framework from upstream b99b9af2 (commit 0f35e0b4), fork divergence documented in AGENTS.md "Error notices". This ADR pins the whole boundary in one place.
+
+### Context
+
+Handy has four places a failure can appear: the notices framework (`src-tauri/src/notices.rs` + `NoticePanel.tsx` + `lib/notices.ts`), sonner toasts, the legacy `error_events.rs` event channel, and the recording overlay. Upstream b99b9af2 renders dictation notices in the overlay; the fork deliberately diverges — the overlay's visibility is owned by the `AppState` machine (`transcription_coordinator.rs`), and injecting transient error UI there breaks the pure Idle=hidden rule. Without a written boundary each new error re-litigates which surface to use.
+
+### Decision
+
+- **Notices = async backend failures** (dictation, file jobs, model loads): Rust sends `NoticeCode`s, never display strings; one notice per `NoticeSource`, a newer replaces the older, and the notice ends when the source next succeeds (`notices::clear` before raising within a session) or the user dismisses it. They surface in the main window and the tray — **never in the overlay**.
+- **Sonner toasts = user-initiated settings-window actions only** (the fork boundary: upstream's overlay-notice behavior is not adopted).
+- **`error_events.rs` stays wired only at its 5 pre-existing sites and gains none** — new errors go through `notices::raise` (a few lines, no new UI).
+- **The router keeps its macOS notification beside notices** — router results are already delivered via notification, and that delivery channel is orthogonal to failure reporting.
+
+### Reconsider when
+
+- A fourth surface becomes necessary (e.g. tray-only silent reporting) or upstream unifies its error surfaces — re-derive the boundary then; until then every new failure maps to `notices::raise` by default.
+
+## 2026-12-08: Transcription jobs vs retry worker — two queues by design, do not merge
+
+### Status
+
+**Accepted** — transcription_jobs.rs added in the 2026-12 sync cycle (commit fb8dc86d, upstream 73c09585); retry_worker.rs predates it (commit df3f8949).
+
+### Context
+
+After adopting upstream's file-transcription feature the codebase holds two async transcription queues: `managers/transcription_jobs.rs` (file transcription + manual retry, added P6) and `managers/retry_worker.rs` (automatic dictation retry). They look like duplicates; merging them was considered during the sync and rejected because their concurrency contracts differ. The risk of a future "cleanup" merge is real, so the separation is recorded as a decision.
+
+### Decision
+
+- **`transcription_jobs.rs` = file-transcription + manual retry queue with per-chunk `TranscriptionManager` locking**: a job holds the manager only for the chunk it is decoding, so dictation yields are never blocked for more than one chunk — the locking granularity is the load-bearing property, not an implementation detail.
+- **`managers/retry_worker.rs` = automatic dictation retry**: a separate mechanism with its own trigger model (background worker retrying failed dictations), untouched by the sync cycle.
+- **Do not merge them.** Different triggers (user-initiated file jobs/manual retries vs automatic background retries), different lifetimes, and the per-chunk locking contract would be the first casualty of a unified queue.
+
+### Reconsider when
+
+- Upstream unifies the two queues (or a refactor makes per-chunk locking impossible to maintain) — then re-derive the concurrency contract for the merged shape before adopting.
+
 ## 2026-12-07: Bottom-anchored overlay window — pill glued to the screen, captions grow upward
 
 ### Status
