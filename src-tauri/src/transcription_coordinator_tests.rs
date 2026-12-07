@@ -117,6 +117,7 @@ fn test_happy_path_idle_recording_processing_idle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     // In toggle mode from Idle, core transitions to Recording and returns StartRecording
     assert!(matches!(action, StageAction::StartRecording { .. }));
@@ -131,6 +132,7 @@ fn test_happy_path_idle_recording_processing_idle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -156,6 +158,7 @@ fn test_cancel_during_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Recording { .. }));
 
@@ -181,6 +184,7 @@ fn test_cancel_during_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -189,6 +193,7 @@ fn test_cancel_during_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -222,6 +227,7 @@ fn test_finish_guard_race_no_spurious_idle_after_cancel() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Recording → Processing
@@ -232,6 +238,7 @@ fn test_finish_guard_race_no_spurious_idle_after_cancel() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -264,6 +271,7 @@ fn test_processing_timeout_auto_resets_to_idle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -272,6 +280,7 @@ fn test_processing_timeout_auto_resets_to_idle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -300,6 +309,7 @@ fn test_processing_timeout_returns_expired_action() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -308,6 +318,7 @@ fn test_processing_timeout_returns_expired_action() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -357,6 +368,7 @@ fn test_set_processing_with_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -365,6 +377,7 @@ fn test_set_processing_with_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -395,6 +408,7 @@ fn test_rapid_interleaving_no_panic_or_deadlock() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     }); // → Recording
 
     h.process(Command::Cancel {
@@ -408,6 +422,7 @@ fn test_rapid_interleaving_no_panic_or_deadlock() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     }); // → Recording again
 
     h.process(Command::Input {
@@ -417,6 +432,7 @@ fn test_rapid_interleaving_no_panic_or_deadlock() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     }); // → Processing
 
     h.process(Command::ProcessingFinished { session_id: None }); // → Idle
@@ -464,6 +480,7 @@ fn test_cancel_signal_resets_active_state() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(h.is_active());
 
@@ -488,6 +505,7 @@ fn test_push_to_talk_press_starts_recording() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -500,6 +518,7 @@ fn test_push_to_talk_press_starts_recording() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -519,6 +538,7 @@ fn test_debounce_ignores_rapid_presses() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
 
@@ -533,6 +553,7 @@ fn test_debounce_ignores_rapid_presses() {
             activation: ShortcutActivation::Toggle,
             hold_threshold: Duration::ZERO,
             external: false,
+            received_at: Instant::now(),
         },
         &h.active_use,
         &h.current_state,
@@ -582,6 +603,7 @@ fn test_processing_finished_on_recording_is_noop() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Recording { .. }));
 
@@ -713,6 +735,7 @@ fn test_session_id_preserved_through_lifecycle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     let recording_session = match h.state() {
@@ -728,6 +751,7 @@ fn test_session_id_preserved_through_lifecycle() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     let processing_session = match h.state() {
         AppState::Processing { session_id, .. } => session_id,
@@ -772,6 +796,7 @@ fn test_recv_timeout_processing_returns_some() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -780,6 +805,7 @@ fn test_recv_timeout_processing_returns_some() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Should return Some duration (close to 30s)
@@ -801,6 +827,7 @@ fn test_recv_timeout_recording_returns_some() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Should return Some duration (close to the 5-minute recording timeout)
@@ -878,6 +905,7 @@ fn test_processing_expired_after_timeout() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -886,6 +914,7 @@ fn test_processing_expired_after_timeout() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(!h.core.is_processing_expired());
 
@@ -908,6 +937,7 @@ fn test_set_processing_with_binding_resets_timer() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -916,6 +946,7 @@ fn test_set_processing_with_binding_resets_timer() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Wait most of the timeout
@@ -948,6 +979,7 @@ fn test_recording_timeout_expires() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Recording { .. }));
     assert!(!h.core.is_recording_expired());
@@ -1044,6 +1076,7 @@ fn test_extend_recording_bumps_deadlines() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Recording { .. }));
     assert_eq!(h.core.recording_silence_extension(), Duration::ZERO);
@@ -1084,6 +1117,7 @@ fn test_extend_recording_ignored_when_not_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1092,6 +1126,7 @@ fn test_extend_recording_ignored_when_not_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1115,6 +1150,7 @@ fn test_set_processing_with_binding_from_processing_resets_timer() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1123,6 +1159,7 @@ fn test_set_processing_with_binding_from_processing_resets_timer() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1168,6 +1205,7 @@ fn test_set_processing_with_binding_after_processing_timeout_is_noop() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1176,6 +1214,7 @@ fn test_set_processing_with_binding_after_processing_timeout_is_noop() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1209,6 +1248,7 @@ fn test_processing_timeout_path_a_delegates_to_path_b() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1217,6 +1257,7 @@ fn test_processing_timeout_path_a_delegates_to_path_b() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1263,6 +1304,7 @@ fn test_processing_timeout_drains_queued_set_processing_with_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1271,6 +1313,7 @@ fn test_processing_timeout_drains_queued_set_processing_with_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1304,6 +1347,7 @@ fn test_extend_recording_rearms_warning() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Simulate that a warning was already emitted by flipping the stage field
@@ -1335,6 +1379,7 @@ fn test_recv_timeout_accounts_for_silence_extension() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     let before_extend = h.core.recv_timeout().unwrap();
@@ -1366,6 +1411,7 @@ fn test_hard_cap_extension_resets_when_leaving_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::ExtendRecording { seconds: 300 });
     assert_eq!(h.core.hard_cap_extension(), Duration::from_secs(300));
@@ -1378,6 +1424,7 @@ fn test_hard_cap_extension_resets_when_leaving_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
     assert_eq!(h.core.hard_cap_extension(), Duration::ZERO);
@@ -1402,6 +1449,7 @@ fn test_cross_binding_press_stops_with_owner_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -1414,6 +1462,7 @@ fn test_cross_binding_press_stops_with_owner_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     match action {
         StageAction::StopRecording { binding_id, .. } => {
@@ -1459,6 +1508,7 @@ fn test_router_owner_stopped_by_other_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -1471,6 +1521,7 @@ fn test_router_owner_stopped_by_other_binding() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     match action {
         StageAction::StopRecording { binding_id, .. } => {
@@ -1514,6 +1565,7 @@ fn test_ptt_cross_binding_release_is_ignored() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -1527,6 +1579,7 @@ fn test_ptt_cross_binding_release_is_ignored() {
             activation: ShortcutActivation::PushToTalk,
             hold_threshold: Duration::ZERO,
             external: false,
+            received_at: Instant::now(),
         },
         &h.active_use,
         &h.current_state,
@@ -1556,6 +1609,7 @@ fn test_ptt_cross_binding_release_is_ignored() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     match action {
         StageAction::StopRecording { binding_id, .. } => {
@@ -1587,6 +1641,7 @@ fn test_press_during_processing_still_ignored() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -1595,6 +1650,7 @@ fn test_press_during_processing_still_ignored() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -1606,6 +1662,7 @@ fn test_press_during_processing_still_ignored() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -1691,6 +1748,7 @@ fn enter_processing(h: &mut TestHarness<tauri::test::MockRuntime>) {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     let action = h.process(Command::Input {
@@ -1700,6 +1758,7 @@ fn enter_processing(h: &mut TestHarness<tauri::test::MockRuntime>) {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -1718,6 +1777,7 @@ fn test_busy_pipeline_remembers_press_and_drains_on_processing_finished() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -1747,6 +1807,7 @@ fn test_second_toggle_press_during_busy_window_forgets() {
             activation: ShortcutActivation::Toggle,
             hold_threshold: Duration::ZERO,
             external: false,
+            received_at: Instant::now(),
         });
         assert!(matches!(action, StageAction::None));
     }
@@ -1770,6 +1831,7 @@ fn test_ptt_press_busy_remember_and_release_forgets() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
 
@@ -1781,6 +1843,7 @@ fn test_ptt_press_busy_remember_and_release_forgets() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
 
@@ -1802,6 +1865,7 @@ fn test_cross_binding_input_ignored_while_press_pending() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // A different binding must not steal or cancel the remembered press.
@@ -1812,6 +1876,7 @@ fn test_cross_binding_input_ignored_while_press_pending() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
 
@@ -1845,6 +1910,7 @@ fn test_cancel_drops_pending_press() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     let _ = h.process(Command::Cancel {
         recording_was_active: false,
@@ -1868,6 +1934,7 @@ fn test_processing_timeout_drops_pending_press() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     std::thread::sleep(Duration::from_millis(80));
     let action = h.process(Command::ProcessingTimeout);
@@ -1893,6 +1960,7 @@ fn test_external_trigger_bypasses_debounce() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
 
@@ -1905,6 +1973,7 @@ fn test_external_trigger_bypasses_debounce() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -1921,6 +1990,7 @@ fn test_external_trigger_bypasses_debounce() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: true,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::StopRecording { .. }),
@@ -1975,6 +2045,7 @@ fn test_grace_measured_from_started_at_not_vad_slid_since() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::StopRecording { .. }),
@@ -2002,6 +2073,7 @@ fn test_grace_measured_from_started_at_not_vad_slid_since() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -2025,6 +2097,7 @@ fn test_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2040,6 +2113,7 @@ fn test_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -2052,6 +2126,7 @@ fn test_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -2070,6 +2145,7 @@ fn test_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2088,6 +2164,7 @@ fn test_stop_press_after_grace_stops_normally() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2101,6 +2178,7 @@ fn test_stop_press_after_grace_stops_normally() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     // Stop press immediately: outside a ZERO grace.
     let action = h.process(Command::Input {
@@ -2110,6 +2188,7 @@ fn test_stop_press_after_grace_stops_normally() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2128,6 +2207,7 @@ fn test_external_stop_press_bypasses_grace() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
 
@@ -2140,6 +2220,7 @@ fn test_external_stop_press_bypasses_grace() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: true,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::StopRecording { .. }),
@@ -2161,6 +2242,7 @@ fn test_toggle_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2175,6 +2257,7 @@ fn test_toggle_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -2193,6 +2276,7 @@ fn test_toggle_stop_press_within_grace_is_swallowed() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2211,6 +2295,7 @@ fn test_cross_binding_stop_within_grace_still_stops() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
 
@@ -2223,6 +2308,7 @@ fn test_cross_binding_stop_within_grace_still_stops() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     match action {
         StageAction::StopRecording { binding_id, .. } => {
@@ -2254,6 +2340,7 @@ fn test_hold_or_toggle_hold_release_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO, // any hold counts
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -2266,6 +2353,7 @@ fn test_hold_or_toggle_hold_release_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2282,6 +2370,7 @@ fn test_hold_or_toggle_tap_locks_then_next_press_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10), // any quick release is a tap
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2296,6 +2385,7 @@ fn test_hold_or_toggle_tap_locks_then_next_press_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -2309,6 +2399,7 @@ fn test_hold_or_toggle_tap_locks_then_next_press_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -2321,6 +2412,7 @@ fn test_hold_or_toggle_tap_locks_then_next_press_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2337,6 +2429,7 @@ fn test_hold_or_toggle_press_while_held_is_ignored() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2351,6 +2444,7 @@ fn test_hold_or_toggle_press_while_held_is_ignored() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -2368,6 +2462,7 @@ fn test_toggle_press_stops_hold_started_recording() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2383,6 +2478,7 @@ fn test_toggle_press_stops_hold_started_recording() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2401,6 +2497,7 @@ fn test_hold_or_toggle_busy_tap_drains_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
 
     // Release before the threshold (a tap) while still busy: the drained
@@ -2412,6 +2509,7 @@ fn test_hold_or_toggle_busy_tap_drains_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
 
     // Drain → locked recording starts.
@@ -2431,6 +2529,7 @@ fn test_hold_or_toggle_busy_tap_drains_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     let action = h.process(Command::Input {
@@ -2440,6 +2539,7 @@ fn test_hold_or_toggle_busy_tap_drains_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
 }
@@ -2457,6 +2557,7 @@ fn test_hold_or_toggle_busy_hold_drops_on_release() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO, // any release is a completed hold
         external: false,
+        received_at: Instant::now(),
     });
 
     // Release while busy with a ZERO threshold = completed hold: nothing
@@ -2468,6 +2569,7 @@ fn test_hold_or_toggle_busy_hold_drops_on_release() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     let action = h.process(Command::ProcessingFinished { session_id: None });
@@ -2491,6 +2593,7 @@ fn test_busy_release_uses_tap_floor_to_drain_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Release while busy: alone, a ZERO hold threshold would classify this
@@ -2506,6 +2609,7 @@ fn test_busy_release_uses_tap_floor_to_drain_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(
@@ -2535,6 +2639,7 @@ fn test_busy_release_uses_tap_floor_to_drain_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     let action = h.process(Command::Input {
@@ -2544,6 +2649,7 @@ fn test_busy_release_uses_tap_floor_to_drain_locked() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2572,6 +2678,7 @@ fn test_slow_tap_within_tap_floor_locks() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2586,6 +2693,7 @@ fn test_slow_tap_within_tap_floor_locks() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -2603,6 +2711,7 @@ fn test_slow_tap_within_tap_floor_locks() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     let action = h.process(Command::Input {
@@ -2612,6 +2721,7 @@ fn test_slow_tap_within_tap_floor_locks() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2630,6 +2740,7 @@ fn test_hold_release_beyond_floor_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_millis(20),
         external: false,
+        received_at: Instant::now(),
     };
     assert!(matches!(
         h.process(start),
@@ -2645,6 +2756,7 @@ fn test_hold_release_beyond_floor_stops() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_millis(20),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::StopRecording { .. }),
@@ -2670,6 +2782,7 @@ fn test_ptt_unaffected_by_floor_and_grace() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
 
@@ -2681,6 +2794,7 @@ fn test_ptt_unaffected_by_floor_and_grace() {
         activation: ShortcutActivation::PushToTalk,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::StopRecording { .. }),
@@ -2713,6 +2827,7 @@ fn test_busy_press2_within_grace_does_not_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
 
     // Quick release while busy = tap: the pending press is now locked.
@@ -2723,6 +2838,7 @@ fn test_busy_press2_within_grace_does_not_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
 
     // Keyboard press2 within the grace would normally forget the pending
@@ -2735,6 +2851,7 @@ fn test_busy_press2_within_grace_does_not_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(
         matches!(action, StageAction::None),
@@ -2760,6 +2877,7 @@ fn test_busy_press2_within_grace_does_not_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     h.core.stop_press_grace = Duration::ZERO;
@@ -2770,6 +2888,7 @@ fn test_busy_press2_within_grace_does_not_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StopRecording { .. }));
 }
@@ -2790,6 +2909,7 @@ fn test_busy_toggle_press2_within_grace_remembered() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     let _ = h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -2798,6 +2918,7 @@ fn test_busy_toggle_press2_within_grace_remembered() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Drain → the remembered press starts a recording.
@@ -2841,6 +2962,7 @@ fn test_busy_press2_after_grace_keeps_forget() {
         activation: ShortcutActivation::HoldOrToggle,
         hold_threshold: Duration::from_secs(10),
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
     assert!(
@@ -2868,6 +2990,7 @@ fn test_external_busy_press2_still_forgets() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // An external second edge within the grace is deliberate: it cancels
@@ -2879,6 +3002,7 @@ fn test_external_busy_press2_still_forgets() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: true,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::None));
 
@@ -2904,6 +3028,7 @@ fn test_stale_processing_finished_ignored_while_second_session_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 1;
     h.process(Command::Input {
@@ -2913,6 +3038,7 @@ fn test_stale_processing_finished_ignored_while_second_session_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Session 2: starts while session 1 is still processing
@@ -2923,6 +3049,7 @@ fn test_stale_processing_finished_ignored_while_second_session_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 2;
     h.process(Command::Input {
@@ -2932,6 +3059,7 @@ fn test_stale_processing_finished_ignored_while_second_session_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -2958,6 +3086,7 @@ fn test_stale_processing_finished_still_frees_current_session() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 1;
     h.process(Command::Input {
@@ -2967,6 +3096,7 @@ fn test_stale_processing_finished_still_frees_current_session() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // Session 2: starts while session 1 is still processing
@@ -2977,6 +3107,7 @@ fn test_stale_processing_finished_still_frees_current_session() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 2;
     h.process(Command::Input {
@@ -2986,6 +3117,7 @@ fn test_stale_processing_finished_still_frees_current_session() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -3011,6 +3143,7 @@ fn test_processing_finished_none_act_unconditionally() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 2;
     h.process(Command::Input {
@@ -3020,6 +3153,7 @@ fn test_processing_finished_none_act_unconditionally() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -3051,6 +3185,7 @@ fn test_processing_timeout_then_second_session_then_stale_finish() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 1;
     h.process(Command::Input {
@@ -3060,6 +3195,7 @@ fn test_processing_timeout_then_second_session_then_stale_finish() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     // The 30 s processing timeout fires, freeing the coordinator
@@ -3076,6 +3212,7 @@ fn test_processing_timeout_then_second_session_then_stale_finish() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.core.current_session = 2;
     h.process(Command::Input {
@@ -3085,6 +3222,7 @@ fn test_processing_timeout_then_second_session_then_stale_finish() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
 
     assert!(matches!(h.state(), AppState::Processing { .. }));
@@ -3119,6 +3257,7 @@ fn stop_if_recording_stops_active_session() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(action, StageAction::StartRecording { .. }));
     assert!(matches!(h.state(), AppState::Recording { .. }));
@@ -3190,6 +3329,7 @@ fn stop_if_recording_ignored_when_idle_or_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     h.process(Command::Input {
         binding_id: "transcribe".into(),
@@ -3198,6 +3338,7 @@ fn stop_if_recording_ignored_when_idle_or_processing() {
         activation: ShortcutActivation::Toggle,
         hold_threshold: Duration::ZERO,
         external: false,
+        received_at: Instant::now(),
     });
     assert!(matches!(h.state(), AppState::Processing { .. }));
 
@@ -3212,4 +3353,74 @@ fn stop_if_recording_ignored_when_idle_or_processing() {
     );
     assert!(matches!(h.state(), AppState::Processing { .. }));
     assert!(h.is_active());
+}
+
+// ── Tap survives first-activation start latency (upstream 56c7e217, #2089) ──
+//
+// The coordinator executes the start effect inline and the first activation
+// after startup spends hundreds of milliseconds initializing the microphone.
+// A release queued behind that block must be measured from the sender's
+// `received_at` stamps (edge-to-edge), never from dequeue time, or a short
+// tap measures past the hold threshold, classifies as a hold, and the
+// just-started recording stops with zero samples.
+
+#[test]
+fn auto_mode_tap_survives_first_activation_start_latency() {
+    let mut h = TestHarness::new();
+    let mode = ShortcutActivation::HoldOrToggle;
+    let threshold = Duration::from_millis(300);
+    let t0 = Instant::now();
+
+    // The user presses; the coordinator dequeues it immediately and blocks
+    // in the start effect (mic init) for ~400ms.
+    let press = Command::Input {
+        binding_id: "transcribe".into(),
+        hotkey_string: "Cmd+Shift+S".into(),
+        is_pressed: true,
+        activation: mode,
+        hold_threshold: threshold,
+        external: false,
+        received_at: t0,
+    };
+    assert!(matches!(h.process(press), StageAction::StartRecording { .. }));
+
+    // The key really goes up 150ms in, while the coordinator is still
+    // blocked; the release is only dequeued after the effect returns. The
+    // sleep stands in for the blocked coordinator thread.
+    let release = Command::Input {
+        binding_id: "transcribe".into(),
+        hotkey_string: "Cmd+Shift+S".into(),
+        is_pressed: false,
+        activation: mode,
+        hold_threshold: threshold,
+        external: false,
+        received_at: t0 + Duration::from_millis(150),
+    };
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        matches!(h.process(release), StageAction::None),
+        "a 150ms tap measured edge-to-edge must lock the recording on, not stop it"
+    );
+    assert!(matches!(h.state(), AppState::Recording { .. }));
+    assert!(
+        matches!(h.core.stage, Stage::Recording { locked: true, .. }),
+        "the tap must lock the session on"
+    );
+
+    // The next press — long after the drain of that empty start — is what
+    // ends the session, per tap semantics.
+    let stop_press = Command::Input {
+        binding_id: "transcribe".into(),
+        hotkey_string: "Cmd+Shift+S".into(),
+        is_pressed: true,
+        activation: mode,
+        hold_threshold: threshold,
+        external: false,
+        received_at: t0 + Duration::from_millis(5000),
+    };
+    assert!(matches!(
+        h.process(stop_press),
+        StageAction::StopRecording { .. }
+    ));
+    assert!(matches!(h.state(), AppState::Processing { .. }));
 }

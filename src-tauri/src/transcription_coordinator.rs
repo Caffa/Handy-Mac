@@ -170,6 +170,15 @@ enum Command {
         /// deliberate edge from the user's own integration, and dropping it
         /// desyncs toggle parity. (upstream c6fa60da)
         external: bool,
+        /// When the sender observed the edge, not when the coordinator thread
+        /// dequeues it. The coordinator executes the start effect inline, and
+        /// the first activation after startup spends hundreds of milliseconds
+        /// initializing the microphone; a release queued behind that block must
+        /// still be measured from the real key-up, or a short tap classifies as
+        /// a hold and the just-started recording stops with zero samples
+        /// (#2089). All tap/hold and debounce arithmetic on the input path is
+        /// measured from this stamp (upstream 56c7e217).
+        received_at: Instant,
     },
     Cancel {
         recording_was_active: bool,
@@ -608,22 +617,22 @@ impl CoordinatorCore {
                 activation,
                 hold_threshold,
                 external,
+                received_at,
             } => {
-                // Debounce rapid-fire press events (key repeat / double-tap).
-                // Releases always pass through for push-to-talk. External
-                // triggers are exempt: each one is a deliberate edge from the
-                // user's own integration, and dropping it desyncs toggle
-                // parity (upstream c6fa60da).
+                // All tap/hold and debounce arithmetic on this path measures
+                // from the sender's edge stamp, not from dequeue time: time
+                // spent blocked in a prior effect (first-activation mic init)
+                // cannot turn a tap into a hold, and two distinct presses are
+                // not falsely coalesced when the queue drains late (#2089).
                 if is_pressed && !external {
-                    let now = Instant::now();
                     if self
                         .last_press
-                        .is_some_and(|t| now.duration_since(t) < DEBOUNCE)
+                        .is_some_and(|t| received_at.duration_since(t) < DEBOUNCE)
                     {
                         debug!("Debounced press for '{binding_id}'");
                         return StageAction::None;
                     }
-                    self.last_press = Some(now);
+                    self.last_press = Some(received_at);
                 }
 
                 // A busy pipeline can't accept lifecycle changes now: classify
@@ -662,8 +671,8 @@ impl CoordinatorCore {
                         let mut drop_pending = false;
                         if let Some(pending) = self.pending_press.as_mut() {
                             if pending.binding_id == binding_id && !pending.locked {
-                                let held =
-                                    Instant::now().saturating_duration_since(pending.pressed_at);
+                                let held = received_at
+                                    .saturating_duration_since(pending.pressed_at);
                                 if activation == ShortcutActivation::PushToTalk
                                     || held >= effective_threshold
                                 {
@@ -701,7 +710,10 @@ impl CoordinatorCore {
                         && self
                             .pending_press
                             .as_ref()
-                            .is_some_and(|p| p.pressed_at.elapsed() < self.stop_press_grace)
+                            .is_some_and(|p| {
+                                received_at.saturating_duration_since(p.pressed_at)
+                                    < self.stop_press_grace
+                            })
                     {
                         info!(
                             "Press for '{}' swallowed within stop-press grace of the pending press: pending press survives",
@@ -715,7 +727,7 @@ impl CoordinatorCore {
                             self.pending_press = Some(PendingPress {
                                 binding_id,
                                 hotkey_string,
-                                pressed_at: Instant::now(),
+                                pressed_at: received_at,
                                 locked: activation == ShortcutActivation::Toggle,
                             });
                         }
@@ -734,12 +746,16 @@ impl CoordinatorCore {
                     match &self.stage {
                         Stage::Idle => {
                             // Toggle never ends on a release: locked from the
-                            // start (upstream c62a5fcd).
+                            // start (upstream c62a5fcd). Both clocks seed from
+                            // the press edge, matching the drain-start path
+                            // (which already seeds from `pending.pressed_at`),
+                            // so hold measurement and the stop-press grace run
+                            // edge-to-edge even when dequeue was late (#2089).
                             let locked = activation == ShortcutActivation::Toggle;
                             self.transition_to(Stage::Recording {
                                 binding_id: binding_id.clone(),
-                                since: Instant::now(),
-                                started_at: Instant::now(),
+                                since: received_at,
+                                started_at: received_at,
                                 silence_extension: Duration::ZERO,
                                 warned: false,
                                 locked,
@@ -773,8 +789,11 @@ impl CoordinatorCore {
                                 // `since`, so a 30s timer wake right after a
                                 // real press re-arms nothing. External triggers
                                 // are deliberate events and always honor the
-                                // stop.
-                                let grace_elapsed = started_at.elapsed();
+                                // stop. Both stamps are sender edge times, so
+                                // the grace measures the real gap between the
+                                // two physical presses, not queue latency.
+                                let grace_elapsed =
+                                    received_at.saturating_duration_since(*started_at);
                                 if !external && grace_elapsed < self.stop_press_grace {
                                     info!(
                                         "Stop press for '{}' swallowed within grace ({:?} after recording start < {:?}): recording continues",
@@ -889,7 +908,7 @@ impl CoordinatorCore {
                                 );
                                 StageAction::None
                             } else {
-                                let held = Instant::now().duration_since(*since);
+                                let held = received_at.saturating_duration_since(*since);
                                 if activation == ShortcutActivation::PushToTalk
                                     || held >= effective_threshold
                                 {
@@ -1906,6 +1925,7 @@ impl TranscriptionCoordinator {
             activation,
             hold_threshold,
             external: false,
+            received_at: Instant::now(),
         });
         let dt = send_start.elapsed();
         if dt > Duration::from_millis(100) {
@@ -1941,6 +1961,7 @@ impl TranscriptionCoordinator {
                 activation: ShortcutActivation::Toggle,
                 hold_threshold: Duration::ZERO,
                 external: true,
+                received_at: Instant::now(),
             })
             .is_err()
         {
