@@ -4,14 +4,16 @@
 
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::VadPolicy;
-use crate::errors::AppError;
+use crate::errors::{AppError, AppResult};
 use crate::logging::{self, AppEvent, SessionId};
 use crate::managers::audio::recording_notice_code;
 use crate::managers::audio::should_attach_router;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
-use crate::managers::transcription::{TranscriptionManager, TRANSCRIBING_SLOT_WAIT_TIMEOUT};
+use crate::managers::transcription::{
+    TranscriptionManager, TranscriptionOutput, TRANSCRIBING_SLOT_WAIT_TIMEOUT,
+};
 use crate::managers::transcription_retry::{TranscriptionFailure, TranscriptionRetryQueue};
 use crate::notices::{Notice, NoticeCode, NoticeSource};
 use crate::session::SessionTracker;
@@ -44,6 +46,43 @@ fn warn_non_streaming_live_model_once(model_id: &str) {
             "Live captions model '{}' is not a streaming model; live captions use the main transcription model's batch fallback",
             model_id
         );
+    }
+}
+
+/// Outcome of asking the dedicated live-captions model to finalize its stream
+/// when a recording stops: either its finished text IS the transcription
+/// (live-as-final substitution), or the main-model batch path takes over.
+enum LiveFinalOutcome {
+    LiveText(String),
+    FallBackToMain,
+}
+
+/// Classify a live stream finalize reply. A non-blank text becomes the final
+/// transcription; a blank text, a missing reply, or an error each warn once
+/// and fall back to the main transcription model's batch path.
+fn classify_live_finalize_reply(reply: anyhow::Result<Option<String>>) -> LiveFinalOutcome {
+    match reply {
+        Ok(Some(text)) if !text.trim().is_empty() => LiveFinalOutcome::LiveText(text),
+        Ok(Some(text)) => {
+            warn!(
+                "Live captions finalize returned blank text; falling back to the main transcription model"
+            );
+            debug!("Blank live finalize text: {:?}", text);
+            LiveFinalOutcome::FallBackToMain
+        }
+        Ok(None) => {
+            warn!(
+                "Live captions stream produced no finalized reply; falling back to the main transcription model"
+            );
+            LiveFinalOutcome::FallBackToMain
+        }
+        Err(e) => {
+            warn!(
+                "Live captions stream finalize failed ({}); falling back to the main transcription model",
+                e
+            );
+            LiveFinalOutcome::FallBackToMain
+        }
     }
 }
 
@@ -167,6 +206,11 @@ impl super::ShortcutAction for TranscribeAction {
             warn_non_streaming_live_model_once(&live_captions_model);
         }
 
+        // Live-as-final: when enabled AND a streaming-capable live model is
+        // attached, the live stream's finalized text IS the transcription —
+        // the main model never decodes this take (see stop()).
+        let use_live_final = settings.live_captions_as_transcription && live_captions_streaming;
+
         // Kick model load entirely off the coordinator thread. The coordinator's
         // only job during start is to open the mic and show the overlay; waiting on
         // the TM mutex here could delay recording by up to 2 seconds.
@@ -187,31 +231,40 @@ impl super::ShortcutAction for TranscribeAction {
             None
         };
         std::thread::spawn(move || {
-            // The try-lock can lose to a transcription still winding down;
-            // retry once before giving up so a recording start is not left
-            // without a model-load kick. `initiate_model_load` is idempotent,
-            // so a double kick is harmless.
-            let mut kicked = false;
-            for attempt in 0..2 {
-                if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
-                    guard.clear_streaming_cancel();
-                    // Only a dictation raises the load-failure notice; the
-                    // bool says whether a load actually started. An empty
-                    // selection skips the pointless load attempt.
-                    let load_started = !selected_model_empty && guard.initiate_model_load(true);
-                    debug!(
-                        "[START-KICK] main model load kicked (attempt {}, started: {})",
-                        attempt + 1,
-                        load_started
-                    );
-                    kicked = true;
-                    break;
+            // Live-as-final skips the main-model kick entirely: the main
+            // engine is not decoding this take, and the stop path's fallback
+            // chain (blank/failed live finalize → main batch) cold-loads it
+            // lazily if it is ever needed.
+            if !use_live_final {
+                // The try-lock can lose to a transcription still winding down;
+                // retry once before giving up so a recording start is not left
+                // without a model-load kick. `initiate_model_load` is idempotent,
+                // so a double kick is harmless.
+                let mut kicked = false;
+                for attempt in 0..2 {
+                    if let Some(guard) = tm_for_kick.try_lock_for(Duration::from_secs(2)) {
+                        guard.clear_streaming_cancel();
+                        // Only a dictation raises the load-failure notice; the
+                        // bool says whether a load actually started. An empty
+                        // selection skips the pointless load attempt.
+                        let load_started =
+                            !selected_model_empty && guard.initiate_model_load(true);
+                        debug!(
+                            "[START-KICK] main model load kicked (attempt {}, started: {})",
+                            attempt + 1,
+                            load_started
+                        );
+                        kicked = true;
+                        break;
+                    }
                 }
-            }
-            if !kicked {
-                warn!(
-                    "[START-KICK] main TM lock NOT acquired within 2s (retried once) on start — model-load kick skipped; the first transcription will start a cold load itself"
-                );
+                if !kicked {
+                    warn!(
+                        "[START-KICK] main TM lock NOT acquired within 2s (retried once) on start — model-load kick skipped; the first transcription will start a cold load itself"
+                    );
+                }
+            } else {
+                debug!("[START-KICK] live-as-final: main model kick skipped");
             }
 
             if let Some((live_tm, live_model_id)) = live_tm_for_kick.zip(live_model_id_for_kick) {
@@ -238,36 +291,43 @@ impl super::ShortcutAction for TranscribeAction {
         // anyway — a lock held that long means a job or dictation is running
         // on a loaded (or loading) model, and the transcription paths handle
         // a missing model themselves.
-        match tm.try_lock_for(Duration::from_secs(2)) {
-            Some(guard) if !guard.is_model_loaded() => {
-                let selected_model = get_settings(app).selected_model;
-                // An empty selection has nothing to load: say so instead of
-                // a blank "Model not found: " (upstream d6543027).
-                if selected_model.is_empty() {
-                    warn!("Not starting recording: no model is selected");
-                    guard.raise_no_model_selected();
-                    return;
-                }
-                if let Err(e) = app
-                    .state::<Arc<ModelManager>>()
-                    .get_model_path(&selected_model)
-                {
-                    warn!("Not starting recording: no model can transcribe it ({})", e);
-                    // The kick above reports its own failure only when it
-                    // started a load; if none is in flight, nothing would
-                    // ever explain why the hotkey did nothing.
-                    if !guard.is_model_loading() {
-                        guard.raise_model_load_failed(&selected_model, &e);
+        //
+        // Live-as-final skips this main-model pre-check: the live model is
+        // the transcription source and its fallback chain (blank/failed
+        // finalize → main batch, cold-loading lazily with proper notices)
+        // is the safety net.
+        if !use_live_final {
+            match tm.try_lock_for(Duration::from_secs(2)) {
+                Some(guard) if !guard.is_model_loaded() => {
+                    let selected_model = get_settings(app).selected_model;
+                    // An empty selection has nothing to load: say so instead of
+                    // a blank "Model not found: " (upstream d6543027).
+                    if selected_model.is_empty() {
+                        warn!("Not starting recording: no model is selected");
+                        guard.raise_no_model_selected();
+                        return;
                     }
-                    return;
+                    if let Err(e) = app
+                        .state::<Arc<ModelManager>>()
+                        .get_model_path(&selected_model)
+                    {
+                        warn!("Not starting recording: no model can transcribe it ({})", e);
+                        // The kick above reports its own failure only when it
+                        // started a load; if none is in flight, nothing would
+                        // ever explain why the hotkey did nothing.
+                        if !guard.is_model_loading() {
+                            guard.raise_model_load_failed(&selected_model, &e);
+                        }
+                        return;
+                    }
                 }
+                None => {
+                    debug!(
+                        "Model check skipped: manager lock busy after 2s — a job or dictation holds the model, starting anyway"
+                    );
+                }
+                _ => {}
             }
-            None => {
-                debug!(
-                    "Model check skipped: manager lock busy after 2s — a job or dictation holds the model, starting anyway"
-                );
-            }
-            _ => {}
         }
 
         let binding_id = binding_id.to_string();
@@ -418,6 +478,19 @@ impl super::ShortcutAction for TranscribeAction {
         let live_captions_model = settings.live_captions_model.clone();
         let live_captions_enabled = !live_captions_model.is_empty();
 
+        // Capability gate, computed the way start() does: a configured live
+        // model that is not streaming-capable never had a stream attached,
+        // so the live-as-final substitution must not try to finalize it.
+        let live_captions_streaming = should_attach_router(&live_captions_model, |id| {
+            app.try_state::<Arc<ModelManager>>()
+                .map(|mm| mm.model_supports_streaming(id))
+                .unwrap_or_else(|| crate::catalog::catalog_supports_streaming(id))
+        });
+        let use_live_final = settings.live_captions_as_transcription && live_captions_streaming;
+        // History provenance: when the live stream's finalized text is the
+        // transcription, the entry records the live model, not the main one.
+        let live_model_id = live_captions_model.clone();
+
         let Some(rm) = app.try_state::<Arc<AudioRecordingManager>>() else {
             warn!("AudioRecordingManager not available, cannot stop recording");
             utils::hide_recording_overlay(app);
@@ -499,22 +572,33 @@ impl super::ShortcutAction for TranscribeAction {
                 recording_result.is_some()
             );
 
-            // Finalize the live captions stream WITHOUT blocking the paste
-            // path. The live-captions text is display-only: the authoritative
-            // final transcription always comes from the main selected_model
-            // below. `detach_finalize_stream` hands the flush to a detached
-            // waiter (post-process + unload run there; bounded by the
-            // manager's LIVE_STREAM_RELOAD_WAIT), so the batch transcription
-            // starts immediately instead of waiting behind the flush.
+            // Finalize the live captions stream. Default (live-as-final off):
+            // the live-captions text is display-only, so `detach_finalize_stream`
+            // hands the flush to a detached waiter (post-process + unload run
+            // there; bounded by the manager's LIVE_STREAM_RELOAD_WAIT), and the
+            // batch transcription starts immediately instead of waiting behind
+            // the flush.
+            //
+            // Live-as-final on: the finalized stream text IS the transcription,
+            // so the flush is awaited here — `finalize_stream` holds the
+            // live-TM mutex during it, the same blocking style the main-TM
+            // batch path below uses on this thread. (Never detach AND await:
+            // that double-handshakes the stream worker.)
+            let mut live_final = LiveFinalOutcome::FallBackToMain;
             if live_captions_enabled {
                 if let Some(ref live_tm) = live_captions_tm {
-                    // Brief lock: only to grab a manager clone — no outer
-                    // mutex is held while the background waiter waits on the
-                    // finalize reply.
-                    let guard = live_tm.lock();
-                    guard.detach_finalize_stream();
-                    drop(guard);
-                    debug!("Live captions stream finalize detached to background");
+                    if use_live_final {
+                        let reply = live_tm.lock().finalize_stream();
+                        live_final = classify_live_finalize_reply(reply);
+                    } else {
+                        // Brief lock: only to grab a manager clone — no outer
+                        // mutex is held while the background waiter waits on the
+                        // finalize reply.
+                        let guard = live_tm.lock();
+                        guard.detach_finalize_stream();
+                        drop(guard);
+                        debug!("Live captions stream finalize detached to background");
+                    }
                 }
             }
 
@@ -569,27 +653,52 @@ impl super::ShortcutAction for TranscribeAction {
                         crate::audio_toolkit::save_wav_file(&vad_wav_path, &vad_samples)
                     });
 
-                    // Transcribe concurrently with WAV save (using VAD-filtered samples)
+                    // Transcribe concurrently with WAV save (using VAD-filtered
+                    // samples). Live-as-final with a usable finalize reply
+                    // skips the main model entirely — the finalized stream
+                    // text IS the transcription. Otherwise the main-model
+                    // batch path runs unchanged.
                     let transcription_time = Instant::now();
-                    // Use a bounded lock timeout to avoid indefinite blocking when a streaming
-                    // transcription is in-flight holding the TM lock (1-5s of GPU work).
-                    let transcription_result = match tm.try_lock_for(TRANSCRIBING_SLOT_WAIT_TIMEOUT)
-                    {
-                        Some(guard) => {
-                            // Capture the shared streaming cancel flag so it can be cleared
-                            // only after the final transcription acquires the `is_transcribing`
-                            // slot. Clearing it before the slot is owned lets queued streaming
-                            // callbacks race ahead and steal the slot, causing
-                            // `AppError::TranscriptionBusy`.
-                            let cancel_flag = guard.streaming_cancel_flag();
-                            guard.transcribe_with_hook(processed_samples, move || {
-                                cancel_flag.store(false, Ordering::Release);
-                                debug!("Cleared streaming cancel flag after acquiring transcription slot");
+                    let transcription_result: AppResult<TranscriptionOutput> = match live_final {
+                        LiveFinalOutcome::LiveText(text) => {
+                            // Mirror transcribe_with_hook's hook: clear the
+                            // shared cancel flag before the post-process
+                            // phase, so a queued streaming callback cannot
+                            // race a flag the next recording just set.
+                            if let Some(cancel_flag) = ah.try_state::<StreamingCancelFlag>() {
+                                cancel_flag.set(false, "live-final");
+                            }
+                            debug!(
+                                "Using live captions finalize as the transcription in {:?}",
+                                transcription_time.elapsed()
+                            );
+                            Ok(TranscriptionOutput {
+                                text,
+                                model_id: live_model_id,
+                                chunk_timeline: None,
                             })
                         }
-                        None => {
-                            warn!("Timed out waiting for TranscriptionManager lock after {:?} — aborting transcription", TRANSCRIBING_SLOT_WAIT_TIMEOUT);
-                            Err(AppError::TranscriptionBusy)
+                        LiveFinalOutcome::FallBackToMain => {
+                            // Use a bounded lock timeout to avoid indefinite blocking when a streaming
+                            // transcription is in-flight holding the TM lock (1-5s of GPU work).
+                            match tm.try_lock_for(TRANSCRIBING_SLOT_WAIT_TIMEOUT) {
+                                Some(guard) => {
+                                    // Capture the shared streaming cancel flag so it can be cleared
+                                    // only after the final transcription acquires the `is_transcribing`
+                                    // slot. Clearing it before the slot is owned lets queued streaming
+                                    // callbacks race ahead and steal the slot, causing
+                                    // `AppError::TranscriptionBusy`.
+                                    let cancel_flag = guard.streaming_cancel_flag();
+                                    guard.transcribe_with_hook(processed_samples, move || {
+                                        cancel_flag.store(false, Ordering::Release);
+                                        debug!("Cleared streaming cancel flag after acquiring transcription slot");
+                                    })
+                                }
+                                None => {
+                                    warn!("Timed out waiting for TranscriptionManager lock after {:?} — aborting transcription", TRANSCRIBING_SLOT_WAIT_TIMEOUT);
+                                    Err(AppError::TranscriptionBusy)
+                                }
+                            }
                         }
                     };
 
