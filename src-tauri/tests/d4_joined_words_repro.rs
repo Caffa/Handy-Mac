@@ -187,6 +187,7 @@ fn d4_two_clause_streaming_and_batch_reprs() {
         &transcribe_cpp::ModelOptions {
             backend: transcribe_cpp::Backend::Auto,
             device: None,
+            ..Default::default()
         },
     )
     .expect("load batch model");
