@@ -1960,7 +1960,12 @@ pub fn process_transcription_text(
         result = convert_number_words_to_digits_impl(&result, number_language);
     }
 
-    result
+    // Short, wordless clips often come back as just "." or "?".
+    if result.chars().any(char::is_alphanumeric) {
+        result
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]

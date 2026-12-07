@@ -4243,6 +4243,48 @@ mod tests {
         assert_eq!(result, "我们今天下午一起去学校图书馆看书，然后再去吃晚饭。");
     }
 
+    #[test]
+    fn punctuation_only_transcript_is_treated_as_empty() {
+        let settings = AppSettings {
+            selected_language: "en".to_string(),
+            ..Default::default()
+        };
+        let supported = languages(&["en"]);
+        let evidence = OutputLanguageEvidence::UserSelected("en".to_string());
+
+        // A short noise clip is zero-padded to 1.25s and Whisper often
+        // returns "." or "?" for it; that is not speech, so it must paste
+        // nothing (post-processing and history see the empty string too).
+        let lone_period = post_process_transcription_text(
+            ".".to_string(),
+            &settings,
+            false,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(lone_period, "");
+
+        let punctuation_only = post_process_transcription_text(
+            "?! ... ,".to_string(),
+            &settings,
+            false,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(punctuation_only, "");
+
+        // The guard keys on any alphanumeric character, so CJK output without
+        // ASCII letters or digits is never dropped.
+        let cjk = post_process_transcription_text(
+            "你好".to_string(),
+            &settings,
+            false,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(cjk, "你好");
+    }
+
     // ── Slot watchdog tests: these exercise the pure mutex/condvar state
     // without constructing a full TranscriptionManager (which requires an
     // AppHandle). The same primitives are used by `try_acquire_transcribing_slot`.
