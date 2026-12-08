@@ -30,7 +30,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::{Backend, RunOptions, StreamOptions, Task, Transcript};
+use transcribe_cpp::{
+    Backend, RunOptions, Segment, StreamOptions, Task, TimestampKind, Transcript, Word,
+};
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -2915,10 +2917,11 @@ impl TranscriptionManager {
             )
             .map_err(engine_cancel_error)?,
             BatchDecode::Whole => {
-                // Whole-run relies on the audio-fraction fallback: a single
-                // chunk is equivalent to a linear map. The zero range is
-                // discarded by join_chunks_with_spans' single-transcript
-                // fast path; the pair only satisfies the shared signature.
+                // Whole-run's voice-insert timeline comes from the final
+                // model's own word/segment timestamps (transcript_spans in
+                // join_chunks_with_spans' single-transcript fast path). The
+                // zero range is discarded there; the pair only satisfies the
+                // shared signature.
                 let transcript = self
                     .run_batch(mark, audio, &run_options, active_model)
                     .map_err(engine_cancel_error)?;
@@ -3292,12 +3295,13 @@ impl<'a> ChunkedDecode<'a> {
 /// One transcription's text from its chunks, in order, and the model's
 /// detected language (Whisper's audio-based LID, auto mode only; `None` when
 /// a language hint was passed). Chunks that disagree leave it unknown. A
-/// single transcript passes through untouched — no join, and no chunk spans
-/// (the plain clip-fraction anchor covers a one-chunk clip linearly).
+/// single transcript passes through untouched — no join.
 ///
-/// Multi-chunk runs also produce per-chunk audio↔char spans for the
-/// voice-insert splice: the chunk's padded-clip sample range converts to
-/// ms, and its char range comes from the same join rules as the text.
+/// Every run also produces audio↔char spans for the voice-insert splice:
+/// per-word/per-segment spans built from the model's own timestamps
+/// ([`transcript_spans`]), degrading to whole-chunk spans for untimed
+/// families. A chunk's padded-clip sample range converts to ms, and its
+/// char range comes from the same join rules as the text.
 fn join_chunks_with_spans(
     transcripts: Vec<(Transcript, (usize, usize))>,
 ) -> (String, Option<String>, Option<Vec<AudioChunkSpan>>) {
@@ -3316,7 +3320,8 @@ fn join_chunks_with_spans(
             "[D4-TRACE] final chunk passthrough (single) text={:?}",
             transcript.text
         );
-        return (transcript.text.clone(), language, None);
+        let spans = transcript_spans(transcript, &transcript.text, 0, 0);
+        return (transcript.text.clone(), language, spans);
     }
     let texts: Vec<&str> = transcripts
         .iter()
@@ -3350,6 +3355,108 @@ fn join_chunks_with_spans(
 /// 16 kHz sample offsets of the padded clip → clip-relative milliseconds.
 fn chunk_samples_to_ms(samples: usize) -> u64 {
     samples as u64 * 1000 / constants::WHISPER_SAMPLE_RATE as u64
+}
+
+/// Per-word (or per-segment) audio↔char spans of one transcript, built from
+/// the final model's own word/segment timestamps: the timeline the
+/// voice-insert splice maps audio-time presses through. Parakeet TDT emits
+/// real word times, Whisper fills SEGMENT rows; untimed families (all-zero
+/// rows) and any non-tiling shape return `None` and the caller falls back to
+/// its whole-span fraction.
+///
+/// `audio_offset_ms` shifts row times onto the padded clip (the chunk's
+/// start), `char_offset` shifts char ranges into the joined text.
+fn transcript_spans(
+    transcript: &Transcript,
+    text: &str,
+    audio_offset_ms: u64,
+    char_offset: usize,
+) -> Option<Vec<AudioChunkSpan>> {
+    let timestamp_kind = transcript.timestamp_kind;
+    let rows: Vec<(&str, i64, i64)> = if timestamp_kind == TimestampKind::None {
+        Vec::new()
+    } else if !transcript.words.is_empty() {
+        transcript
+            .words
+            .iter()
+            .map(|word| (word.text.as_str(), word.t0_ms, word.t1_ms))
+            .collect()
+    } else {
+        transcript
+            .segments
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.t0_ms, segment.t1_ms))
+            .collect()
+    };
+    // Blank rows never survive family post-processing, but a stray one must
+    // not break the tiling.
+    let rows: Vec<(&str, i64, i64)> = rows
+        .into_iter()
+        .filter(|(row_text, _, _)| !row_text.trim().is_empty())
+        .collect();
+    let kept = rows.len();
+    let spans = tile_timed_rows(&rows, text, audio_offset_ms, char_offset);
+    if spans.is_none() {
+        debug!(
+            "voice-insert: no word timeline for a final transcript (kind={:?}, kept rows {}) \
+             — whole-span linear fraction applies",
+            timestamp_kind, kept
+        );
+    }
+    spans
+}
+
+/// Tile timed rows onto `text`: skip whitespace runs, then each row's
+/// trimmed text must match EXACTLY at the cursor (never a substring search —
+/// any mismatch degrades to `None`). Rows tile the text: a row's char range
+/// starts at the previous row's end, so the separator between rows rides
+/// with the following row and a press landing before a word resolves to that
+/// separator, not past it. Audio ends stay monotonic with positive width
+/// (zero-duration TDT rows exist).
+fn tile_timed_rows(
+    rows: &[(&str, i64, i64)],
+    text: &str,
+    audio_offset_ms: u64,
+    char_offset: usize,
+) -> Option<Vec<AudioChunkSpan>> {
+    let last = rows.last()?;
+    // Untimed family dressed as timed: every row carries zero times.
+    if last.2 <= 0 {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans = Vec::with_capacity(rows.len());
+    let mut cursor = 0usize;
+    let mut prev_char_end: Option<usize> = None;
+    let mut prev_audio_end = 0u64;
+    for (row_text, t0_ms, t1_ms) in rows {
+        let word: Vec<char> = row_text.trim().chars().collect();
+        while cursor < chars.len() && chars[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        let end = cursor + word.len();
+        if chars.get(cursor..end)? != word.as_slice() {
+            return None;
+        }
+        cursor = end;
+        let char_end = end + char_offset;
+        let char_start = prev_char_end.unwrap_or(char_end - word.len());
+        prev_char_end = Some(char_end);
+        let t0 = (*t0_ms).max(0) as u64;
+        let t1 = (*t1_ms).max((*t0_ms).saturating_add(1)).max(0) as u64;
+        let audio_start = audio_offset_ms.saturating_add(t0).max(prev_audio_end);
+        let audio_end = audio_offset_ms
+            .saturating_add(t1)
+            .max(audio_start.saturating_add(1));
+        prev_audio_end = audio_end;
+        spans.push(AudioChunkSpan {
+            audio_start_ms: audio_start,
+            audio_end_ms: audio_end,
+            char_start,
+            char_end,
+        });
+    }
+    Some(spans)
 }
 
 /// A batch run's error mapped for the caller: a cancel stays recognisable as
@@ -3610,8 +3717,8 @@ struct RunOutcome {
     model_detected_language: Option<String>,
     /// Custom words went to the model as vocabulary; skip fuzzy correction.
     custom_words_prompted: bool,
-    /// Chunk audio↔char spans of the joined text (multi-chunk runs only),
-    /// for the voice-insert audio anchors.
+    /// Per-word/whole-chunk audio↔char spans of the final text, for the
+    /// voice-insert audio anchors.
     chunk_timeline: Option<ChunkTimeline>,
 }
 
@@ -4042,8 +4149,7 @@ fn tinyasr_feed_and_emit(
     if !emit {
         return;
     }
-    let (committed, tentative) =
-        preview_script.convert(&snapshot.committed, &snapshot.tentative);
+    let (committed, tentative) = preview_script.convert(&snapshot.committed, &snapshot.tentative);
     // Word timings are display-only; `emit_stream_text`
     // drops them whenever voice-insert tokens are
     // active (splicing shifts display coordinates).
@@ -5511,6 +5617,229 @@ mod tests {
         }
 
         assert!(!*guard);
+    }
+
+    // --- Voice-insert timelines: transcript_spans / join_chunks_with_spans ---
+
+    use crate::voice_insert::splice::{splice_tokens_with_timeline, AnchorTotals, InjectedToken};
+
+    fn word(text: &str, t0_ms: i64, t1_ms: i64) -> Word {
+        Word {
+            text: text.to_string(),
+            t0_ms,
+            t1_ms,
+            ..Default::default()
+        }
+    }
+
+    fn timed_transcript(text: &str, words: Vec<Word>) -> Transcript {
+        Transcript {
+            text: text.to_string(),
+            timestamp_kind: TimestampKind::Word,
+            words,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn transcript_spans_tile_text_with_separators() {
+        let transcript = timed_transcript(
+            "alpha beta",
+            vec![word("alpha", 0, 320), word("beta", 400, 720)],
+        );
+        let spans = transcript_spans(&transcript, "alpha beta", 0, 0).unwrap();
+        assert_eq!(spans.len(), 2);
+        // alpha owns its own chars; beta starts at alpha's end — the
+        // separator space rides with the following row — and ends at the
+        // match cursor. Together the spans tile the whole text.
+        assert_eq!(spans[0].char_start, 0);
+        assert_eq!(spans[0].char_end, 5);
+        assert_eq!(spans[1].char_start, 5);
+        assert_eq!(spans[1].char_end, 10);
+        assert_eq!(spans.last().unwrap().char_end, "alpha beta".chars().count());
+    }
+
+    #[test]
+    fn transcript_spans_apply_audio_and_char_offsets() {
+        let transcript =
+            timed_transcript("one two", vec![word("one", 0, 300), word("two", 400, 600)]);
+        let spans = transcript_spans(&transcript, "one two", 10_000, 40).unwrap();
+        // Audio times shift by the chunk start; the first row's char range
+        // shifts by the joined-text offset.
+        assert_eq!(spans[0].audio_start_ms, 10_000);
+        assert_eq!(spans[0].audio_end_ms, 10_300);
+        assert_eq!(spans[0].char_start, 40);
+        assert_eq!(spans[0].char_end, 43);
+        assert_eq!(spans[1].audio_start_ms, 10_400);
+        assert_eq!(spans[1].audio_end_ms, 10_600);
+        assert_eq!(spans[1].char_start, 43);
+        assert_eq!(spans[1].char_end, 47);
+    }
+
+    #[test]
+    fn transcript_spans_fall_back_to_segments_without_words() {
+        let transcript = Transcript {
+            text: "one two".to_string(),
+            timestamp_kind: TimestampKind::Segment,
+            segments: vec![
+                Segment {
+                    text: "one".to_string(),
+                    t0_ms: 0,
+                    t1_ms: 1_000,
+                    ..Default::default()
+                },
+                Segment {
+                    text: "two".to_string(),
+                    t0_ms: 1_000,
+                    t1_ms: 2_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let spans = transcript_spans(&transcript, "one two", 0, 0).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].audio_start_ms, 1_000);
+        assert_eq!(spans[1].audio_end_ms, 2_000);
+        assert_eq!(spans[1].char_start, 3);
+        assert_eq!(spans[1].char_end, 7);
+    }
+
+    #[test]
+    fn transcript_spans_none_for_untimed_and_empty_inputs() {
+        // Untimed timestamp kind.
+        let untimed = Transcript {
+            text: "alpha".to_string(),
+            timestamp_kind: TimestampKind::None,
+            words: vec![word("alpha", 0, 100)],
+            ..Default::default()
+        };
+        assert_eq!(transcript_spans(&untimed, "alpha", 0, 0), None);
+        // All-zero times: an untimed family dressed as timed.
+        let zeroed = timed_transcript("alpha beta", vec![word("alpha", 0, 0), word("beta", 0, 0)]);
+        assert_eq!(transcript_spans(&zeroed, "alpha beta", 0, 0), None);
+        // Empty text cannot host any row.
+        let timed = timed_transcript("", vec![word("alpha", 0, 100)]);
+        assert_eq!(transcript_spans(&timed, "", 0, 0), None);
+        // No rows at all.
+        let empty = Transcript {
+            text: "alpha".to_string(),
+            timestamp_kind: TimestampKind::Word,
+            ..Default::default()
+        };
+        assert_eq!(transcript_spans(&empty, "alpha", 0, 0), None);
+    }
+
+    #[test]
+    fn transcript_spans_none_when_a_row_fails_to_tile() {
+        // The timeline disagrees with the text (a rewritten word): the
+        // tiling is exact — never a substring search anywhere.
+        let mismatched = timed_transcript(
+            "alpha beta",
+            vec![word("alpha", 0, 320), word("gamma", 400, 720)],
+        );
+        assert_eq!(transcript_spans(&mismatched, "alpha beta", 0, 0), None);
+        // A row past the text's end cannot tile either.
+        let overflowing =
+            timed_transcript("alpha", vec![word("alpha", 0, 320), word("beta", 400, 720)]);
+        assert_eq!(transcript_spans(&overflowing, "alpha", 0, 0), None);
+    }
+
+    #[test]
+    fn transcript_spans_keep_ends_monotonic_with_positive_width() {
+        // TDT emits zero-duration rows and the synthetic times here are
+        // non-monotonic: audio ends must stay strictly increasing with
+        // positive width regardless.
+        let transcript = timed_transcript(
+            "a b c",
+            vec![word("a", 0, 0), word("b", 100, 100), word("c", 50, 200)],
+        );
+        let spans = transcript_spans(&transcript, "a b c", 0, 0).unwrap();
+        // Zero-duration row → clamped to a 1 ms width.
+        assert_eq!(spans[0].audio_start_ms, 0);
+        assert_eq!(spans[0].audio_end_ms, 1);
+        for pair in spans.windows(2) {
+            assert!(
+                pair[1].audio_start_ms >= pair[0].audio_end_ms,
+                "start {} before previous end {}",
+                pair[1].audio_start_ms,
+                pair[0].audio_end_ms
+            );
+            assert!(pair[1].audio_end_ms > pair[1].audio_start_ms);
+        }
+    }
+
+    #[test]
+    fn transcript_spans_skip_blank_rows() {
+        let transcript = timed_transcript(
+            "alpha beta",
+            vec![
+                word("alpha", 0, 320),
+                word("", 100, 150),
+                word("  ", 350, 360),
+                word("beta", 400, 720),
+            ],
+        );
+        let spans = transcript_spans(&transcript, "alpha beta", 0, 0).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].char_start, 5);
+        assert_eq!(spans[1].char_end, 10);
+        assert_eq!(spans[1].audio_start_ms, 400);
+        assert_eq!(spans[1].audio_end_ms, 720);
+    }
+
+    #[test]
+    fn single_transcript_join_yields_word_spans_and_identical_text() {
+        let transcript = timed_transcript(
+            "alpha beta",
+            vec![word("alpha", 0, 320), word("beta", 400, 720)],
+        );
+        let (text, _language, spans) = join_chunks_with_spans(vec![(transcript, (0, 0))]);
+        // The single transcript passes through byte-identical…
+        assert_eq!(text, "alpha beta");
+        // …and now also yields per-word spans instead of None.
+        let spans = spans.expect("word spans for a timed single transcript");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].audio_end_ms, 320);
+        assert_eq!(spans[1].char_end, 10);
+    }
+
+    #[test]
+    fn voice_insert_pause_press_lands_after_the_gap() {
+        // Regression: a press fired during the long pause before "delta"
+        // used to land at its linear audio fraction (inside "alpha"); the
+        // per-word timeline pins it to the separator before "delta".
+        let transcript = timed_transcript(
+            "alpha beta gamma delta epsilon",
+            vec![
+                word("alpha", 0, 320),
+                word("beta", 400, 720),
+                word("gamma", 800, 1_120),
+                word("delta", 19_000, 19_320),
+                word("epsilon", 19_400, 19_800),
+            ],
+        );
+        let (_text, _, spans) = join_chunks_with_spans(vec![(transcript, (0, 0))]);
+        let timeline = spans.map(|spans| ChunkTimeline { spans }).unwrap();
+        let totals = AnchorTotals {
+            total_chars: 0,
+            total_ms: 0,
+            total_clip_ms: Some(20_000),
+            leading_pad_ms: 0,
+        };
+        let tokens = [InjectedToken {
+            text: "[[T]]".to_string(),
+            chars_anchor: 0,
+            ms_anchor: 0,
+            clip_anchor_ms: Some(1_300),
+        }];
+        let out = splice_tokens_with_timeline(
+            "alpha beta gamma delta epsilon",
+            &tokens,
+            &totals,
+            Some(&timeline),
+        );
+        assert_eq!(out, "alpha beta gamma [[T]] delta epsilon");
     }
 }
 
