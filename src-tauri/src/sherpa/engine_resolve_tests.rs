@@ -1,7 +1,7 @@
 // Unit tests for `resolve_model_file` — pure path logic, no ONNX model
 // needed. Included from engine.rs (repo precedent: `include!`-style test
 // modules). Covers the canonical fast path, the unique-prefix fallback for
-// epoch-named HF files (the Zipformer EN 320 ms model landmine), the
+// epoch-named HF files (a real HF repo landmine), the
 // no-fallback rule for tokens.txt, and the ambiguity guard.
 
 use super::resolve_model_file;
@@ -12,11 +12,8 @@ use std::fs;
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "handy-resolve-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("handy-resolve-test-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         TempDir(dir)
@@ -64,7 +61,8 @@ fn epoch_named_fallback_resolves_unique_prefix_match() {
 
     assert_eq!(
         resolve_model_file(&dir.0, "encoder.onnx").unwrap(),
-        dir.0.join("encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx")
+        dir.0
+            .join("encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx")
     );
     assert_eq!(
         resolve_model_file(&dir.0, "decoder.onnx").unwrap(),

@@ -1,5 +1,7 @@
 # Streaming EN ASR model replacement for sherpa-onnx 2.0.3 (smooth live captions)
 
+> Note (2026-12-08): `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` is no longer offered in the app catalog; tinyasr is the preferred cased streaming model. Treat the entry below as historical research.
+
 **Date:** 2026-12-07
 **Goal:** Replace/supplement "Kroko English (Streaming)" (`csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06`) with a streaming EN transducer whose LIVE decode emits tokens every ~320–640 ms instead of Kroko's 1280 ms, compatible with the sherpa-onnx Rust crate 2.0.3 `OnlineRecognizer` (transducer trio + tokens.txt, feature 16 kHz / 80-dim fbank).
 

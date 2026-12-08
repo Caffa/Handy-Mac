@@ -880,56 +880,6 @@ impl ModelManager {
             },
         );
 
-        // Second streaming entry: the classic LibriSpeech-trained streaming
-        // zipformer (320 ms chunk cadence — decode_chunk_len=32 — vs
-        // Kroko's ~1.28 s). Same `model_type=zipformer2` as Kroko, so the
-        // identical `SherpaEngine` code path loads it; the engine resolves
-        // the long epoch-named files via the prefix fallback
-        // (`resolve_model_file`). macOS-only, same gate as Kroko.
-        #[cfg(target_os = "macos")]
-        available_models.insert(
-            "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26".to_string(),
-            ModelInfo {
-                id: "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26".to_string(),
-                name: "Zipformer English (Fast Streaming)".to_string(),
-                description: "Experimental streaming engine (English) — 320 ms chunks".to_string(),
-                filename: "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx".to_string(),
-                source: ModelSource::HuggingFace {
-                    repo_id: "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26".to_string(),
-                    // Pinned to the repo commit the verified files
-                    // (research doc §2 sizes) came from, so 'main' can't
-                    // move the weights under us (Kroko precedent above).
-                    revision: "672fbf1b30579d6585301139bb363f42a0ad4a24".to_string(),
-                },
-                // int8 encoder ~68 MB + decoder/joiner/tokens ~1.5 MB.
-                size_mb: 68,
-                is_downloaded: false,
-                is_downloading: false,
-                partial_size: 0,
-                // LibriSpeech-only training: WER 3.06/7.79 (test-clean/
-                // other, 320 ms, greedy) but weaker on in-the-wild speech
-                // than Kroko; provisional placement at Kroko's level until
-                // measured on Handy's tagged data (EXPERIMENTS.md flow).
-                accuracy_score: 0.65,
-                // Research doc: RTF ~0.06–0.08 @2 threads on mac (int8,
-                // 320 ms chunks) — comfortably real-time with 4 threads.
-                speed_score: 0.9,
-                supports_translation: false,
-                is_recommended: false,
-                supported_languages: vec!["en".to_string()],
-                supports_language_selection: false,
-                is_custom: false,
-                supports_streaming: true,
-                supports_language_detection: false,
-                dynamic_score: None,
-                bundle_files: vec![
-                    "decoder-epoch-99-avg-1-chunk-16-left-128.onnx".to_string(),
-                    "joiner-epoch-99-avg-1-chunk-16-left-128.onnx".to_string(),
-                    "tokens.txt".to_string(),
-                ],
-            },
-        );
-
         // EXPERIMENT (private fork, user-approved): Telegram tinyasr live
         // engine, loaded by the in-process engine in `src/tinyasr/` (same
         // macOS gate). Pack URL + sha256 verified against upstream HEAD

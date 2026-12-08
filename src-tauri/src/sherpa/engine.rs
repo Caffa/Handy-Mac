@@ -119,8 +119,8 @@ const TOKENS_FILE: &str = "tokens.txt";
 /// first, else a UNIQUE `<stem>*<ext>` prefix match in the directory.
 ///
 /// The fallback exists because HF repos may ship long epoch-named files
-/// (e.g. `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` has
-/// `encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx`, no canonical
+/// (e.g. some HF repos ship
+/// `encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx` with no canonical
 /// `encoder.onnx`), while `ModelManager::get_model_path` hands the engine
 /// the HF-cache DIRECTORY holding whatever files that repo declares. Only
 /// `.onnx` files get the fallback — `tokens.txt` is exact in every

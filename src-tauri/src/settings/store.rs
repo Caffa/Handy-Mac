@@ -423,6 +423,17 @@ pub fn load_or_create_app_settings<R: Runtime>(app: &AppHandle<R>) -> AppSetting
                     }
                 }
 
+                // Retired live-captions model id (removed 2026-12-08): fall
+                // back to the default streaming model instead of wedging on
+                // a catalog entry that no longer exists.
+                if settings.live_captions_model
+                    == "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+                {
+                    debug!("Migrating retired live-captions model id to default");
+                    settings.live_captions_model = default_settings.live_captions_model.clone();
+                    updated = true;
+                }
+
                 // Migrate new settings fields
                 if settings.router_script_path.is_none()
                     && default_settings.router_script_path.is_some()
@@ -572,6 +583,14 @@ pub fn get_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
     if settings.usb_watchdog_enabled && !usb_watchdog_key_present {
         debug!("Migrating usb_watchdog_cycle_on_wake to true for enabled watchdog");
         settings.usb_watchdog_cycle_on_wake = true;
+        needs_save = true;
+    }
+
+    // Retired live-captions model id (removed 2026-12-08): migrate to the
+    // default streaming model.
+    if settings.live_captions_model == "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26" {
+        debug!("Migrating retired live-captions model id to default");
+        settings.live_captions_model = default_settings.live_captions_model.clone();
         needs_save = true;
     }
 

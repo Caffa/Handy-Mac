@@ -211,6 +211,6 @@ fn tinyasr_model_ids_match_the_registry_family() {
     assert!(!crate::tinyasr::is_tinyasr_model_id("dkaraush/tinyasr"));
     assert!(!crate::tinyasr::is_tinyasr_model_id("dkaraush/other"));
     assert!(!crate::tinyasr::is_tinyasr_model_id(
-        "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+        "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
     ));
 }

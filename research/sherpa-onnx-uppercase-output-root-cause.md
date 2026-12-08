@@ -1,5 +1,7 @@
 # Root cause of ALL-CAPS output from `sherpa-onnx-streaming-zipformer-en-2023-06-26` + streaming alternatives
 
+> Note (2026-12-08): `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` is no longer offered in the app catalog (removed 2026-12-08); tinyasr is the preferred cased streaming model. Treat availability references below as historical.
+
 **Date:** 2026-12-07
 **Question:** Why does the bundled sherpa-onnx streaming Zipformer2 English model emit ALL-CAPS text, is there a built-in recasing fix, and which streaming EN models output normal mixed case?
 **Method:** empirical — built a Python venv with `sherpa-onnx==2.0.3` (the exact version the app pins), downloaded the real int8 ONNX files from HuggingFace, and decoded real audio. Plus inspection of `tokens.txt`, model cards, the sherpa-onnx C++ source at HEAD, and k2-fsa issue/PR threads.
