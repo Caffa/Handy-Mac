@@ -1200,4 +1200,91 @@ mod tests {
         );
         assert_eq!(out, "one two TOKEN three");
     }
+
+    // --- Per-word timelines (transcript_spans output, hand-tiled) ---
+
+    #[test]
+    fn word_timeline_places_pause_press_after_the_gap() {
+        // ⑧ The dictation pause scenario with real per-word spans tiling the
+        // text: five words with a 17 s audio gap between gamma and delta. A
+        // press at 1.3 s sits inside the gap — the containing span is
+        // delta's, whose char_start is the separator before it — so the
+        // token lands after gamma, where the old linear fraction put it
+        // inside alpha.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                span(0, 320, 0, 5),
+                span(400, 720, 5, 10),
+                span(800, 1_120, 10, 16),
+                span(19_000, 19_320, 16, 22),
+                span(19_400, 19_800, 22, 30),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "alpha beta gamma delta epsilon",
+            &[InjectedToken {
+                text: "[[T]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(1_300),
+            }],
+            &clip_totals(20_000, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "alpha beta gamma [[T]] delta epsilon");
+    }
+
+    #[test]
+    fn word_timeline_press_before_short_word_lands_before_it() {
+        // ⑨ Tiling trap: a press in the pause before the 2-letter word
+        // resolves to that span's char_start — the separator space — and
+        // the token lands BEFORE "to". A whole-chunk span would instead
+        // resolve mid-word ("to" spans chars 4..7) and the forward snap
+        // would jump past the word.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                span(0, 300, 0, 3),
+                span(600, 800, 3, 6),
+                span(1_200, 1_500, 6, 12),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "one to three",
+            &[InjectedToken {
+                text: "[[T]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(550),
+            }],
+            &clip_totals(1_500, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one [[T]] to three");
+    }
+
+    #[test]
+    fn word_timeline_press_past_last_word_appends_at_end() {
+        // ⑩ A press after the last word's audio_end_ms resolves to the last
+        // span (nearest-past clamps) and its fraction saturates to 1.0 —
+        // the token appends at the end of the base.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                span(0, 300, 0, 3),
+                span(600, 800, 3, 6),
+                span(1_200, 1_500, 6, 12),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "one to three",
+            &[InjectedToken {
+                text: "[[T]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(5_000),
+            }],
+            &clip_totals(1_500, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one to three [[T]]");
+    }
 }
