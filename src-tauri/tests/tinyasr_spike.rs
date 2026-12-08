@@ -189,6 +189,7 @@ fn tinyasr_streaming_spike() {
     let final_snapshot = tracker.on_events(final_events.into_iter());
     let final_text = tracker.committed_text().to_string();
 
+    println!("spike: final text: {:?}", final_text);
     println!(
         "spike: final text ({} chars): {}",
         final_text.chars().count(),
