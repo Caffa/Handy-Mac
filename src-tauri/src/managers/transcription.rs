@@ -30,9 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::{
-    Backend, RunOptions, Segment, StreamOptions, Task, TimestampKind, Transcript, Word,
-};
+use transcribe_cpp::{Backend, RunOptions, StreamOptions, Task, TimestampKind, Transcript};
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -4352,6 +4350,8 @@ pub fn get_available_accelerators_on(engine: &EngineSupervisor) -> AvailableAcce
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Transcript/Segment/Word are only constructed on the timeline tests.
+    use transcribe_cpp::{Segment, Word};
 
     #[test]
     fn ring_push_preserves_order_and_respects_cap() {

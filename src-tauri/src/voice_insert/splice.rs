@@ -30,7 +30,7 @@
 //! strip still applies when the gate is satisfied by the token's own
 //! lowercase text.
 
-use log::{debug, warn};
+use log::debug;
 
 /// A single externally injected token with both anchor coordinate systems.
 ///
@@ -440,12 +440,13 @@ fn token_fraction(
     }
     // Legacy tail: the audio-clip path was unusable — no timeline (untimed
     // final model), no clip anchor (bypass insert), or no stamped clip
-    // length — so placement rides the display-meter fractions. Warn once
-    // per token per final splice; placement is then only as exact as the
-    // live text the meter measured.
-    warn!(
-        "voice-insert: legacy anchor fallback for {:?} (clip_anchor_ms={:?}, total_clip_ms={:?}, timeline={})",
-        token.text,
+    // length — so placement rides the display-meter fractions. Log once per
+    // token per final splice; placement is then only as exact as the live
+    // text the meter measured. The untimed-model case is by design, so this
+    // stays at debug level.
+    debug!(
+        "voice-insert: legacy anchor fallback for token of {} chars (clip_anchor_ms={:?}, total_clip_ms={:?}, timeline={})",
+        token.text.chars().count(),
         token.clip_anchor_ms,
         totals.total_clip_ms,
         timeline.is_some()
