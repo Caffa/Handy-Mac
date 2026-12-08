@@ -17,6 +17,8 @@ use parking_lot::RwLock;
 use serde_json::json;
 
 use super::registry::{RegistryError, VoiceInsertRegistry};
+use crate::managers::transcription::StreamTextEvent;
+use tauri_specta::Event;
 
 /// Reject /insert bodies larger than this (server-side guard; the API
 /// contract is "short tokens", not file upload).
@@ -311,12 +313,14 @@ fn handle_connection(stream: &mut TcpStream, deps: &dyn InsertDeps, token: &Arc<
 }
 
 /// App-side adapter: coordinator state for the recording gate, managed
-/// registry for token recording.
-struct AppInsertDeps {
-    app: tauri::AppHandle,
+/// registry for token recording, plus the immediate live-caption refresh
+/// emission after each accepted insert. Generic over the runtime so tests
+/// can drive it against a mock app.
+struct AppInsertDeps<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
 }
 
-impl InsertDeps for AppInsertDeps {
+impl<R: tauri::Runtime> InsertDeps for AppInsertDeps<R> {
     fn is_recording(&self) -> bool {
         use crate::transcription_coordinator::{AppState, TranscriptionCoordinator};
         // Gate on Recording only: Confirming/UsbCycling/Processing all
@@ -329,7 +333,23 @@ impl InsertDeps for AppInsertDeps {
 
     fn record_token(&self, text: &str) -> Result<(), RegistryError> {
         match tauri::Manager::try_state::<Arc<VoiceInsertRegistry>>(&self.app) {
-            Some(registry) => registry.record_token(text),
+            Some(registry) => {
+                let refresh = registry.record_token_with_refresh(text)?;
+                // Immediate caption refresh: re-emit the live text with the
+                // token already spliced in, so the overlay shows the insert
+                // without waiting for the next engine emission. No cached
+                // base → no event (the next engine emission picks the token
+                // up through its own splice).
+                if let Some((committed, tentative)) = refresh {
+                    let _ = StreamTextEvent {
+                        committed,
+                        tentative,
+                        words: None,
+                    }
+                    .emit(&self.app);
+                }
+                Ok(())
+            }
             None => Err(RegistryError::NotRecording),
         }
     }
@@ -440,6 +460,77 @@ mod tests {
     }
 
     const TOKEN: &str = "abc123";
+
+    // ── AppInsertDeps insert-refresh emission (mock runtime) ──────────
+
+    /// A mock app with a managed registry; `AppInsertDeps::record_token`
+    /// does not consult the coordinator gate, so no coordinator state is
+    /// needed here (the gate is exercised by the handle_request tests).
+    fn mock_app_with_registry() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        Arc<VoiceInsertRegistry>,
+        Arc<RwLock<Vec<String>>>,
+    ) {
+        use tauri::{Listener, Manager};
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        // tauri-specta's emit path needs the event registered in the
+        // mounted EventRegistry (lib.rs does the same for the real app).
+        tauri_specta::Builder::<tauri::test::MockRuntime>::new()
+            .events(tauri_specta::collect_events![
+                crate::managers::transcription::StreamTextEvent
+            ])
+            .mount_events(&app);
+        let registry = Arc::new(VoiceInsertRegistry::new());
+        app.manage(Arc::clone(&registry));
+        let payloads = Arc::new(RwLock::new(Vec::new()));
+        let sink = Arc::clone(&payloads);
+        app.listen("stream-text-event", move |event| {
+            sink.write().push(event.payload().to_string());
+        });
+        (app, registry, payloads)
+    }
+
+    #[test]
+    fn app_insert_deps_emits_refresh_when_base_is_cached() {
+        let (app, registry, payloads) = mock_app_with_registry();
+        registry.begin("s1".to_string(), None);
+        registry.note_display_base("hello world", " tail");
+        registry.note_display_chars(6);
+
+        let deps = AppInsertDeps {
+            app: app.handle().clone(),
+        };
+        deps.record_token("[[T]]").unwrap();
+
+        let payloads = payloads.read();
+        assert_eq!(payloads.len(), 1, "exactly one refresh emission");
+        assert!(
+            payloads[0].contains(r#""committed":"hello [[T]] world""#),
+            "refresh payload carries the spliced committed prefix: {}",
+            payloads[0]
+        );
+        assert!(
+            payloads[0].contains(r#""tentative":" tail""#),
+            "refresh payload passes the tentative tail through: {}",
+            payloads[0]
+        );
+    }
+
+    #[test]
+    fn app_insert_deps_emits_nothing_without_cached_base() {
+        let (app, registry, payloads) = mock_app_with_registry();
+        registry.begin("s1".to_string(), None);
+        registry.note_display_chars(6);
+
+        let deps = AppInsertDeps {
+            app: app.handle().clone(),
+        };
+        deps.record_token("[[T]]").unwrap();
+
+        assert!(payloads.read().is_empty(), "no cached base → no emission");
+    }
 
     // ── handle_request unit tests ─────────────────────────────────────
 
