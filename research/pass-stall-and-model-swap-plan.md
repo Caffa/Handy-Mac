@@ -78,6 +78,8 @@ The pass-primary design (retire rule) makes display growth depend on pass merges
 
 ## 3. Workstream 2 — add "Zipformer English (Fast Streaming)" (320 ms chunks)
 
+> Note (2026-12-08): §3 shipped then removed (retired 2026-12-08); `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` is no longer offered in the app catalog (ALL-CAPS output, LibriSpeech corpus), tinyasr adopted instead. Treat as historical.
+
 ### 3.1 Verified facts (research/sherpa-onnx-streaming-en-small-chunk-models.md)
 - Model: `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` (HF), Apache-2.0.
 - Files: `encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx` (~68 MB), `decoder-epoch-99-avg-1-chunk-16-left-128.onnx`, `joiner-epoch-99-avg-1-chunk-16-left-128.onnx`, `tokens.txt`.

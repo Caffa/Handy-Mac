@@ -20,6 +20,9 @@ use super::types::*;
 /// disk flush. This eliminates the read-modify-write race where a quick second
 /// settings change could read stale data from the store before the first
 /// debounced write flushed.
+pub const RETIRED_LIVE_CAPTIONS_MODEL: &str =
+    "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26";
+
 pub struct SettingsCache {
     settings: RwLock<AppSettings>,
 }
@@ -426,9 +429,7 @@ pub fn load_or_create_app_settings<R: Runtime>(app: &AppHandle<R>) -> AppSetting
                 // Retired live-captions model id (removed 2026-12-08): fall
                 // back to the default streaming model instead of wedging on
                 // a catalog entry that no longer exists.
-                if settings.live_captions_model
-                    == "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
-                {
+                if settings.live_captions_model == RETIRED_LIVE_CAPTIONS_MODEL {
                     debug!("Migrating retired live-captions model id to default");
                     settings.live_captions_model = default_settings.live_captions_model.clone();
                     updated = true;
@@ -490,6 +491,13 @@ pub fn load_or_create_app_settings<R: Runtime>(app: &AppHandle<R>) -> AppSetting
                 // that salvage_settings deliberately emptied never get filled
                 // from the legacy `current_binding` value at real startup.
                 migrate_bindings(&mut salvaged);
+                // Retired live-captions model id (removed 2026-12-08): migrate
+                // to the default streaming model, matching the Ok path.
+                let default_settings = get_default_settings();
+                if salvaged.live_captions_model == RETIRED_LIVE_CAPTIONS_MODEL {
+                    debug!("Migrating retired live-captions model id to default");
+                    salvaged.live_captions_model = default_settings.live_captions_model.clone();
+                }
                 if let Some(value) = settings_to_value(&salvaged) {
                     store.set("settings", value);
                     match store.save() {
@@ -546,6 +554,13 @@ pub fn get_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
                 // present in the partial store value must be written back to the
                 // per-implementation fields before saving.
                 migrate_bindings(&mut salvaged);
+                // Retired live-captions model id (removed 2026-12-08): migrate
+                // to the default streaming model, matching the Ok path.
+                let default_settings = get_default_settings();
+                if salvaged.live_captions_model == RETIRED_LIVE_CAPTIONS_MODEL {
+                    debug!("Migrating retired live-captions model id to default");
+                    salvaged.live_captions_model = default_settings.live_captions_model.clone();
+                }
                 if let Some(value) = settings_to_value(&salvaged) {
                     store.set("settings", value);
                     match store.save() {
@@ -588,7 +603,7 @@ pub fn get_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
 
     // Retired live-captions model id (removed 2026-12-08): migrate to the
     // default streaming model.
-    if settings.live_captions_model == "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26" {
+    if settings.live_captions_model == RETIRED_LIVE_CAPTIONS_MODEL {
         debug!("Migrating retired live-captions model id to default");
         settings.live_captions_model = default_settings.live_captions_model.clone();
         needs_save = true;
@@ -1435,5 +1450,67 @@ mod tests {
         let reloaded: AppSettings =
             serde_json::from_value(reloaded_value).expect("reloaded settings deserialize cleanly");
         assert!(!reloaded.usb_watchdog_cycle_on_wake);
+    }
+
+    #[test]
+    fn load_or_create_app_settings_migrates_retired_live_captions_to_default() {
+        // End-to-end load/save path for the Ok (fully-deserializable) branch:
+        // a stored settings file that still references the retired zipformer
+        // streaming id is migrated to the default streaming model id and the
+        // migrated value is persisted to disk.
+        let default_id = get_default_settings().live_captions_model.clone();
+
+        // Retired id -> default
+        {
+            let app = tauri::test::mock_builder()
+                .plugin(tauri_plugin_store::Builder::new().build())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap()
+                .handle()
+                .clone();
+
+            let mut settings = get_default_settings();
+            settings.live_captions_model = RETIRED_LIVE_CAPTIONS_MODEL.to_string();
+            let store = open_settings_store(&app).expect("store opens in mock app");
+            store.set("settings", serde_json::to_value(&settings).unwrap());
+            store.save().expect("store saves");
+
+            let loaded = load_or_create_app_settings(&app);
+            assert_eq!(loaded.live_captions_model, default_id);
+
+            let reloaded_value = store
+                .get("settings")
+                .expect("settings still in store after load");
+            let reloaded: AppSettings = serde_json::from_value(reloaded_value)
+                .expect("reloaded settings deserialize cleanly");
+            assert_eq!(reloaded.live_captions_model, default_id);
+        }
+
+        // Valid other id -> untouched
+        {
+            let other = "some-other/streaming-model".to_string();
+            let app = tauri::test::mock_builder()
+                .plugin(tauri_plugin_store::Builder::new().build())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap()
+                .handle()
+                .clone();
+
+            let mut settings = get_default_settings();
+            settings.live_captions_model = other.clone();
+            let store = open_settings_store(&app).expect("store opens in mock app");
+            store.set("settings", serde_json::to_value(&settings).unwrap());
+            store.save().expect("store saves");
+
+            let loaded = load_or_create_app_settings(&app);
+            assert_eq!(loaded.live_captions_model, other);
+
+            let reloaded_value = store
+                .get("settings")
+                .expect("settings still in store after load");
+            let reloaded: AppSettings = serde_json::from_value(reloaded_value)
+                .expect("reloaded settings deserialize cleanly");
+            assert_eq!(reloaded.live_captions_model, other);
+        }
     }
 }

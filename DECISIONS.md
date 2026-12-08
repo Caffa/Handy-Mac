@@ -145,6 +145,7 @@ Despite the reach-bounded install, mid-speech captions still advanced only at ha
 ### Decision
 
 - **The live stream owns the open segment** (commit 902e811c): `ingest()` folds tokens at the model's chunk cadence; `tokens_consumed` is never retired by a pass. Display cadence = model chunk cadence (~1.28 s Kroko, ~320 ms on the new Zipformer EN 320 ms model). The Kroko-cadence trade is accepted: between commits, Kroko's display steps at ~1.28 s instead of the pass-smoothed ~300 ms — the 320 ms model is the cadence fix, not a Kroko retune.
+retired 2026-12-08 — ALL-CAPS output (LibriSpeech corpus); tinyasr adopted instead
 - **A pass is a committed-territory reviser only**: `revise_window` aligns candidates against the committed window words alone; open-classified candidates (start ≥ `segment_offset_ms`) are dropped, never installed or deferred. Hysteresis (2-pass streak), live-edge guard (1.5 s), silent deletion, and the straddler retry are unchanged for committed rewrites. Deferred passes touch nothing.
 - **`ReviseOutcome::TentativeReplaced` is deleted** (no frontend consumers): a pass that does not revise committed words is `NoChange`.
 - **The cross-clock boundary stays approximate by design** (fed−640 clamp, plan §4.3): a boundary word's worst case is keeping its live reading until a post-harvest revision — suppression is structurally impossible. Do not retune the clocks in this design.
@@ -154,6 +155,7 @@ Despite the reach-bounded install, mid-speech captions still advanced only at ha
 
 - A real post-fix session still shows identical-snapshot runs or stalled growth: the next suspect is live-stream rescore instability (the live cumulative hypothesis rewriting already-folded words — the original retire rationale); add a [LIVE-DIAG] log of `ingest()` fold counts before touching the design.
 - The ~1.28 s Kroko between-commit cadence is judged unacceptable in practice: revisit a pass-driven smoothing mode for Kroko specifically (open question in the plan), or steer users to the 320 ms model.
+retired 2026-12-08 — ALL-CAPS output (LibriSpeech corpus); tinyasr adopted instead
 - Committed-revision streaks of `CommittedRevised` pile up in real logs (boundary misclassification batches): re-derive the 640 ms `CHUNK_LATENCY_MS` approximation against the misbehaving model.
 
 ## 2026-12-07: Reach-bounded open-word install for re-decode passes

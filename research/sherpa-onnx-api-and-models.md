@@ -342,6 +342,8 @@ recognizer init 1.18 s, JSON output included per-token timestamps (0.84…3.60) 
 
 ## 4. Fallback clean-license model — `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26`
 
+> Note (2026-12-08): `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26` is no longer offered in the app catalog (removed 2026-12-08); tinyasr is the preferred cased streaming model. Treat availability references below as historical.
+
 Apache-2.0 (HF tag + README). From icefall `2023-05-17` (k2-fsa/icefall#1058). Two chunk variants
 shipped; naming is `chunk-C-left-L` in 40 ms encoder frames (10 ms × subsample 4), i.e. C=16 → 0.64 s
 chunk, L=64/128 → 2.56/5.12 s left context. Files verified in HF tree:
