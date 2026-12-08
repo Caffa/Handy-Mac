@@ -3339,14 +3339,26 @@ fn join_chunks_with_spans(
     // The ranges follow the input order; an empty-text transcript keeps its
     // (zero-width) range, so no skip shifts the pairings.
     debug_assert_eq!(char_ranges.len(), transcripts.len());
+    // Word-level spans refine each timed chunk inside its joined-text range;
+    // an untimed (or non-tiling) chunk keeps its whole-chunk span.
     let spans = transcripts
         .iter()
         .zip(char_ranges)
-        .map(|((_, (start, end)), chars)| AudioChunkSpan {
-            audio_start_ms: chunk_samples_to_ms(*start),
-            audio_end_ms: chunk_samples_to_ms(*end),
-            char_start: chars.start,
-            char_end: chars.end,
+        .flat_map(|((transcript, (start, end)), chars)| {
+            transcript_spans(
+                transcript,
+                transcript.text.trim(),
+                chunk_samples_to_ms(*start),
+                chars.start,
+            )
+            .unwrap_or_else(|| {
+                vec![AudioChunkSpan {
+                    audio_start_ms: chunk_samples_to_ms(*start),
+                    audio_end_ms: chunk_samples_to_ms(*end),
+                    char_start: chars.start,
+                    char_end: chars.end,
+                }]
+            })
         })
         .collect();
     (joined, language, Some(spans))
@@ -5840,6 +5852,62 @@ mod tests {
             Some(&timeline),
         );
         assert_eq!(out, "alpha beta gamma [[T]] delta epsilon");
+    }
+
+    #[test]
+    fn multi_chunk_join_refines_timed_chunks_to_word_spans() {
+        // Both chunks carry word timestamps: each chunk's spans keep their
+        // intra-chunk audio times (offset by the chunk's clip start) and
+        // nest inside the chunk's joined-text char range.
+        let chunk_a = timed_transcript(
+            "alpha beta",
+            vec![word("alpha", 0, 320), word("beta", 400, 720)],
+        );
+        let chunk_b = timed_transcript("gamma", vec![word("gamma", 0, 500)]);
+        let (text, _, spans) = join_chunks_with_spans(vec![
+            (chunk_a, (0, 160_000)),       // 0..10 s on the padded clip
+            (chunk_b, (160_000, 320_000)), // 10..20 s
+        ]);
+        assert_eq!(text, "alpha beta gamma");
+        let spans = spans.expect("word spans refine both timed chunks");
+        assert_eq!(spans.len(), 3);
+        // Chunk A: intra-chunk word times (chunk starts at clip ms 0).
+        assert_eq!(spans[0].audio_start_ms, 0);
+        assert_eq!(spans[0].audio_end_ms, 320);
+        assert_eq!(spans[0].char_start, 0);
+        assert_eq!(spans[1].char_end, 10);
+        // Chunk B: word times are chunk-relative → offset by 10 s.
+        let gamma = &spans[2];
+        assert_eq!(gamma.audio_start_ms, 10_000);
+        assert_eq!(gamma.audio_end_ms, 10_500);
+        assert_eq!(gamma.char_start, 11);
+        assert_eq!(gamma.char_end, 16);
+        // Every word span nests inside its chunk's whole range.
+        assert!(spans[2].char_end <= text.chars().count());
+    }
+
+    #[test]
+    fn multi_chunk_join_keeps_whole_chunk_span_for_untimed_chunk() {
+        // The timed chunk refines to word spans; the untimed chunk (kind
+        // None) falls back to its whole-chunk span unchanged.
+        let chunk_a = timed_transcript("alpha", vec![word("alpha", 0, 320)]);
+        let chunk_b = Transcript {
+            text: "gamma".to_string(),
+            timestamp_kind: TimestampKind::None,
+            ..Default::default()
+        };
+        let (text, _, spans) =
+            join_chunks_with_spans(vec![(chunk_a, (0, 160_000)), (chunk_b, (160_000, 320_000))]);
+        assert_eq!(text, "alpha gamma");
+        let spans = spans.expect("timed chunk yields word spans");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].audio_start_ms, 0);
+        assert_eq!(spans[0].audio_end_ms, 320);
+        let gamma = &spans[1];
+        assert_eq!(gamma.audio_start_ms, 10_000);
+        assert_eq!(gamma.audio_end_ms, 20_000);
+        assert_eq!(gamma.char_start, 6);
+        assert_eq!(gamma.char_end, text.chars().count());
     }
 }
 
