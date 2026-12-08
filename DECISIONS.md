@@ -1,5 +1,29 @@
 # Architecture Decisions
 
+## 2026-12-08: Voice-insert final placement uses final-model word timestamps (intra-chunk timelines)
+
+### Status
+
+**Accepted** — commits db364907 (single-transcript timelines), 00cff7c0 (multi-chunk refinement), e2489a41 (legacy warn), e6ac6d9e + 390d8b1a (immediate caption refresh on insert).
+
+### Context
+
+Insert presses arrive in audio time, but before this change a single-transcript (non-chunked) run had no timeline at all: `join_chunks_with_spans` returned `chunk_timeline: None`, so the splice placed the token at the press's *linear audio fraction* of the final text's char length. With long pauses in the dictation (thinking time mid-recording), a press fired during a pause mapped to a far-too-early char — a press at 1.3 s of a 20 s clip landed inside the first word even though four words had already been spoken. The live captions, meanwhile, already showed the token at the right spot (display-time anchors are exact); the final paste disagreed with what the user saw. Separately, inserting a token produced no caption update until the next engine emission, so on a quiet pause the overlay could sit without ever showing the insert.
+
+### Decision
+
+- **`transcript_spans` builds per-word/per-segment spans for ALL runs** (`managers/transcription.rs`): the final model's own word timestamps (Parakeet TDT emits real word times; Whisper fills SEGMENT rows) tile the transcript text exactly — a row's char range starts at the previous row's end, so separator whitespace rides with the following row and a press landing before a word resolves to the separator, never past it. Audio ends stay monotonic with positive width (TDT zero-duration rows exist). Any untimed family, blank-row shape, or text/timestamp mismatch degrades to the old whole-span fraction (`None`), with one `debug!` naming the timestamp kind and kept-row count.
+- **Multi-chunk runs refine per chunk**: each chunk's word spans keep their intra-chunk audio times (offset by the chunk's clip start) and nest inside the chunk's joined-text char range; untimed chunks keep their whole-chunk span.
+- **Legacy warn when no timeline and no clip anchor**: `token_fraction` warns once per token per final splice (naming `clip_anchor_ms`, `total_clip_ms`, timeline presence) when placement rides the display-meter fractions. Priority chain order unchanged.
+- **Registry caches the raw display base; the server re-emits on insert**: the emit paths (`emit_stream_text`, the batch-fallback closure) hand `note_display_base` their raw pre-splice committed/tentative pair; `record_token_with_refresh` pushes the token and re-splices the cached base under one lock, and `AppInsertDeps::record_token` emits `StreamTextEvent` with the refreshed text immediately (nothing without a cached base). The base is never spliced text — splicing is re-derivable from raw, not the reverse, so tokens cannot double-insert.
+- **Accepted approximation:** fraction transfer across LLM rewrites is unchanged — spans are built on the pre-rewrite text and `token_fraction` still normalizes against the last span's `char_end`.
+
+### Reconsider when
+
+- **Live-as-final mode returns** (live captions becoming the pasted text): it is still linear — its emission path has no model timestamps to tile, so it keeps the display-meter anchors.
+- **Untimed final models** (Moonshine, SenseVoice, Canary, Voxtral, Qwen3 — all-zero rows): they degrade to the old whole-clip fraction by design; if any gains timestamps, its spans come for free.
+- **QA findings** on separator tiling or multi-chunk char offsets (e.g. phantom-slot ±1 shifts at chunk boundaries interacting with per-word spans) — revisit the charging rule in `tile_timed_rows`.
+
 ## 2026-12-08: Post-process seam returns Option<String> — fallback at the overwrite site, not an outcome enum
 
 ### Status
@@ -386,7 +410,7 @@ Token splice positions were anchored on display-character fractions (`chars_anch
 - **Press anchors moved from display-char fraction to audio time.** While armed, the press position is read from `CaptureControl.processed` (samples processed so far). Resolution falls back in a chain: audio clip fraction → display-chars → wall-clock ms → 1.0 (append at end).
 - **`CaptureControl` gained `final_clip_ms` and `leading_pad_ms`**, stamped by `stop_recording` (the finished clip's true length and any leading pad the chunk decoder applied) and reset in `arm()`.
 - **`TranscriptionOutput` carries `chunk_timeline` (`#[serde(skip)]`)** — per-chunk audio-ms ranges plus char spans built on the pre-LLM-rewrite text. Fraction transfer across rewrites is an accepted approximation, including phantom-slot ±1 shifts and empty-chunk slot charging in `join_transcripts_with_spans`.
-- **Timelines are built only for >40s chunked runs.** Single-chunk and padded short clips use the whole-run audio-fraction fallback instead.
+- **Timelines are built only for >40s chunked runs.** Single-chunk and padded short clips use the whole-run audio-fraction fallback instead. (Superseded 2026-12-08 — per-word timelines now cover ALL runs; see the 2026-12-08 ADR.)
 - **Router splices only in plain-paste mode.**
 - **Accepted layer inversion:** `managers/transcription` depends on the pure types in `voice_insert::splice` (timeline construction lives with the transcription pipeline; splice math stays pure and unit-testable).
 

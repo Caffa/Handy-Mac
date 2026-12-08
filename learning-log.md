@@ -1,5 +1,20 @@
 # Handy-Fork Learning Log
 
+## voice-insert final paste too early + silent captions after insert: word timelines and insert-path re-emit (2026-12-08)
+
+### Problem
+
+- Two bugs in voice insert: (1) a token inserted during a pause landed at the wrong spot in the FINAL paste — a press 1.3 s into a 20 s dictation with a long mid-recording pause spliced into the first word, even though the live captions showed it in the right place; (2) after inserting a token the live captions never refreshed — on a quiet pause the overlay just sat there without showing the insert.
+
+### Root cause
+
+- (1) Single-transcript runs returned `chunk_timeline: None`, so the splice fell back to the press's linear audio fraction × the final text length; pauses inflate the audio timeline relative to speech, so the fraction pointed far too early. Live captions were exact because they splice at display-time char anchors. Multi-chunk runs had only whole-chunk spans — a press anywhere in a >40 s chunk landed at a chunk-wide linear fraction.
+- (2) Nothing on the insert path emitted anything: `record_token` only pushed into the registry, and the next `StreamTextEvent` could be seconds away (or never, on silence).
+
+### Fix
+
+- `transcript_spans` (`managers/transcription.rs`) tiles the final model's own word/segment timestamps onto the final text (commits db364907, 00cff7c0): per-word spans for ALL runs, refined per chunk under `long_form_chunking`, separators charged to the following row so presses before a word resolve to the separator; untimed families degrade to the old fraction with a debug log. `token_fraction` warns when a token falls back to legacy display anchors (e2489a41). For (2): the emit paths cache the raw pre-splice display pair on the registry, and the server adapter re-emits `StreamTextEvent` immediately after an accepted insert from `record_token_with_refresh`'s one-lock snapshot (e6ac6d9e, 390d8b1a).
+
 ## usb_watchdog false-triggers from blank post-process output: ordering at the overwrite site (2026-12-08)
 
 ### Problem
