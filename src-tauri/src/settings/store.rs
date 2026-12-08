@@ -14,15 +14,17 @@ use tokio::task::JoinHandle;
 use super::defaults::get_default_settings;
 use super::types::*;
 
+/// Retired live-captions model id (removed 2026-12-08): no longer offered in
+/// the app catalog; migrated on load to the default streaming model.
+pub const RETIRED_LIVE_CAPTIONS_MODEL: &str =
+    "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26";
+
 /// In-memory cache of the current settings. This is the single source of truth
 /// for all reads — `get_settings_safe` reads from here, not from the store.
 /// `write_settings_safe` updates this cache immediately and schedules a debounced
 /// disk flush. This eliminates the read-modify-write race where a quick second
 /// settings change could read stale data from the store before the first
 /// debounced write flushed.
-pub const RETIRED_LIVE_CAPTIONS_MODEL: &str =
-    "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26";
-
 pub struct SettingsCache {
     settings: RwLock<AppSettings>,
 }
@@ -554,13 +556,6 @@ pub fn get_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
                 // present in the partial store value must be written back to the
                 // per-implementation fields before saving.
                 migrate_bindings(&mut salvaged);
-                // Retired live-captions model id (removed 2026-12-08): migrate
-                // to the default streaming model, matching the Ok path.
-                let default_settings = get_default_settings();
-                if salvaged.live_captions_model == RETIRED_LIVE_CAPTIONS_MODEL {
-                    debug!("Migrating retired live-captions model id to default");
-                    salvaged.live_captions_model = default_settings.live_captions_model.clone();
-                }
                 if let Some(value) = settings_to_value(&salvaged) {
                     store.set("settings", value);
                     match store.save() {
@@ -1512,5 +1507,47 @@ mod tests {
                 .expect("reloaded settings deserialize cleanly");
             assert_eq!(reloaded.live_captions_model, other);
         }
+    }
+
+    #[test]
+    fn load_or_create_app_settings_salvage_migrates_retired_live_captions_to_default() {
+        // Exercise the Err (salvage) branch of `load_or_create_app_settings`:
+        // corrupt one known field so the full settings value fails to
+        // deserialize, while keeping `live_captions_model` valid and set to
+        // the retired id. Salvage must drop the broken field, retain the
+        // retired id long enough to migrate it, and persist the default id.
+        let default_id = get_default_settings().live_captions_model.clone();
+
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::new().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone();
+
+        let mut value = serde_json::to_value(get_default_settings()).unwrap();
+        let map = value.as_object_mut().unwrap();
+        map.insert(
+            "live_captions_model".into(),
+            serde_json::json!(RETIRED_LIVE_CAPTIONS_MODEL),
+        );
+        // Force the full `AppSettings` deserialization to fail so the salvage
+        // path runs. `audio_feedback` is a plain bool; a string value for it
+        // breaks top-level parse but salvage drops just this field.
+        map.insert("audio_feedback".into(), serde_json::json!("not-a-bool"));
+
+        let store = open_settings_store(&app).expect("store opens in mock app");
+        store.set("settings", value);
+        store.save().expect("store saves");
+
+        let loaded = load_or_create_app_settings(&app);
+        assert_eq!(loaded.live_captions_model, default_id);
+
+        let reloaded_value = store
+            .get("settings")
+            .expect("settings still in store after load");
+        let reloaded: AppSettings =
+            serde_json::from_value(reloaded_value).expect("reloaded settings deserialize cleanly");
+        assert_eq!(reloaded.live_captions_model, default_id);
     }
 }
