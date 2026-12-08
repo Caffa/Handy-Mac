@@ -25,6 +25,14 @@ type BackendStateKind =
  * request for the grown window to cover the box (useCaptionPanelGrow). */
 export const CAPTION_BOX_BOTTOM_OFFSET_PX = 292;
 
+/** Top-anchored caption box reserve in unscaled CSS px.
+ *
+ * In the top-anchored (default) overlay layout the live caption box hangs
+ * `80·s` below the window's top edge — mirroring the CSS declaration
+ * `.live-captions-box { top: calc(80px * var(--overlay-scale)); }`. The grow
+ * hook adds this (scaled) to its height request, and `computeCaptionWordCap`
+ * uses it as the viewport reservation. */
+export const CAPTION_BOX_TOP_OFFSET_PX = 80;
 /** True when the overlay window anchors to the screen's bottom edge and the
  * live-captions canvas must render flipped (pill at the window bottom,
  * captions above it). OverlayPosition "none" behaves like "bottom". */

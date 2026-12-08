@@ -30,7 +30,8 @@
  */
 import { commands } from "@/bindings";
 import { useEffect, useRef } from "react";
-import { computeCaptionWordCap } from "../lib/captionSegments";
+import { computeCaptionGrowRequest, computeCaptionWordCap } from "../lib/captionSegments";
+import { CAPTION_BOX_TOP_OFFSET_PX } from "../lib/overlayView";
 
 interface UseCaptionPanelGrowOptions {
   /** The live caption box root div (LiveCaptionsBox forwards its ref). */
@@ -39,14 +40,10 @@ interface UseCaptionPanelGrowOptions {
   active: boolean;
   /** Overlay scale setting (scales the line step and padding slack). */
   overlayScale: number;
-  /** Window-bottom space (unscaled px) the box must clear in the
-   *  bottom-anchored layout — CAPTION_BOX_BOTTOM_OFFSET_PX (292) when the
-   *  pill is flipped (OverlayPosition Bottom|None). The growth request adds
-   *  reserve·s so the grown window actually covers the box, and the word
-   *  cap uses it as the viewport reservation. 0/undefined (top-anchored)
-   *  keeps the legacy request shape: the base 280·s window already includes
-   *  the box's 80·s top offset there. */
-  bottomReservePx?: number;
+  /** The box's window-edge reserve in unscaled px: 80 (top-anchored) or
+   *  CAPTION_BOX_BOTTOM_OFFSET_PX (292, bottom-anchored). Added to the grow
+   *  request and used as the word-cap viewport reservation. */
+  boxReservePx?: number;
   /** Receives the height-derived word cap after each resize request, and
    * null on deactivate so the next session starts unbounded (Recording-
    * Overlay funnels this into the ref useLiveCaptions reads). */
@@ -56,9 +53,6 @@ interface UseCaptionPanelGrowOptions {
 /** One caption line step in CSS px: font-size 18px × line-height 1.4, both
  * scaled — must match .live-captions-box in RecordingOverlay.css. */
 const LINE_STEP_UNIT = 18 * 1.4;
-/** CSS px of headroom requested above the measured box height so the next
- * word does not immediately re-trigger a resize. */
-const HEIGHT_SLACK_UNIT = 32;
 /** Trailing debounce: rapid ResizeObserver bursts coalesce into one invoke. */
 const DEBOUNCE_MS = 150;
 /** How often to retry attaching while the box has not mounted yet. */
@@ -68,19 +62,19 @@ export function useCaptionPanelGrow({
   boxRef,
   active,
   overlayScale,
-  bottomReservePx = 0,
+  boxReservePx = CAPTION_BOX_TOP_OFFSET_PX,
   onCapChange,
 }: UseCaptionPanelGrowOptions): void {
   // Live refs so the (per-active-period) effect always reads current values.
   const overlayScaleRef = useRef(overlayScale);
-  const bottomReservePxRef = useRef(bottomReservePx);
+  const boxReservePxRef = useRef(boxReservePx);
   const onCapChangeRef = useRef(onCapChange);
   useEffect(() => {
     overlayScaleRef.current = overlayScale;
   }, [overlayScale]);
   useEffect(() => {
-    bottomReservePxRef.current = bottomReservePx;
-  }, [bottomReservePx]);
+    boxReservePxRef.current = boxReservePx;
+  }, [boxReservePx]);
   useEffect(() => {
     onCapChangeRef.current = onCapChange;
   }, [onCapChange]);
@@ -95,8 +89,11 @@ export function useCaptionPanelGrow({
 
     const requestHeight = (measured: number) => {
       const scale = overlayScaleRef.current;
-      const reserve = bottomReservePxRef.current * scale;
-      const requested = Math.ceil(measured + HEIGHT_SLACK_UNIT * scale + reserve);
+      const requested = computeCaptionGrowRequest(
+        measured,
+        scale,
+        boxReservePxRef.current,
+      );
       lastRequested = requested;
       commands.setOverlayCaptionContentHeight(requested).catch(() => {});
       // The word cap follows the overlay viewport (it grows with the
@@ -108,7 +105,7 @@ export function useCaptionPanelGrow({
         computeCaptionWordCap(
           window.innerHeight,
           scale,
-          bottomReservePxRef.current > 0 ? bottomReservePxRef.current : undefined,
+          boxReservePxRef.current,
         ),
       );
     };

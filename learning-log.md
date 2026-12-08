@@ -58,6 +58,16 @@
 - Gotcha the plan missed: the grow hook's request (`measured + 32·s` slack) assumed the box hangs from the window's TOP. Flipped, the box hangs 292·s above the window's BOTTOM edge, so the request must add that reserve (`bottomReservePx`) or the grown window never covers the box. Same for the word cap's viewport reservation (`computeCaptionWordCap` `reservedPx`: 80 top-anchored / 292 bottom-anchored).
 - The "Loading model..." notice box previously carried no ref, so the ResizeObserver never saw it; now both caption branches share the ref (React reuses the node across the notice→text swap, so the observer survives).
 
+## Caption box top offset (48·s clip) in top-anchored grow request (2026-12-08)
+
+### Problem
+
+- In the TOP-anchored (default) overlay, live captions got cut off at the bottom once the caption box grew; the grown panel stayed ~48·s (~2 caption lines) short.
+
+### Fix
+
+- The grow request's reserve must equal the box's window-edge offset in BOTH layouts. Top mode previously passed `0`, leaving a permanent 48·s (80·s top − 32·s slack) clip. Fixed by adding `CAPTION_BOX_TOP_OFFSET_PX = 80` and renaming `bottomReservePx` → `boxReservePx` (reserve always real now; `computeCaptionGrowRequest` request math moved into `captionSegments.ts`).
+
 ## Batch-fallback captions: front dropped past 15 s + per-tick remount storms (Parakeet path) (2026-12-07)
 
 ### Problem

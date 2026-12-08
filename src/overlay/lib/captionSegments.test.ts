@@ -3,6 +3,7 @@ import {
   assignCaptionKeys,
   buildCaptionSegments,
   buildCaptionSegmentsFromWords,
+  computeCaptionGrowRequest,
   computeCaptionWordCap,
   EMERGENCY_MAX_DISPLAY_WORDS,
   filterStreamingText,
@@ -544,6 +545,13 @@ const fromWords = (words: Array<[string, boolean]>) =>
   const tentative = "C D E F G H X";
   const combined = `${committed} ${tentative}`;
   assert.equal(filterStreamingText(combined), combined);
+}
+
+// ── computeCaptionGrowRequest (overlay grow request) ──
+{
+  assert.equal(computeCaptionGrowRequest(300, 1, 80), 412);
+  assert.equal(computeCaptionGrowRequest(300, 1, 292), 624);
+  assert.equal(computeCaptionGrowRequest(300, 2, 80), 524);
 }
 
 console.log("captionSegments: all assertions passed");

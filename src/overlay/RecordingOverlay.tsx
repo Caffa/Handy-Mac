@@ -44,6 +44,7 @@ import {
   isBottomCaptionPosition,
   shouldFlipPillForBottom,
   CAPTION_BOX_BOTTOM_OFFSET_PX,
+  CAPTION_BOX_TOP_OFFSET_PX,
 } from "./lib/overlayView";
 import {
   VisualizerBars,
@@ -296,12 +297,14 @@ const RecordingOverlay: React.FC = () => {
       liveCaptionsEnabled &&
       !routerResultActive,
     overlayScale,
-    // In the bottom-anchored layout the box hangs CAPTION_BOX_BOTTOM_OFFSET
-    // px (scaled) above the window's bottom edge — the grow request must
-    // reserve that space or the grown window never covers the box (the
-    // top-anchored layout needs no reserve: the base 280·s window already
-    // includes the box's 80·s top offset).
-    bottomReservePx: bottomCaptions ? CAPTION_BOX_BOTTOM_OFFSET_PX : 0,
+    // Both layouts need the box's window-edge offset in the grow request:
+    // top-anchored — the box hangs 80·s below the window's top edge, and
+    // the base 280·s canvas only covers the box while measured <= 200·s;
+    // bottom-anchored — 292·s above the window's bottom edge. Non-macOS
+    // always takes the top branch (bottomCaptions is macOS-gated).
+    boxReservePx: bottomCaptions
+      ? CAPTION_BOX_BOTTOM_OFFSET_PX
+      : CAPTION_BOX_TOP_OFFSET_PX,
     onCapChange: handleCaptionCapChange,
   });
 
