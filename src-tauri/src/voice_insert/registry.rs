@@ -144,7 +144,11 @@ impl VoiceInsertRegistry {
     }
 
     /// Record an inserted token, discarding the refreshed display. Thin
-    /// [`InsertDeps`](super::server::InsertDeps) contract wrapper.
+    /// [`InsertDeps`](super::server::InsertDeps) contract wrapper — the
+    /// production adapter and its test fakes now go through
+    /// [`record_token_with_refresh`](Self::record_token_with_refresh), so
+    /// outside `cfg(test)` only the tests still call this directly.
+    #[allow(dead_code)] // trait-contract wrapper; production path uses with_refresh
     pub fn record_token(&self, text: &str) -> Result<(), RegistryError> {
         self.record_token_with_refresh(text).map(|_| ())
     }
