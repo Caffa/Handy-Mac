@@ -194,10 +194,19 @@
    its span remounts with .caption-final and a run-once animation cools it to
    the resting ink color. Stable per-word React keys keep already-cooled words
    from re-animating — never add per-word animation-delay cascades here (a
-   changing delay across re-renders would restart completed animations). */
+   changing delay across re-renders would restart completed animations). Glide
+   is delay-free by design; `startMs` is deliberately unused for delays
+   (emission lags speech, so any absolute delay would clamp to 0). */
 .live-captions-box .caption-tentative {
   color: #3b82f6;
   text-shadow: 0 0 6px rgba(59, 130, 246, 0.35);
+}
+
+.live-captions-box .caption-glide {
+  display: inline-block;
+  /* inline-block would collapse the span's trailing spaceAfter — keep it literal. */
+  white-space: pre;
+  animation: caption-word-glide 280ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
 }
 
 .live-captions-box .caption-final {
@@ -216,17 +225,52 @@
   }
 }
 
+@keyframes caption-word-glide {
+  from { opacity: 0; transform: translateY(calc(3px * var(--overlay-scale))) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes caption-sheen-sweep {
+  0% { transform: translateX(-110%); }
+  38% { transform: translateX(322%); }
+  100% { transform: translateX(322%); }
+}
+
+.live-captions-box.captions-streaming::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  border-radius: inherit;
+  background: linear-gradient(105deg, transparent 0 35%, rgba(255, 255, 255, 0.35) 50%, transparent 65% 100%);
+  mix-blend-mode: screen;
+  pointer-events: none;
+  will-change: transform;
+  animation: caption-sheen-sweep 2.6s linear infinite;
+}
+
 /* Router mode recolors the box (white-on-blue): inherit instead of cooling. */
 .live-captions-box.routing-mode .caption-tentative,
-.live-captions-box.routing-mode .caption-final {
+.live-captions-box.routing-mode .caption-final,
+.live-captions-box.routing-mode .caption-glide {
   color: inherit;
   text-shadow: none;
   animation: none;
 }
 
+.live-captions-box.routing-mode.captions-streaming::after {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-captions-box .caption-final {
     animation: none;
+  }
+  .live-captions-box .caption-glide {
+    animation: none;
+  }
+  .captions-streaming::after {
+    display: none;
   }
 }
 

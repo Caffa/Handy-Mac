@@ -10,6 +10,9 @@
  * as before.
  *
  * Scope: Pure presentational — no state or side effects beyond i18n.
+ *
+ * Glide applies to word-path tentative segments only. `captions-streaming`
+ * enables the sweep.
  */
 import React from "react";
 import { useTranslation } from "react-i18next";
@@ -70,8 +73,10 @@ function renderCaptionSegments(segments: CaptionSegment[]): React.ReactNode[] {
         seg.isToken
           ? "voice-insert-token"
           : seg.isTentative
-            ? "caption-tentative"
-            : "caption-final"
+          ? seg.startMs !== undefined
+            ? "caption-tentative caption-glide"
+            : "caption-tentative"
+          : "caption-final"
       }
     >
       {seg.text}
@@ -88,11 +93,13 @@ export const LiveCaptionsBox = React.memo(
     ) {
       const { t } = useTranslation();
 
+      const hasTentative = segments?.some((s) => s.isTentative) ?? false;
+
       return (
         <div
           ref={ref}
           dir={direction}
-          className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}${flipForBottom ? " overlay-position-bottom" : ""}`}
+          className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}${flipForBottom ? " overlay-position-bottom" : ""}${hasTentative || streaming ? " captions-streaming" : ""}`}
           style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
           role="status"
           aria-live="polite"
