@@ -143,6 +143,8 @@
   text-align: center;
   line-height: 1.4;
   display: block;
+  /* clips the streaming sheen to the pill */
+  overflow: hidden;
   /* Captions are visual-only; the overlay window already passes clicks
      through, and this box should never intercept mouse events. */
   pointer-events: none;
@@ -269,7 +271,7 @@
   .live-captions-box .caption-glide {
     animation: none;
   }
-  .captions-streaming::after {
+  .live-captions-box.captions-streaming::after {
     display: none;
   }
 }

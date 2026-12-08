@@ -114,8 +114,7 @@ export interface CaptionSegment {
   key?: string;
   /** Word timing from the sherpa streaming engine (ms on the recording
    * timeline); present only on the word-timing path, absent for the legacy
-   * string paths. Display-ready for a future glide animation — no visual
-   * use today. */
+   * string paths. Consumed by the glide animation gate (caption-glide). */
   startMs?: number;
   /** Next word's start; undefined when unknown (last open word). */
   endMs?: number;
