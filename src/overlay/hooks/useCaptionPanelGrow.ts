@@ -30,7 +30,10 @@
  */
 import { commands } from "@/bindings";
 import { useEffect, useRef } from "react";
-import { computeCaptionGrowRequest, computeCaptionWordCap } from "../lib/captionSegments";
+import {
+  computeCaptionGrowRequest,
+  computeCaptionWordCap,
+} from "../lib/captionSegments";
 import { CAPTION_BOX_TOP_OFFSET_PX } from "../lib/overlayView";
 
 interface UseCaptionPanelGrowOptions {

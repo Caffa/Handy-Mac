@@ -353,7 +353,7 @@ export function sliceCaptionTail(
 /** CSS px of headroom requested above the measured box height so the next
  * word does not immediately re-trigger a resize. Moved from
  * useCaptionPanelGrow so the grow request math lives in one testable place. */
-export const HEIGHT_SLACK_UNIT = 32;
+const HEIGHT_SLACK_UNIT = 32;
 
 /**
  * Height request (CSS px) for the grown overlay panel: measured box height +
