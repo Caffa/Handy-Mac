@@ -1382,6 +1382,11 @@ impl AudioRecordingManager {
                                     crate::voice_insert::VoiceInsertRegistry,
                                 >>() {
                                     Some(registry) => {
+                                        // Raw pre-splice pair for the
+                                        // insert-path refresh: the batch
+                                        // fallback always ships its whole
+                                        // text as one committed blob.
+                                        registry.note_display_base(&combined, "");
                                         registry.note_display_chars(combined.chars().count());
                                         let tokens = registry.tokens_for_display();
                                         if tokens.is_empty() {

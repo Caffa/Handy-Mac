@@ -3882,6 +3882,9 @@ fn emit_stream_text(
     let tokens =
         match app_handle.try_state::<std::sync::Arc<crate::voice_insert::VoiceInsertRegistry>>() {
             Some(registry) => {
+                // Cache the raw pair for the insert-path refresh BEFORE the
+                // local `committed` below is shadowed by its spliced form.
+                registry.note_display_base(committed, tentative);
                 registry.note_display_chars(committed.chars().count());
                 registry.tokens_for_display()
             }
