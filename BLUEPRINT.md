@@ -2,7 +2,7 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-12-08
+updated: 2026-12-10
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
@@ -14,6 +14,14 @@ discord_channel: https://discord.com/channels/1529123294631166223
 - Voice-insert work (HTTP token API, audio-time anchors, router-mode live-captions fix) now carried on the main line via feature/voice-insert-api being an ancestor of the merged sync branch — pending live-mic QA of router-mode captions and the joint router→normal transition.
 
 ## Log
+
+### 2026-12-10 — Grow trigger baselined on box height (per-line cadence) + stale-install diagnosis
+
+Pamela reported direct-transcription live captions sometimes cut off at the bottom instead of scrolling, while router captions "scroll properly". Diagnosis: there is NO code difference between the modes during recording (same `LiveCaptionsBox`, same `useCaptionPanelGrow`, same dedicated tinyasr stream; router only recolors) — the clip was (a) the installed /Applications build (Dec 8 16:25) predating the 5201c905 top-offset fix (16:58) by 33 minutes, and (b) a remaining growth-cycle defect: the ResizeObserver trigger compared the box height against `lastRequested` — the requested PANEL height including 112·s of slack+reserve — so grow requests fired only every ~4.5 caption lines while applied panels carried just 32·s of headroom, letting the newest 1–3 lines clip transiently during fast speech. Fix (commit f21ab31a, pushed): trigger baselined on the last measured box height via the new pure `shouldGrowCaptionPanel(measured, lastMeasured, lineStep)` in captionSegments.ts (+5 unit assertions, incl. a documented IEEE-754 edge that forced base-100 test values), `lastBoxMeasured` recorded inside `requestHeight` from the debounced re-measure, `lastRequested` removed; growth-only/shrink-ignore semantics preserved. Analytic review PASS (execution-verified tests, zero dangling refs, scope clean; deep review skipped per its recommendation — behavioral surface is two gated comparisons + the baseline). Note for the record: the pre-fix clip was width-dependent (only visible when the caption box filled the window), which is why it looked intermittent and mode-correlated.
+
+Next: rebuild + reinstall completed this session (rides with the still-pending on-device checklist: Top growth, Bottom upward growth with pill frozen, reset between sessions, live-as-final). Watch item: after reinstall, confirm no bottom clipping remains during fast long dictations.
+
+https://discord.com/channels/1486966847810043924/1580443597797466226
 
 ### 2026-12-08 — Voice-insert final placement uses model word times + captions refresh on insert
 
