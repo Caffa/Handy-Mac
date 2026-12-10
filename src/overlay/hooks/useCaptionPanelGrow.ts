@@ -12,11 +12,14 @@
  * ARE logical points on the Rust side — never multiply by overlayScale
  * here (the box's CSS already scales via --overlay-scale).
  *
- * Throttle contract: growth-only (a request fires only when the measured
- * height exceeds the last requested one by at least one caption line step,
- * 18·s·1.4 px — matching .live-captions-box font-size × line-height), with
- * a 150ms trailing debounce so rapid word bursts coalesce into one resize.
- * On deactivate/unmount one final invoke with 0 clears the override.
+ * Throttle contract: growth-only (a request fires when the measured BOX
+ * height exceeds the box height at the previous request by at least one
+ * caption line step, 18·s·1.4 px — matching .live-captions-box font-size ×
+ * line-height — i.e. once per new caption line), with a 150ms trailing
+ * debounce so rapid word bursts coalesce into one resize. The request adds
+ * slack + reserve on top of the measured box, so the applied panel always
+ * covers the box with at most one line of staleness. On deactivate/unmount
+ * one final invoke with 0 clears the override.
  *
  * Timing note: `active` flips true at recording start, but the ref'd box
  * mounts only when the first words arrive. A 200ms attach poll bridges
@@ -33,6 +36,7 @@ import { useEffect, useRef } from "react";
 import {
   computeCaptionGrowRequest,
   computeCaptionWordCap,
+  shouldGrowCaptionPanel,
 } from "../lib/captionSegments";
 import { CAPTION_BOX_TOP_OFFSET_PX } from "../lib/overlayView";
 
@@ -88,7 +92,10 @@ export function useCaptionPanelGrow({
     let observer: ResizeObserver | null = null;
     let attachTimer: ReturnType<typeof setInterval> | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastRequested = 0;
+    // Box height at the last grow request — the trigger baseline. Box-to-box
+    // (not against the panel request, which carries slack+reserve) so one
+    // caption line of growth always re-requests before clipping.
+    let lastBoxMeasured = 0;
 
     const requestHeight = (measured: number) => {
       const scale = overlayScaleRef.current;
@@ -97,7 +104,9 @@ export function useCaptionPanelGrow({
         scale,
         boxReservePxRef.current,
       );
-      lastRequested = requested;
+      // Record the debounced re-measure, not the observer's first look: the
+      // baseline must match what was actually requested.
+      lastBoxMeasured = measured;
       commands.setOverlayCaptionContentHeight(requested).catch(() => {});
       // The word cap follows the overlay viewport (it grows with the
       // panel); the Rust screen clamp decides the true ceiling — this cap
@@ -122,9 +131,11 @@ export function useCaptionPanelGrow({
         const scale = overlayScaleRef.current;
         const lineStep = LINE_STEP_UNIT * scale;
 
-        // Growth-only: ignore shrinkage and sub-line growth (anti-jitter).
-        if (measured <= lastRequested) return;
-        if (measured - lastRequested < lineStep) return;
+        // Growth-only vs the last measured box height: ignore shrinkage
+        // and sub-line growth (anti-jitter).
+        if (!shouldGrowCaptionPanel(measured, lastBoxMeasured, lineStep)) {
+          return;
+        }
 
         if (debounceTimer !== null) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {

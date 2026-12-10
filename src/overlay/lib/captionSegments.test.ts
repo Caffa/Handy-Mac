@@ -7,6 +7,7 @@ import {
   computeCaptionWordCap,
   EMERGENCY_MAX_DISPLAY_WORDS,
   filterStreamingText,
+  shouldGrowCaptionPanel,
   sliceCaptionTail,
 } from "./captionSegments";
 
@@ -552,6 +553,25 @@ const fromWords = (words: Array<[string, boolean]>) =>
   assert.equal(computeCaptionGrowRequest(300, 1, 80), 412);
   assert.equal(computeCaptionGrowRequest(300, 1, 292), 624);
   assert.equal(computeCaptionGrowRequest(300, 2, 80), 524);
+}
+
+// ── shouldGrowCaptionPanel (grow trigger gate, box-height baseline) ──
+{
+  const lineStep = 25.2; // 18 × 1.4 at scale 1
+  // No growth: equal heights never trigger.
+  assert.equal(shouldGrowCaptionPanel(300, 300, lineStep), false);
+  // Sub-line growth: below one caption line step, no trigger.
+  assert.equal(
+    shouldGrowCaptionPanel(300 + lineStep - 0.1, 300, lineStep),
+    false,
+  );
+  // Exactly one caption line of growth triggers. (Base 100 keeps the
+  // float arithmetic exact: 125.2 − 100 ≥ 25.2.)
+  assert.equal(shouldGrowCaptionPanel(100 + lineStep, 100, lineStep), true);
+  // Shrinkage is ignored (growth-only).
+  assert.equal(shouldGrowCaptionPanel(280, 300, lineStep), false);
+  // First measurement from zero (fresh baseline): one line triggers.
+  assert.equal(shouldGrowCaptionPanel(lineStep, 0, lineStep), true);
 }
 
 console.log("captionSegments: all assertions passed");

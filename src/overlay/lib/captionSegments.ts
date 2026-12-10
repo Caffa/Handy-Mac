@@ -370,3 +370,23 @@ export function computeCaptionGrowRequest(
     measuredPx + HEIGHT_SLACK_UNIT * overlayScale + reservePx * overlayScale,
   );
 }
+
+/**
+ * Whether the caption box's growth justifies another panel resize request:
+ * true only when the measured box height grew by at least one caption line
+ * step over the box height at the previous request. Growth-only anti-jitter:
+ * shrinkage and sub-line growth are ignored. The baseline is the last
+ * measured BOX height, not the panel height requested — the request includes
+ * slack + reserve (~112·s px beyond the box), so comparing against it would
+ * fire only every ~4 lines while the panel covers the box with ~1.3 lines of
+ * headroom, clipping the newest caption lines in between.
+ */
+export function shouldGrowCaptionPanel(
+  measuredPx: number,
+  lastMeasuredPx: number,
+  lineStepPx: number,
+): boolean {
+  return (
+    measuredPx > lastMeasuredPx && measuredPx - lastMeasuredPx >= lineStepPx
+  );
+}

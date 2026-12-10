@@ -1,5 +1,19 @@
 # Handy-Fork Learning Log
 
+## Live captions clipped at the bottom during growth: grow trigger baselined on panel height instead of box height (2026-12-10)
+
+### Problem
+
+- During long dictations the newest 1–3 live-caption lines intermittently sat below the overlay window's bottom edge and were clipped until the next (150ms-debounced) panel grow landed — the bottom of the caption box cut off mid-recording, over and over.
+
+### Root cause
+
+- The ResizeObserver gates in `useCaptionPanelGrow` compared the measured BOX height against `lastRequested` — the requested PANEL height from the previous grow. `computeCaptionGrowRequest` adds slack + reserve on top of the box (32·s + 80·s ≈ 112·s px beyond the box in the top layout), so after each applied resize the panel covered the box with only ~1.3 lines of headroom while the next request waited for ~4.5 lines of growth (112·s + lineStep 25.2·s px at scale 1). Between ~1.3 and ~4.5 lines of growth the box bottom was outside the window.
+
+### Fix
+
+- Trigger baselined on the last measured BOX height instead: `lastBoxMeasured` is recorded inside `requestHeight` (from the debounced re-measure, so the baseline matches what was actually requested) and the gates run through the new pure `shouldGrowCaptionPanel(measured, lastMeasured, lineStep)` in `src/overlay/lib/captionSegments.ts` (growth-only, ≥1 caption line step). Grow requests now fire once per caption line of growth and the applied panel always covers the box with ≤1 line of staleness. Unit tests cover no-growth, sub-line, exact-line, shrinkage, and first-measurement-from-zero. (Note: exact-line equality is float-sensitive, e.g. 300 + 25.2 − 300 < 25.2 in IEEE-754 — the tests use values where the delta is exact; no epsilon was added, matching the pre-existing gate semantics.)
+
 ## voice-insert final paste too early + silent captions after insert: word timelines and insert-path re-emit (2026-12-08)
 
 ### Problem
