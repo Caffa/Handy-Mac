@@ -52,6 +52,12 @@ pub struct InjectedToken {
     /// silence pad. [`Some`] only while the capture control is armed at the
     /// press.
     pub clip_anchor_ms: Option<u64>,
+    /// Press position in the raw stream-audio clock: milliseconds of the
+    /// raw 16 kHz samples fed to the live-captions router while armed — the
+    /// same clock `StreamWordTiming::start_ms` uses. Live captions only
+    /// (see [`splice_display_with_words`]); the final splice ignores it.
+    /// [`Some`] only while the capture control is armed at the press.
+    pub stream_anchor_ms: Option<u64>,
 }
 
 /// Totals of a recording session, captured when the recording finalizes.
@@ -109,7 +115,7 @@ fn snap_to_word_boundary(base: &str, raw_index: usize, max_scan: usize) -> usize
 
 /// Copy `base` chars up to `char_index` into `out`, tracking how many base
 /// chars have already been copied. Returns the updated copy count.
-fn copy_base_chars_up_to(
+pub(super) fn copy_base_chars_up_to(
     base_chars: &[char],
     out: &mut String,
     copied: &mut usize,
@@ -282,7 +288,7 @@ fn strip_pre_token_punct(out: &mut String, base_run_start: usize, continues: boo
 /// pad (whitespace-only or bailed lead) and the canonical join emission
 /// (see [`emit_post_token_join`]): a pad is never pushed before deciding,
 /// which is exactly how the `]] ,` artifact was born.
-fn insert_token_at(
+pub(super) fn insert_token_at(
     out: &mut String,
     base_chars: &[char],
     copied: &mut usize,
@@ -526,9 +532,13 @@ pub fn splice_tokens_with_timeline(
 
 /// Splice tokens into the live display text at their display-time anchors.
 ///
-/// Each token is inserted at `min(chars_anchor, display length)`, so every
-/// emission re-derives the same text from the same base — tokens neither
-/// accumulate nor get lost to the 2.5s batch rewrite.
+/// Legacy, no-timings path: each token is inserted at
+/// `min(chars_anchor, display length)`, so every emission re-derives the
+/// same text from the same base — tokens neither accumulate nor get lost to
+/// the 2.5s batch rewrite. The committed-prefix char meter is exact only
+/// when the engine commits every word it displays; streaming engines commit
+/// at sentence ends, so live placement should prefer
+/// [`splice_display_with_words`] when word timings exist.
 pub fn splice_display(live_text: &str, tokens: &[InjectedToken]) -> String {
     if tokens.is_empty() {
         return live_text.to_string();
@@ -567,6 +577,7 @@ mod tests {
             chars_anchor,
             ms_anchor,
             clip_anchor_ms: None,
+            stream_anchor_ms: None,
         }
     }
 
@@ -1051,6 +1062,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(4_900),
+                stream_anchor_ms: None,
             }],
             &totals,
             Some(&timeline),
@@ -1063,6 +1075,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(1_250),
+                stream_anchor_ms: None,
             }],
             &totals,
             Some(&timeline),
@@ -1085,6 +1098,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(7_500),
+                stream_anchor_ms: None,
             }],
             &clip_totals(10_000, 0),
             Some(&timeline),
@@ -1111,6 +1125,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(500),
+                stream_anchor_ms: None,
             }],
             &clip_totals(1_250, 1_750),
             Some(&timeline),
@@ -1131,6 +1146,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 9_999,
                 clip_anchor_ms: Some(1_000),
+                stream_anchor_ms: None,
             }],
             &clip_totals(2_000, 0),
             None,
@@ -1185,6 +1201,7 @@ mod tests {
                 chars_anchor: 6,
                 ms_anchor: 1,
                 clip_anchor_ms: Some(1),
+                stream_anchor_ms: None,
             }],
             &totals,
             Some(&timeline),
@@ -1207,6 +1224,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(4_000),
+                stream_anchor_ms: None,
             }],
             &clip_totals(10_000, 0),
             Some(&timeline),
@@ -1240,6 +1258,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(1_300),
+                stream_anchor_ms: None,
             }],
             &clip_totals(20_000, 0),
             Some(&timeline),
@@ -1268,6 +1287,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(550),
+                stream_anchor_ms: None,
             }],
             &clip_totals(1_500, 0),
             Some(&timeline),
@@ -1294,6 +1314,7 @@ mod tests {
                 chars_anchor: 0,
                 ms_anchor: 0,
                 clip_anchor_ms: Some(5_000),
+                stream_anchor_ms: None,
             }],
             &clip_totals(1_500, 0),
             Some(&timeline),

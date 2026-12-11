@@ -184,6 +184,11 @@ pub struct CaptureControl {
     /// Leading silence pad of the finished clip in ms (0 = unpadded or
     /// unstamped). Reset per recording in `arm`.
     pub leading_pad_ms: AtomicU64,
+    /// Raw 16 kHz samples fed to the live-captions router while armed —
+    /// the stream-audio clock voice-insert live placement maps presses
+    /// through (the same clock `StreamWordTiming::start_ms` uses). Reset
+    /// per recording in `arm`.
+    pub stream_fed_samples: AtomicU64,
 }
 
 impl CaptureControl {
@@ -213,6 +218,7 @@ impl CaptureControl {
             standing_started_epoch_ms: AtomicU64::new(0),
             final_clip_ms: AtomicU64::new(0),
             leading_pad_ms: AtomicU64::new(0),
+            stream_fed_samples: AtomicU64::new(0),
         }
     }
 
@@ -236,6 +242,8 @@ impl CaptureControl {
         // Fresh clip-anchor stamps for the next recording's voice inserts.
         self.final_clip_ms.store(0, Ordering::Release);
         self.leading_pad_ms.store(0, Ordering::Release);
+        // Fresh stream clock for the next recording's live placements.
+        self.stream_fed_samples.store(0, Ordering::Release);
         // Belt-and-suspenders: a new session must not inherit stale state.
         self.armed.store(true, Ordering::Release);
         log::debug!(

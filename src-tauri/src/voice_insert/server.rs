@@ -496,7 +496,7 @@ mod tests {
     fn app_insert_deps_emits_refresh_when_base_is_cached() {
         let (app, registry, payloads) = mock_app_with_registry();
         registry.begin("s1".to_string(), None);
-        registry.note_display_base("hello world", " tail");
+        registry.note_display_base("hello world", " tail", None);
         registry.note_display_chars(6);
 
         let deps = AppInsertDeps {

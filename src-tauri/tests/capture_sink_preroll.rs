@@ -386,6 +386,12 @@ fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
                     if !prev_armed_for_cb.swap(true, Ordering::AcqRel) {
                         parked_for_cb.lock().unwrap().clear();
                     }
+                    // Mirror of the production seam's stream clock
+                    // (`raw_router_feed`): every armed frame counts toward
+                    // `stream_fed_samples`, starting at the rising edge.
+                    control_for_cb
+                        .stream_fed_samples
+                        .fetch_add(frame.len() as u64, Ordering::Relaxed);
                     if open_for_cb.load(Ordering::Acquire) {
                         seen_for_cb.lock().unwrap().extend_from_slice(frame);
                     } else {
@@ -465,6 +471,14 @@ fn arm_drain_reaches_raw_seam_before_arming_chunk_frame() {
             raw.len(),
             3 * frame_samples,
             "worker view: drain + arming chunk + post-open frame"
+        );
+        // The stream clock counts exactly the armed frames (drain + arming
+        // chunk + post-open frame); the standing frame before the arm is
+        // gated out of the seam and must not count.
+        assert_eq!(
+            control.stream_fed_samples.load(Ordering::Relaxed),
+            3 * frame_samples as u64,
+            "stream clock covers exactly the armed frames, drain included"
         );
         assert_eq!(
             &raw[..frame_samples],

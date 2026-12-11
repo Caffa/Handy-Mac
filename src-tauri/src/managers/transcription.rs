@@ -3872,35 +3872,39 @@ fn emit_stream_text(
             None => "first".to_string(),
         }
     );
-    // Voice insert: feed the display meter and splice submitted tokens into
-    // the committed prefix. Tentative text is untouched. Anchors are display
-    // coordinates, and every emission re-derives from the same base, so the
-    // splice is stable across the append-only committed stream. No-op when
-    // the voice-insert registry is not managed (feature unused).
+    // Voice insert: cache the raw pair (with word timings) for the
+    // insert-path refresh, then splice submitted tokens into the display.
+    // Word-timed placement puts each token at the word being spoken at its
+    // press across the committed+tentative tiers; without usable timings
+    // the legacy committed-prefix char meter applies. Every emission
+    // re-derives from the same base, so the splice is stable across the
+    // stream. No-op when the voice-insert registry is not managed (feature
+    // unused).
     let tokens =
         match app_handle.try_state::<std::sync::Arc<crate::voice_insert::VoiceInsertRegistry>>() {
             Some(registry) => {
                 // Cache the raw pair for the insert-path refresh BEFORE the
-                // local `committed` below is shadowed by its spliced form.
-                registry.note_display_base(committed, tentative);
+                // locals below are shadowed by their spliced forms.
+                registry.note_display_base(committed, tentative, words.as_deref());
                 registry.note_display_chars(committed.chars().count());
                 registry.tokens_for_display()
             }
             None => Vec::new(),
         };
-    let committed = if tokens.is_empty() {
-        committed.to_string()
-    } else {
-        crate::voice_insert::splice_display(committed, &tokens)
-    };
+    let (committed, tentative) = crate::voice_insert::splice_display_with_words(
+        committed,
+        tentative,
+        words.as_deref(),
+        &tokens,
+    );
     let _ = StreamTextEvent {
         committed,
-        tentative: tentative.to_string(),
+        tentative,
         // Word timings are display-only. When voice-insert tokens are
-        // active the committed prefix gets spliced, shifting the
-        // coordinates the timings refer to — omit them and let the
-        // frontend fall back to diff segmentation. Transcribe-cpp streams
-        // always pass `None` here (no timings from that engine).
+        // active the display text gets spliced, shifting the coordinates
+        // the timings refer to — omit them and let the frontend fall back
+        // to diff segmentation. Transcribe-cpp streams always pass `None`
+        // here (no timings from that engine).
         words: if tokens.is_empty() { words } else { None },
     }
     .emit(app_handle);
@@ -5847,6 +5851,7 @@ mod tests {
             chars_anchor: 0,
             ms_anchor: 0,
             clip_anchor_ms: Some(1_300),
+            stream_anchor_ms: None,
         }];
         let out = splice_tokens_with_timeline(
             "alpha beta gamma delta epsilon",

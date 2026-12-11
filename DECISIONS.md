@@ -1,5 +1,28 @@
 # Architecture Decisions
 
+## 2026-12-11: Voice-insert live placement maps presses through stream word timings
+
+### Status
+
+**Accepted** — the live-placement fix for "insert lands at the front of the live captions". Final-paste path, HTTP server, and frontend untouched.
+
+### Context
+
+Voice-insert presses landed at the FRONT of the live captions while the final paste was correct. Root cause: live placement positioned tokens by the committed-prefix char meter (`chars_anchor`), but streaming engines (tinyasr, sherpa) commit text only at sentence ends — during fluent dictation the whole open sentence lives in the tentative tier and the meter lags the visible text (often 0). The final path was already exact: it maps audio-time `clip_anchor_ms` anchors through the final model's word timeline (`token_fraction` + `tile_timed_rows`, ADR 2026-12-08). The live path simply had no equivalent of that mapping. This corrects the 2026-12-08 belief that "live captions were exact because they splice at display-time char anchors" — that held only for whole-blob coordinates (batch fallback) or presses at the visible end.
+
+### Decision
+
+- **A new press anchor, `stream_anchor_ms`**: raw 16 kHz samples fed to the live-captions router while armed, converted to ms — the same audio clock `StreamWordTiming::start_ms` lives on. Counted in `raw_router_feed` after the armed rising edge (`CaptureControl.stream_fed_samples`, reset in `arm()`), read in the registry exactly like `clip_anchor_ms` (gated on armed). It is the ONLY valid anchor for live placement: the wall-clock `ms_anchor` includes the begin→arm hold (up to 2 s off), and `clip_anchor_ms` runs on the VAD-processed clip (non-linear, silence dropped).
+- **`splice_display_with_words`** (`voice_insert/live_placement.rs`): tiles the word timings against the committed+tentative display pair (mirroring `tile_timed_rows`: blank words dropped, split by the tentative flag, whitespace skipped at the cursor, exact trimmed match at the cursor — never substring search; unexplained trailing text rejects), then places each token after the last word whose `start_ms <= stream_anchor_ms` (inclusive boundary; mid-word presses land after the word in progress; an anchor before every word lands at the front of the first word's tier). Tokens apply per tier in click order (`index = min(len).max(copied)` so order wins on regression); the join tidy is the shared `insert_token_at`. Tokens without a stream anchor keep the legacy committed-meter placement.
+- **Byte-identical fallbacks**: no tokens → inputs unchanged; no words, empty words, or a tiling mismatch → `(splice_display(committed, tokens), tentative)` exactly as before. `splice_display` stays for the batch-fallback path (whole-blob coordinates, no timings) and is now documented as the no-timings legacy path.
+- **The cached display base carries the timings** (`DisplayBase`): `note_display_base` now takes `Option<&[StreamWordTiming]>`, so the press refresh (`record_token_with_refresh`) and every later streaming emission run the same word-timed splice over the same raw base — a tentative→committed promotion re-resolves to the same word, and one debug line at the press logs the four anchor numbers only (never token text).
+
+### Reconsider when
+
+- **The Chinese script preview conversion diverges word text from display text** (`PreviewScript::convert` rewrites committed/tentative but not `word.text`): tiling mismatches and live placement silently degrades to legacy front-placement. If CJK users report this, convert word texts the same way before tiling.
+- **Engines that emit no word timings for streaming** (transcribe-cpp streams): they keep legacy placement by design; if one gains timings, they get exact placement for free.
+- **Live-as-final mode is enabled** (`live_captions_as_transcription`, exists today, default off): the live text becomes the paste, so `stream_anchor_ms` would need to flow into the final splice (it is currently live-display-only and ignored by `token_fraction`).
+
 ## 2026-12-08: Voice-insert final placement uses final-model word timestamps (intra-chunk timelines)
 
 ### Status

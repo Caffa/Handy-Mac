@@ -1,5 +1,20 @@
 # Handy-Fork Learning Log
 
+## Voice-insert token lands at the FRONT of live captions: committed-prefix char meter vs stream word timings (2026-12-11)
+
+### Problem
+
+- During streaming dictation (tinyasr live engine), a voice-insert press put the token at the FRONT of the live captions instead of at the spoken position. The final paste was correct.
+
+### Root cause
+
+- Live placement positioned tokens by the committed-prefix char meter, but tinyasr commits only at sentence ends: mid-sentence, the whole open sentence sits in the tentative tier and the meter (often 0) lags the visible text, so the token resolved at/near index 0. **This corrects the 2026-12-08 claim below that "Live captions were exact because they splice at display-time char anchors"** — that held only for whole-blob coordinates (batch-fallback path) or presses at the visible end, not for the streaming committed-prefix path. The final path was exact for a different reason: audio-time clip anchors through the final model's word timeline (ADR 2026-12-08).
+
+### Fix
+
+- New press anchor `stream_anchor_ms`: raw 16 kHz samples fed to the router while armed (`CaptureControl.stream_fed_samples`, counted in `raw_router_feed` after the armed rising edge, reset in `arm()`) — the same clock `StreamWordTiming::start_ms` uses; read in the registry exactly like `clip_anchor_ms` (gated on armed). NOT the wall-clock `ms_anchor` (includes the begin→arm hold, up to 2 s off) and NOT `clip_anchor_ms` (VAD-processed clip, non-linear).
+- `splice_display_with_words` (`voice_insert/live_placement.rs`) tiles the timings onto the committed+tentative display pair (exact text match at the cursor, `tile_timed_rows` style) and places each token after the last word with `start_ms <= anchor`; untileable/missing timings fall back byte-identically to the legacy splice. The cached display base now carries the timings (`DisplayBase`), so the press refresh and every later emission re-splice consistently — a tentative→committed promotion keeps the token after the same word. (ADR 2026-12-11.)
+
 ## Live captions clipped at the bottom during growth: grow trigger baselined on panel height instead of box height (2026-12-10)
 
 ### Problem
@@ -22,7 +37,7 @@
 
 ### Root cause
 
-- (1) Single-transcript runs returned `chunk_timeline: None`, so the splice fell back to the press's linear audio fraction × the final text length; pauses inflate the audio timeline relative to speech, so the fraction pointed far too early. Live captions were exact because they splice at display-time char anchors. Multi-chunk runs had only whole-chunk spans — a press anywhere in a >40 s chunk landed at a chunk-wide linear fraction.
+- (1) Single-transcript runs returned `chunk_timeline: None`, so the splice fell back to the press's linear audio fraction × the final text length; pauses inflate the audio timeline relative to speech, so the fraction pointed far too early. Live captions were exact because they splice at display-time char anchors. Multi-chunk runs had only whole-chunk spans — a press anywhere in a >40 s chunk landed at a chunk-wide linear fraction. *(Corrected 2026-12-11: the live captions were NOT exact — this held only for whole-blob coordinates or presses at the visible end; the streaming committed-prefix path put mid-sentence presses at the front. See the 2026-12-11 entry.)*
 - (2) Nothing on the insert path emitted anything: `record_token` only pushed into the registry, and the next `StreamTextEvent` could be seconds away (or never, on silence).
 
 ### Fix

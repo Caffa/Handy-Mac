@@ -1385,8 +1385,9 @@ impl AudioRecordingManager {
                                         // Raw pre-splice pair for the
                                         // insert-path refresh: the batch
                                         // fallback always ships its whole
-                                        // text as one committed blob.
-                                        registry.note_display_base(&combined, "");
+                                        // text as one committed blob, and
+                                        // has no word timings.
+                                        registry.note_display_base(&combined, "", None);
                                         registry.note_display_chars(combined.chars().count());
                                         let tokens = registry.tokens_for_display();
                                         if tokens.is_empty() {
@@ -3275,6 +3276,9 @@ impl AudioRecordingManager {
                 // drops anything parked from a prior session.
                 router.begin_session();
             }
+            capture
+                .stream_fed_samples
+                .fetch_add(frame.len() as u64, Ordering::Relaxed);
             router.feed(frame);
         }))
     }
