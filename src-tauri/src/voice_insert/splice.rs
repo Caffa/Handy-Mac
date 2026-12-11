@@ -95,10 +95,33 @@ pub struct ChunkTimeline {
     pub spans: Vec<AudioChunkSpan>,
 }
 
+/// How far past the whitespace window the word-end fallback walks to find
+/// the end of the word containing the raw index. Real dictation words plus
+/// their trailing punctuation terminate well inside this bound; a longer
+/// unbroken run (a URL) exhausts it and keeps the raw index rather than
+/// jumping blindly past an unknown amount of text.
+const WORD_END_SCAN: usize = 16;
+
+/// Whether `c` continues the ASCII word run the word-end fallback walks:
+/// word characters and punctuation. CJK and other non-ASCII scripts are
+/// deliberately excluded — they have no whitespace-based words, so their
+/// raw-index placement stays the intended behavior.
+fn is_word_run_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c.is_ascii_punctuation()
+}
+
 /// Snap a raw char index to a word boundary: scan forward for whitespace
-/// within `max_scan` chars and insert before it, else insert at the raw
-/// index. Scanning by chars (not bytes) keeps this CJK-safe, since CJK text
-/// has no whitespace and simply falls through to the raw index.
+/// within `max_scan` chars and insert before it. When none is found and the
+/// raw index sits INSIDE a word run (a word character continues to its
+/// left), resolve to the end of that word instead of the raw index — the
+/// mid-word press lands after the word it split, matching the live
+/// placement's after-the-word rule. The walk goes up to [`WORD_END_SCAN`]
+/// chars while [`is_word_run_char`] holds; the first whitespace past the
+/// run, or end-of-text, is the word's end. A run that ends in a
+/// non-ASCII-word character or does not terminate within the window keeps
+/// the raw index, as does an index already at a word start (or the text
+/// start) — those are boundaries. Scanning by chars (not bytes) keeps this
+/// multibyte-safe.
 fn snap_to_word_boundary(base: &str, raw_index: usize, max_scan: usize) -> usize {
     let total_chars = base.chars().count();
     if raw_index >= total_chars {
@@ -110,7 +133,31 @@ fn snap_to_word_boundary(base: &str, raw_index: usize, max_scan: usize) -> usize
             return idx;
         }
     }
-    raw_index
+    // Word-end fallback: only for an index strictly inside a word run (the
+    // character to its left continues the run); an index at a word's first
+    // char or at the text start is already a boundary.
+    let inside_word = raw_index > 0
+        && base
+            .chars()
+            .nth(raw_index - 1)
+            .is_some_and(is_word_run_char);
+    if !inside_word {
+        return raw_index;
+    }
+    let word_scan_end = (raw_index + WORD_END_SCAN).min(total_chars);
+    let mut idx = raw_index;
+    while idx < word_scan_end {
+        match base.chars().nth(idx) {
+            Some(c) if c.is_whitespace() => return idx,
+            Some(c) if is_word_run_char(c) => idx += 1,
+            _ => return raw_index,
+        }
+    }
+    if idx == total_chars {
+        total_chars
+    } else {
+        raw_index
+    }
 }
 
 /// Copy `base` chars up to `char_index` into `out`, tracking how many base
@@ -665,10 +712,11 @@ mod tests {
 
     #[test]
     fn zero_total_chars_falls_back_to_time_anchor() {
-        // total_chars == 0 → fraction from ms: 250/1000 = 0.25 → char 2 of
-        // "abcdef" (6 chars). No whitespace within 5 chars → insert at 2.
+        // total_chars == 0 → fraction from ms: 250/1000 = 0.25 → 0.25 × 7
+        // chars of "ab cdef" = 1.75 → char 2, the separating whitespace, so
+        // the snap places the token right there.
         let out = splice_tokens(
-            "abcdef",
+            "ab cdef",
             &[token("T", 0, 250)],
             &AnchorTotals {
                 total_chars: 0,
@@ -741,9 +789,11 @@ mod tests {
 
     #[test]
     fn token_text_is_trimmed_on_insert() {
+        // Anchor at the text start; the assertion pins the trim ("padded",
+        // not "  padded  "), not the anchor arithmetic.
         let out = splice_tokens(
             "word",
-            &[token("  padded  ", 2, 0)],
+            &[token("  padded  ", 0, 0)],
             &AnchorTotals {
                 total_chars: 4,
                 total_ms: 0,
@@ -751,7 +801,7 @@ mod tests {
                 leading_pad_ms: 0,
             },
         );
-        assert_eq!(out, "wo padded rd");
+        assert_eq!(out, "padded word");
     }
 
     // --- Pre-token strip (gated sentence-final runs before the token) ---
@@ -1050,7 +1100,11 @@ mod tests {
         // ① Two spans tiling 0..10 s over "onetwo": A (0..5 s → "one", chars
         // 0..3), B (5..10 s → "two", chars 3..6). A press at 4.9 s is 98% of
         // the way through A → char 3, which is B's start; a press at 1.25 s
-        // is 25% into A → char 1. No whitespace, so the raw indices stand.
+        // is 25% into A → char 1. Both raw indices sit mid-run in the
+        // whitespace-free base, so the word-end snap resolves them to the
+        // run's end — the containing-span mapping itself is pinned directly
+        // on `span_for_press` below. No whitespace, so the raw indices stand
+        // only when a run fails to terminate.
         let timeline = ChunkTimeline {
             spans: vec![span(0, 5_000, 0, 3), span(5_000, 10_000, 3, 6)],
         };
@@ -1067,7 +1121,7 @@ mod tests {
             &totals,
             Some(&timeline),
         );
-        assert_eq!(late, "one TOKEN two");
+        assert_eq!(late, "onetwo TOKEN");
         let early = splice_tokens_with_timeline(
             "onetwo",
             &[InjectedToken {
@@ -1080,7 +1134,23 @@ mod tests {
             &totals,
             Some(&timeline),
         );
-        assert_eq!(early, "o TOKEN netwo");
+        assert_eq!(early, "onetwo TOKEN");
+    }
+
+    #[test]
+    fn span_for_press_picks_the_containing_span() {
+        // The span↔press mapping behind `token_fraction`, pinned directly:
+        // the first span whose audio end is past the press — nearest-past
+        // clamp to the last span when the press falls past every span.
+        let spans = vec![span(0, 5_000, 0, 3), span(5_000, 10_000, 3, 6)];
+        let (idx, _) = span_for_press(&spans, 4_900).unwrap();
+        assert_eq!(idx, 0);
+        let (idx, _) = span_for_press(&spans, 5_100).unwrap();
+        assert_eq!(idx, 1);
+        let (idx, _) = span_for_press(&spans, 20_000).unwrap();
+        assert_eq!(idx, 1);
+        let (idx, _) = span_for_press(&spans, 0).unwrap();
+        assert_eq!(idx, 0);
     }
 
     #[test]
@@ -1114,7 +1184,8 @@ mod tests {
         // ③ Clip 1250 ms padded with a 1750 ms leading pad; the (single) span
         // covers the padded clip 1750..3000 ms. A clip-time press of 500 ms
         // is padded to 2250 ms → (2250−1750)/(3000−1750) = 40% into "abcdef"
-        // → char round(0.4 × 6) = 2.
+        // → char round(0.4 × 6) = 2 — mid-run, so the word-end snap appends
+        // after "abcdef" instead of splitting it.
         let timeline = ChunkTimeline {
             spans: vec![span(1_750, 3_000, 0, 6)],
         };
@@ -1130,15 +1201,17 @@ mod tests {
             &clip_totals(1_250, 1_750),
             Some(&timeline),
         );
-        assert_eq!(out, "ab TOKEN cdef");
+        assert_eq!(out, "abcdef TOKEN");
     }
 
     #[test]
     fn clip_anchor_without_timeline_is_plain_audio_fraction() {
         // ④ No timeline, but stamped clip fields: the press normalizes
-        // against the padded clip length (1000+0)/(2000+0) = 0.5 → char 3.
-        // The legacy anchors would resolve differently (0 chars, 999 ms /
-        // 9999 ms), so hitting char 3 proves the clip path took priority.
+        // against the padded clip length (1000+0)/(2000+0) = 0.5 → char 3 —
+        // mid-run in the whitespace-free base, so the word-end snap appends
+        // after the run. The legacy anchors would resolve differently (0
+        // chars → "TOKEN onetwo", 9999 ms / 9999 ms), so the outcome still
+        // proves the clip path took priority.
         let out = splice_tokens_with_timeline(
             "onetwo",
             &[InjectedToken {
@@ -1151,7 +1224,7 @@ mod tests {
             &clip_totals(2_000, 0),
             None,
         );
-        assert_eq!(out, "one TOKEN two");
+        assert_eq!(out, "onetwo TOKEN");
     }
 
     #[test]
@@ -1320,5 +1393,81 @@ mod tests {
             Some(&timeline),
         );
         assert_eq!(out, "one to three [[T]]");
+    }
+
+    // --- Word-end snap fallback (mid-word press hardening, 2026-12-11) ---
+
+    #[test]
+    fn word_timeline_mid_word_press_at_text_end_lands_after_the_word() {
+        // Real-event repro (2026-12-11, Parakeet TDT final, log line
+        // "press=25256ms pad=0ms span=45/45 char=226/232 fraction=0.974"):
+        // the press resolved inside the last word "selling?" and the 5-char
+        // whitespace scan crossed only "lling" to end-of-text, so the token
+        // spliced mid-word ("…se [[T]] lling?"). Span bounds make the
+        // interpolation land on char 226 exactly (156/468 = ⅓ of the 9-char
+        // range starting at char 223). The word-end snap must append after
+        // "selling?" instead.
+        let base = "He would not fix this problem. He only ever talked to his wife, which did nothing. So she was not sorry. She had saved herself. Could he promise that his wife would never try to sell her again when clearly she got away with selling?";
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 25_000, 0, 223), span(25_100, 25_568, 223, 232)],
+        };
+        let out = splice_tokens_with_timeline(
+            base,
+            &[InjectedToken {
+                text: "[[Link]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(25_256),
+                stream_anchor_ms: None,
+            }],
+            &clip_totals(27_592, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, format!("{base} [[Link]]"));
+    }
+
+    #[test]
+    fn timeline_long_word_mid_text_press_lands_after_the_word() {
+        // Interpolation lands mid-word ("transcribing", 12 letters — no
+        // whitespace inside the 5-char scan window): the word-end snap walks
+        // the word run to its space and inserts after the word instead.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                span(0, 100, 0, 4),
+                span(200, 1_200, 4, 17),
+                span(1_300, 1_400, 17, 23),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "one transcribing three",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(700),
+                stream_anchor_ms: None,
+            }],
+            &clip_totals(1_400, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one transcribing TOKEN three");
+    }
+
+    #[test]
+    fn word_end_snap_appends_at_end_of_text() {
+        // Plain end-of-text case (legacy char-anchor path): anchor 3/6 lands
+        // raw at char 3, the scan crosses only word chars ("def") to
+        // end-of-text → the token appends at the end (was mid-run "abc X def").
+        let out = splice_tokens(
+            "abcdef",
+            &[token("X", 3, 0)],
+            &AnchorTotals {
+                total_chars: 6,
+                total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
+            },
+        );
+        assert_eq!(out, "abcdef X");
     }
 }
