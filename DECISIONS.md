@@ -1,5 +1,27 @@
 # Architecture Decisions
 
+## 2026-12-11: Voice-insert final paste resolves a mid-word press after the word in progress
+
+### Status
+
+**Accepted** — commits 46e816d4 (word-end snap in `snap_to_word_boundary`) + 1c7d0a8d (word-granularity flag + after-the-word rule in `token_fraction`).
+
+### Context
+
+After the 2026-12-08 word-timeline fix, a press whose clip anchor landed INSIDE a word's audio span still spliced the token mid-word: `token_fraction` interpolated the press to a character strictly inside the containing span's char range — it can never resolve past the span it lands in — and `snap_to_word_boundary`, the only recovery, scanned just 5 chars forward for whitespace, so any word with more than 5 characters remaining (or end-of-text) kept the raw mid-word index. Runtime evidence (Parakeet TDT final): press 25256 ms resolved to span 45/45 ("selling?") at char 226/232, splicing "…se [[Link]] lling?" where the paste belonged after "selling?". Live placement was already correct for a structural reason: `resolve_placement` uses a different rule — the last word with `start_ms <= anchor` wins and the token goes to its `char_end`, so mid-word presses land after the word in progress. Clocks were consistent (press anchor and word timeline share the processed-clip clock); the flaw was purely the resolution rule.
+
+### Decision
+
+- **Word-granularity flag on the final timeline** (`AudioChunkSpan.word_granularity`, set in `tile_timed_rows`): a row whose char range has no internal whitespace is a word row — model word timestamps, and single-word segment rows count. Multi-word segment rows and whole-chunk fallback spans stay unflagged.
+- **After-the-word rule in `token_fraction`**: for a flagged span, a press with `press_ms >= span.audio_start_ms` resolves to `span.char_end` (after the word in progress); a press in the pause before it resolves to `span.char_start` — the separator riding with the row, i.e. after the previous word, identical to the live rule's gap behavior. Unflagged spans keep intra-span interpolation.
+- **Word-end snap backstop** (`snap_to_word_boundary`; `splice_tokens_with_timeline` is its only caller, so this stays final-path-only): when the 5-char whitespace scan fails and the raw index sits strictly inside an ASCII word/punctuation run (a word character continues to its left), walk forward up to `WORD_END_SCAN` (16) chars to the run's end — next whitespace or end-of-text — and insert there. CJK runs bail to the raw index (deliberate no-op, pinned by the CJK test), as do runs that do not terminate within the window (URLs).
+
+### Reconsider when
+
+- **Whisper-final users** (multi-word segment rows) still ride interpolation + the snap backstop, so a press can land one word off inside a long segment. If they report residual placement errors, request word-or-finer timestamps from the whisper backend and let `tile_timed_rows` flag them — the splice needs no further change.
+- **A press at a word's exact audio start** now resolves after that word (live parity). If presses at exact boundaries start misplacing one word forward, tighten the branch to `press_ms > span.audio_start_ms`.
+- **Live-as-final mode** (`live_captions_as_transcription`) still has no timeline (`LiveFinalOutcome::LiveText` yields `chunk_timeline: None`) and rides the linear clip fraction — carry-over of the existing reconsider bullet below; the fix there is flowing `stream_anchor_ms` + `DisplayBase` words into the final splice.
+
 ## 2026-12-11: Voice-insert live placement maps presses through stream word timings
 
 ### Status

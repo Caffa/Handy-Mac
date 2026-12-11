@@ -1,5 +1,19 @@
 # Handy-Fork Learning Log
 
+## Voice-insert final paste split a word: mid-span interpolation + 5-char snap failure (2026-12-11)
+
+### Problem
+
+- A voice-insert token placed correctly in the live captions spliced MID-WORD in the final paste — the link landed inside a word it should have followed. Runtime evidence (Parakeet TDT 0.6B v2 final, session s-20261211T151625.517Z): the splice log line `voice-insert: press=25256ms pad=0ms span=45/45 char=226/232 fraction=0.974` against a text ending "…got away with selling?" produced "…with se [[Link]] lling?" where the paste belonged after "selling?".
+
+### Root cause
+
+- Two compounding rules in the final splice (`voice_insert/splice.rs`). (1) `token_fraction`'s containing-span rule interpolated the press INSIDE the last word's audio span to a character strictly inside that span's char range — a press inside span N can never resolve past N, and pressing as you finish a word lands inside its span (TDT end times stretch into trailing audio; VAD emission latency shifts `clip_anchor_ms` early within the clip clock). (2) `snap_to_word_boundary`'s recovery scanned only 5 chars forward for whitespace, so any word with more than 5 characters remaining (or end-of-text, as here: "lling?") let the raw mid-word index stand. Live placement never had this hole because `resolve_placement` uses a different rule — after the last word with `start_ms <= anchor`. Clocks were NOT the problem: press anchor and word timeline share the processed-clip clock (pad 0), and the 2026-12-08 linear-fraction bug was already fixed for this run.
+
+### Fix
+
+- Two commits, tests-first, final path only (live_placement untouched; 976 lib tests, +8): `snap_to_word_boundary` now walks the ASCII word/punctuation run forward (≤ `WORD_END_SCAN` = 16 chars) to its end — next whitespace or end-of-text — when the raw index sits strictly inside a run; CJK runs and unterminated runs (URLs) keep the raw index, preserving the deliberate CJK no-op (46e816d4). `AudioChunkSpan` gained `word_granularity` (set in `tile_timed_rows` for rows whose char range has no internal whitespace — single-word segment rows count; multi-word segment rows and whole-chunk fallbacks do not), and `token_fraction` resolves a press inside a flagged span to `char_end` — the after-the-word-in-progress rule, live parity with `resolve_placement` — while gap presses keep the separator behavior and segment rows keep interpolation with the snap as backstop (1c7d0a8d).
+
 ## Voice-insert token lands at the FRONT of live captions: committed-prefix char meter vs stream word timings (2026-12-11)
 
 ### Problem
