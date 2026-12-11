@@ -86,11 +86,14 @@ pub struct AudioChunkSpan {
     pub audio_end_ms: u64,
     pub char_start: usize,
     pub char_end: usize,
-    /// The span covers exactly one word (its char range has no internal
-    /// whitespace): the model emitted a word-level timestamp. A press inside
-    /// the span's audio resolves after that word (`char_end` — live parity
-    /// with `resolve_placement` in `live_placement.rs`) instead of
-    /// interpolating within it; segment/whole-chunk spans keep interpolation.
+    /// The row text is a single word: the trimmed row text has no internal
+    /// whitespace and the script spaces its words (an unspaced-script row —
+    /// a whole CJK or Thai sentence — is not one word). The span's char
+    /// range itself includes the leading separator, which rides with the
+    /// following row. A press inside the span's audio resolves after that
+    /// word (`char_end` — live parity with `resolve_placement` in
+    /// `live_placement.rs`) instead of interpolating within it;
+    /// segment/whole-chunk spans keep interpolation.
     pub word_granularity: bool,
 }
 
@@ -732,11 +735,12 @@ mod tests {
 
     #[test]
     fn zero_total_chars_falls_back_to_time_anchor() {
-        // total_chars == 0 → fraction from ms: 250/1000 = 0.25 → 0.25 × 7
-        // chars of "ab cdef" = 1.75 → char 2, the separating whitespace, so
-        // the snap places the token right there.
+        // total_chars == 0 → fraction from ms: 250/1000 = 0.25 → 0.25 × 9
+        // chars of "abcde fgh" = 2.25 → char 2, inside "abcde", where the
+        // whitespace snap finds the space at 5. A broken ms fallback
+        // resolves to char 0 ("T abcde fgh"), so this discriminates.
         let out = splice_tokens(
-            "ab cdef",
+            "abcde fgh",
             &[token("T", 0, 250)],
             &AnchorTotals {
                 total_chars: 0,
@@ -745,7 +749,7 @@ mod tests {
                 leading_pad_ms: 0,
             },
         );
-        assert_eq!(out, "ab T cdef");
+        assert_eq!(out, "abcde T fgh");
     }
 
     #[test]
@@ -1186,6 +1190,30 @@ mod tests {
         assert_eq!(idx, 1);
         let (idx, _) = span_for_press(&spans, 0).unwrap();
         assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn token_fraction_interpolates_within_unflagged_spans() {
+        // Intra-span interpolation, pinned directly on `token_fraction`:
+        // the press maps linearly into the containing span's char range,
+        // normalized against the last span's char end.
+        let timeline = ChunkTimeline {
+            spans: vec![span(0, 5_000, 0, 3), span(5_000, 10_000, 3, 6)],
+        };
+        let totals = clip_totals(10_000, 0);
+        let press = |clip_anchor_ms: u64| InjectedToken {
+            text: "T".to_string(),
+            chars_anchor: 0,
+            ms_anchor: 0,
+            clip_anchor_ms: Some(clip_anchor_ms),
+            stream_anchor_ms: None,
+        };
+        // 25% into span A → char 1 of 6.
+        let early = token_fraction(&press(1_250), &totals, Some(&timeline));
+        assert!((early - 1.0 / 6.0).abs() < 1e-12);
+        // 98% into span A → char 3 (saturates at char_end) → 0.5.
+        let late = token_fraction(&press(4_900), &totals, Some(&timeline));
+        assert!((late - 0.5).abs() < 1e-12);
     }
 
     #[test]

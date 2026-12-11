@@ -1,5 +1,5 @@
 use crate::audio_toolkit::{
-    chunking::{join_transcripts_with_spans, Chunker},
+    chunking::{is_unspaced, join_transcripts_with_spans, Chunker},
     constants, detect_output_language, process_transcription_text, OutputLanguageEvidence,
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
@@ -3461,6 +3461,9 @@ fn tile_timed_rows(
             .saturating_add(t1)
             .max(audio_start.saturating_add(1));
         prev_audio_end = audio_end;
+        // No whitespace because the script writes without spaces (a whole
+        // CJK or Thai sentence can be one row): that is not a single word.
+        let unspaced_script = word.iter().any(|c| c.is_alphanumeric() && is_unspaced(*c));
         spans.push(AudioChunkSpan {
             audio_start_ms: audio_start,
             audio_end_ms: audio_end,
@@ -3468,8 +3471,9 @@ fn tile_timed_rows(
             char_end,
             // A row whose trimmed text has no internal whitespace is a word
             // row: the splice resolves presses inside its audio after that
-            // word. Multi-word segment rows keep interpolation.
-            word_granularity: !word.iter().any(|c| c.is_whitespace()),
+            // word. Multi-word segment rows and unspaced-script rows
+            // (CJK/Thai) keep interpolation.
+            word_granularity: !word.iter().any(|c| c.is_whitespace()) && !unspaced_script,
         });
     }
     Some(spans)
@@ -5756,6 +5760,27 @@ mod tests {
     }
 
     #[test]
+    fn transcript_spans_keeps_unspaced_script_rows_unflagged() {
+        // A whole CJK sentence is one whitespace-free row but not one word:
+        // unspaced-script rows keep interpolation, so the after-the-word
+        // rule must not fire for them.
+        let segments = Transcript {
+            text: "你好世界这是测试文本".to_string(),
+            timestamp_kind: TimestampKind::Segment,
+            segments: vec![Segment {
+                text: "你好世界这是测试文本".to_string(),
+                t0_ms: 0,
+                t1_ms: 5_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spans = transcript_spans(&segments, "你好世界这是测试文本", 0, 0).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].word_granularity);
+    }
+
+    #[test]
     fn transcript_spans_none_for_untimed_and_empty_inputs() {
         // Untimed timestamp kind.
         let untimed = Transcript {
@@ -5891,6 +5916,80 @@ mod tests {
             Some(&timeline),
         );
         assert_eq!(out, "alpha beta gamma [[T]] delta epsilon");
+    }
+
+    #[test]
+    fn voice_insert_unspaced_script_press_interpolates_proportionally() {
+        // A press inside a whole-sentence CJK segment must interpolate
+        // proportionally (as before the word-granularity flag), not jump to
+        // the segment's end: 2000/5000 → char 4 of the 10-char row.
+        let transcript = Transcript {
+            text: "你好世界这是测试文本".to_string(),
+            timestamp_kind: TimestampKind::Segment,
+            segments: vec![Segment {
+                text: "你好世界这是测试文本".to_string(),
+                t0_ms: 0,
+                t1_ms: 5_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (_text, _, spans) = join_chunks_with_spans(vec![(transcript, (0, 0))]);
+        let timeline = spans.map(|spans| ChunkTimeline { spans }).unwrap();
+        let totals = AnchorTotals {
+            total_chars: 0,
+            total_ms: 0,
+            total_clip_ms: Some(5_000),
+            leading_pad_ms: 0,
+        };
+        let tokens = [InjectedToken {
+            text: "[[T]]".to_string(),
+            chars_anchor: 0,
+            ms_anchor: 0,
+            clip_anchor_ms: Some(2_000),
+            stream_anchor_ms: None,
+        }];
+        let out =
+            splice_tokens_with_timeline("你好世界这是测试文本", &tokens, &totals, Some(&timeline));
+        assert_eq!(out, "你好世界 [[T]] 这是测试文本");
+    }
+
+    #[test]
+    fn voice_insert_mid_word_press_lands_after_that_word() {
+        // Production-shaped after-word check: a press inside a long word's
+        // audio (real word rows through `join_chunks_with_spans`) resolves
+        // after that word — the interpolation+snap backstop alone would
+        // splice mid-word on a word this long.
+        let transcript = timed_transcript(
+            "one incomprehensibilities indeed",
+            vec![
+                word("one", 0, 300),
+                word("incomprehensibilities", 400, 1_400),
+                word("indeed", 1_600, 2_000),
+            ],
+        );
+        let (_text, _, spans) = join_chunks_with_spans(vec![(transcript, (0, 0))]);
+        let timeline = spans.map(|spans| ChunkTimeline { spans }).unwrap();
+        let totals = AnchorTotals {
+            total_chars: 0,
+            total_ms: 0,
+            total_clip_ms: Some(2_000),
+            leading_pad_ms: 0,
+        };
+        let tokens = [InjectedToken {
+            text: "[[T]]".to_string(),
+            chars_anchor: 0,
+            ms_anchor: 0,
+            clip_anchor_ms: Some(500),
+            stream_anchor_ms: None,
+        }];
+        let out = splice_tokens_with_timeline(
+            "one incomprehensibilities indeed",
+            &tokens,
+            &totals,
+            Some(&timeline),
+        );
+        assert_eq!(out, "one incomprehensibilities [[T]] indeed");
     }
 
     #[test]

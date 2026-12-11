@@ -342,7 +342,7 @@ static UNSPACED: Lazy<Regex> = Lazy::new(|| {
     .unwrap()
 });
 
-fn is_unspaced(c: char) -> bool {
+pub(crate) fn is_unspaced(c: char) -> bool {
     UNSPACED.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
