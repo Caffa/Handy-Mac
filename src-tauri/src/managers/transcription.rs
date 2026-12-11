@@ -5781,6 +5781,32 @@ mod tests {
     }
 
     #[test]
+    fn transcript_spans_flags_latin_with_fullwidth_punct_and_korean_rows() {
+        // The `is_alphanumeric() &&` half of the unspaced-script gate:
+        // fullwidth CJK punctuation is unspaced per the regex but is not
+        // alphanumeric, so a Latin word followed by it (`OK。`) stays a
+        // flagged word row and the after-the-word rule applies. Korean is
+        // likewise not in the unspaced-script set (it writes with spaces),
+        // so a Korean row stays flagged too.
+        for text in ["OK。", "한국어"] {
+            let segments = Transcript {
+                text: text.to_string(),
+                timestamp_kind: TimestampKind::Segment,
+                segments: vec![Segment {
+                    text: text.to_string(),
+                    t0_ms: 0,
+                    t1_ms: 1_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let spans = transcript_spans(&segments, text, 0, 0).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].word_granularity, "row {text:?} must stay flagged");
+        }
+    }
+
+    #[test]
     fn transcript_spans_none_for_untimed_and_empty_inputs() {
         // Untimed timestamp kind.
         let untimed = Transcript {
