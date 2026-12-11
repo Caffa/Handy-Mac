@@ -86,6 +86,12 @@ pub struct AudioChunkSpan {
     pub audio_end_ms: u64,
     pub char_start: usize,
     pub char_end: usize,
+    /// The span covers exactly one word (its char range has no internal
+    /// whitespace): the model emitted a word-level timestamp. A press inside
+    /// the span's audio resolves after that word (`char_end` — live parity
+    /// with `resolve_placement` in `live_placement.rs`) instead of
+    /// interpolating within it; segment/whole-chunk spans keep interpolation.
+    pub word_granularity: bool,
 }
 
 /// The chunking of one finished transcription, in order: per-chunk
@@ -451,20 +457,34 @@ fn token_fraction(
             .expect("checked above")
             .saturating_add(totals.leading_pad_ms);
         if let Some((idx, span)) = span_for_press(&timeline.spans, press_ms) {
-            let span_len_ms = span.audio_end_ms.saturating_sub(span.audio_start_ms);
-            let into_ms = press_ms.saturating_sub(span.audio_start_ms);
-            let intra = if span_len_ms == 0 {
-                // Zero audio width: collapse to the span's start char.
-                0.0
+            // Word-granularity span: live parity with `resolve_placement`
+            // (live_placement.rs). A press inside the word's audio resolves
+            // after the word in progress (`char_end`); a press in the pause
+            // before it resolves to the span's `char_start` — the separator
+            // that rides with this row, i.e. after the previous word.
+            let target_char = if span.word_granularity {
+                if press_ms >= span.audio_start_ms {
+                    span.char_end
+                } else {
+                    span.char_start
+                }
             } else {
-                (into_ms as f64 / span_len_ms as f64).min(1.0)
+                // Segment/whole-chunk span: interpolate the press across the
+                // span's chars (behavior unchanged).
+                let span_len_ms = span.audio_end_ms.saturating_sub(span.audio_start_ms);
+                let into_ms = press_ms.saturating_sub(span.audio_start_ms);
+                let intra = if span_len_ms == 0 {
+                    // Zero audio width: collapse to the span's start char.
+                    0.0
+                } else {
+                    (into_ms as f64 / span_len_ms as f64).min(1.0)
+                };
+                let span_chars = span.char_end.saturating_sub(span.char_start);
+                // Zero char width: round(anything × 0) = 0, so this collapses
+                // to `char_start` on its own — an empty transcript chunk keeps
+                // the press at its zero-width boundary.
+                (span.char_start + (intra * span_chars as f64).round() as usize).min(span.char_end)
             };
-            let span_chars = span.char_end.saturating_sub(span.char_start);
-            // Zero char width: round(anything × 0) = 0, so this collapses to
-            // `char_start` on its own — an empty transcript chunk keeps the
-            // press at its zero-width boundary.
-            let target_char =
-                (span.char_start + (intra * span_chars as f64).round() as usize).min(span.char_end);
             if let Some(last) = timeline.spans.last() {
                 if last.char_end > 0 {
                     let fraction = target_char as f64 / last.char_end as f64;
@@ -1092,6 +1112,21 @@ mod tests {
             audio_end_ms,
             char_start,
             char_end,
+            word_granularity: false,
+        }
+    }
+
+    /// A word-granularity span: the row's char range has no internal
+    /// whitespace (the model emitted a word-level timestamp).
+    fn word_span(
+        audio_start_ms: u64,
+        audio_end_ms: u64,
+        char_start: usize,
+        char_end: usize,
+    ) -> AudioChunkSpan {
+        AudioChunkSpan {
+            word_granularity: true,
+            ..span(audio_start_ms, audio_end_ms, char_start, char_end)
         }
     }
 
@@ -1469,5 +1504,93 @@ mod tests {
             },
         );
         assert_eq!(out, "abcdef X");
+    }
+
+    // --- Word-granularity spans: after-the-word resolution (live parity) ---
+
+    #[test]
+    fn word_granularity_span_resolves_mid_span_press_after_the_word() {
+        // Live parity (`resolve_placement`): a press inside a word's audio
+        // span lands after the word in progress — no intra-span
+        // interpolation. The repro shape: pressing as "selling?" finishes
+        // (press ⅓ into the span) must append after the word, which the
+        // interpolated char 226 got wrong.
+        let base = "He would not fix this problem. He only ever talked to his wife, which did nothing. So she was not sorry. She had saved herself. Could he promise that his wife would never try to sell her again when clearly she got away with selling?";
+        let timeline = ChunkTimeline {
+            spans: vec![
+                word_span(0, 25_000, 0, 223),
+                word_span(25_100, 25_568, 223, 232),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            base,
+            &[InjectedToken {
+                text: "[[Link]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(25_256),
+                stream_anchor_ms: None,
+            }],
+            &clip_totals(27_592, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, format!("{base} [[Link]]"));
+    }
+
+    #[test]
+    fn word_granularity_mid_word_press_lands_after_that_word() {
+        // A press inside a long word goes after THAT word — even when the
+        // word-end snap alone could not rescue it: the interpolated raw
+        // index (char 5) sits more than WORD_END_SCAN chars from the word's
+        // end, so the snap would bail and splice mid-word. The
+        // word-granularity flag resolves the press to the word's `char_end`
+        // instead.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                word_span(0, 100, 0, 3),
+                word_span(200, 1_200, 3, 25),
+                word_span(1_300, 1_400, 25, 32),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "one incomprehensibilities indeed",
+            &[InjectedToken {
+                text: "TOKEN".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(300),
+                stream_anchor_ms: None,
+            }],
+            &clip_totals(1_400, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one incomprehensibilities TOKEN indeed");
+    }
+
+    #[test]
+    fn word_granularity_gap_press_keeps_the_separator() {
+        // A press in the pause BEFORE a word span keeps the separator
+        // behavior: it resolves after the previous word, same as the live
+        // rule's last-word-with-start-≤-anchor.
+        let timeline = ChunkTimeline {
+            spans: vec![
+                word_span(0, 300, 0, 3),
+                word_span(600, 800, 3, 6),
+                word_span(1_200, 1_500, 6, 12),
+            ],
+        };
+        let out = splice_tokens_with_timeline(
+            "one to three",
+            &[InjectedToken {
+                text: "[[T]]".to_string(),
+                chars_anchor: 0,
+                ms_anchor: 0,
+                clip_anchor_ms: Some(550),
+                stream_anchor_ms: None,
+            }],
+            &clip_totals(1_500, 0),
+            Some(&timeline),
+        );
+        assert_eq!(out, "one [[T]] to three");
     }
 }

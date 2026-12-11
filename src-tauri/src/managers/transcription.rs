@@ -3355,6 +3355,8 @@ fn join_chunks_with_spans(
                     audio_end_ms: chunk_samples_to_ms(*end),
                     char_start: chars.start,
                     char_end: chars.end,
+                    // Whole-chunk span: interpolate presses across it.
+                    word_granularity: false,
                 }]
             })
         })
@@ -3464,6 +3466,10 @@ fn tile_timed_rows(
             audio_end_ms: audio_end,
             char_start,
             char_end,
+            // A row whose trimmed text has no internal whitespace is a word
+            // row: the splice resolves presses inside its audio after that
+            // word. Multi-word segment rows keep interpolation.
+            word_granularity: !word.iter().any(|c| c.is_whitespace()),
         });
     }
     Some(spans)
@@ -5676,6 +5682,8 @@ mod tests {
         assert_eq!(spans[1].char_start, 5);
         assert_eq!(spans[1].char_end, 10);
         assert_eq!(spans.last().unwrap().char_end, "alpha beta".chars().count());
+        // Word rows carry the flag the splice's after-the-word rule keys on.
+        assert!(spans.iter().all(|span| span.word_granularity));
     }
 
     #[test]
@@ -5722,6 +5730,29 @@ mod tests {
         assert_eq!(spans[1].audio_end_ms, 2_000);
         assert_eq!(spans[1].char_start, 3);
         assert_eq!(spans[1].char_end, 7);
+        // Single-word segment rows are word-granularity too: a press inside
+        // their audio resolves after that word.
+        assert!(spans.iter().all(|span| span.word_granularity));
+    }
+
+    #[test]
+    fn transcript_spans_flag_word_vs_segment_rows() {
+        // A multi-word segment row keeps interpolation, so it is NOT flagged
+        // word-granularity — the after-the-word rule keys on the flag.
+        let segments = Transcript {
+            text: "one two three".to_string(),
+            timestamp_kind: TimestampKind::Segment,
+            segments: vec![Segment {
+                text: "one two three".to_string(),
+                t0_ms: 0,
+                t1_ms: 1_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spans = transcript_spans(&segments, "one two three", 0, 0).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].word_granularity);
     }
 
     #[test]
@@ -5916,6 +5947,10 @@ mod tests {
         assert_eq!(gamma.audio_end_ms, 20_000);
         assert_eq!(gamma.char_start, 6);
         assert_eq!(gamma.char_end, text.chars().count());
+        // Mixed timeline: the word row is flagged, the whole-chunk fallback
+        // span is not.
+        assert!(spans[0].word_granularity);
+        assert!(!gamma.word_granularity);
     }
 }
 
