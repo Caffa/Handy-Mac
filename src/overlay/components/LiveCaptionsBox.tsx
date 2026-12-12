@@ -128,12 +128,16 @@ export const LiveCaptionsBox = React.memo(
       }, [syncScroll, segments, text, notice, overlayScale, flipForBottom]);
 
       // Content-height changes without a prop change (font settling, window
-      // resize reflow) re-pin via the scrollport's own resize observations.
+      // resize reflow) re-pin via resize observations. The scrollport's box
+      // freezes at the max-height clamp, so a content-only resize fires on
+      // the inner wrapper — observe both targets (disconnect() clears both).
       useEffect(() => {
         const el = scrollRef.current;
         if (!el || typeof ResizeObserver === "undefined") return;
         const observer = new ResizeObserver(() => syncScroll());
         observer.observe(el);
+        const content = el.firstElementChild;
+        if (content) observer.observe(content);
         return () => observer.disconnect();
       }, [syncScroll]);
 
