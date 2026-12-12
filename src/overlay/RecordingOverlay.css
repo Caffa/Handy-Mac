@@ -613,8 +613,11 @@
     516px * var(--overlay-scale)
   ); /* 3x the visualizer width (172px) */
   max-width: 90vw;
-  max-height: 80vh; /* Limit to 80% of viewport height */
-  overflow-y: auto; /* Allow scrolling for long text */
+  /* The card itself never scrolls (see .transcription-preview-scroll):
+     overflow: hidden keeps the rounded corners clipping the scrollport, and
+     the absolutely-positioned .countdown-progress stays pinned to THIS
+     card's bottom edge instead of riding the scrolled content. */
+  overflow: hidden;
   padding: calc(16px * var(--overlay-scale)) calc(24px * var(--overlay-scale));
   font-size: calc(20px * var(--overlay-scale));
   font-family:
@@ -638,6 +641,16 @@
   pointer-events: auto; /* Allow interaction */
   z-index: 9999;
   display: block;
+}
+
+/* Scrollport inside the router preview card: carries the scroll ceiling the
+   card used to own (80vh). Content scrolls inside the stable card frame, so
+   descendant selectors under .transcription-preview keep matching (the
+   content moved one layer deeper; all existing selectors are descendant
+   combinators — no child combinators to break). */
+.transcription-preview-scroll {
+  max-height: 80vh;
+  overflow-y: auto;
 }
 
 /* Clickable text preview (during countdown) */

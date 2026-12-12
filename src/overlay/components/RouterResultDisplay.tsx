@@ -150,82 +150,89 @@ export function RouterResultDisplay({
 
   return (
     <div
-      ref={previewRef}
       dir={direction}
       className={`transcription-preview ${isEditing ? "editing" : ""} ${routerResult ? "has-result" : ""} ${isFadingOut ? "fade-out" : ""}`}
       style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
-      onScroll={handlePreviewScroll}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
     >
-      {routerResult ? (
-        <div className="router-result">
-          {routerResult.success ? (
-            <div className="router-success">
-              <div className="handler-cards">
-                {parseHandlerNames(routerResult.summary).map(
-                  (handlerName, idx) => (
-                    <div key={idx} className="handler-card">
-                      <span className="handler-icon">
-                        {getHandlerIcon(handlerName)}
-                      </span>
-                      <span className="handler-label">{handlerName}</span>
-                    </div>
-                  ),
-                )}
+      {/* Scrollport layer (mirrors LiveCaptionsBox's split): the card below
+          never scrolls, so the absolutely-positioned countdown bar stays
+          pinned to the card's bottom edge even on >80vh transcripts. */}
+      <div
+        ref={previewRef}
+        className="transcription-preview-scroll"
+        onScroll={handlePreviewScroll}
+      >
+        {routerResult ? (
+          <div className="router-result">
+            {routerResult.success ? (
+              <div className="router-success">
+                <div className="handler-cards">
+                  {parseHandlerNames(routerResult.summary).map(
+                    (handlerName, idx) => (
+                      <div key={idx} className="handler-card">
+                        <span className="handler-icon">
+                          {getHandlerIcon(handlerName)}
+                        </span>
+                        <span className="handler-label">{handlerName}</span>
+                      </div>
+                    ),
+                  )}
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="router-error">
-              <div className="result-icon">❌</div>
-              <div className="result-message">
-                {routerResult.error ||
-                  t("overlay.routerError", "Routing failed")}
+            ) : (
+              <div className="router-error">
+                <div className="result-icon">❌</div>
+                <div className="result-message">
+                  {routerResult.error ||
+                    t("overlay.routerError", "Routing failed")}
+                </div>
               </div>
-            </div>
-          )}
-        </div>
-      ) : isEditing ? (
-        <div className="edit-container">
-          <textarea
-            ref={textareaRef}
-            className="transcription-edit"
-            value={editedText}
-            onChange={(e) => onEditedTextChange(e.target.value)}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                e.preventDefault();
-                onSendEdited();
-              }
-            }}
-            onBlur={() => {
-              // Focus lock: refocus if still in editing mode
-              if (isEditing) {
-                setTimeout(() => textareaRef.current?.focus(), 10);
-              }
-            }}
-            placeholder={t("overlay.editPlaceholder", "Edit your text...")}
-            dir={direction}
-          />
-          <div className="edit-buttons">
-            <button className="edit-cancel-button" onClick={onCancelEdit}>
-              {t("overlay.cancel", "Cancel")}
-            </button>
-            <button className="edit-send-button" onClick={onSendEdited}>
-              {t("overlay.send", "Send")}
-            </button>
+            )}
           </div>
-        </div>
-      ) : (
-        <div
-          className="transcription-text-preview"
-          onClick={onTranscriptionClick}
-          title={t("overlay.clickToEdit", "Click to edit")}
-        >
-          {transcriptionPreview}
-        </div>
-      )}
+        ) : isEditing ? (
+          <div className="edit-container">
+            <textarea
+              ref={textareaRef}
+              className="transcription-edit"
+              value={editedText}
+              onChange={(e) => onEditedTextChange(e.target.value)}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  onSendEdited();
+                }
+              }}
+              onBlur={() => {
+                // Focus lock: refocus if still in editing mode
+                if (isEditing) {
+                  setTimeout(() => textareaRef.current?.focus(), 10);
+                }
+              }}
+              placeholder={t("overlay.editPlaceholder", "Edit your text...")}
+              dir={direction}
+            />
+            <div className="edit-buttons">
+              <button className="edit-cancel-button" onClick={onCancelEdit}>
+                {t("overlay.cancel", "Cancel")}
+              </button>
+              <button className="edit-send-button" onClick={onSendEdited}>
+                {t("overlay.send", "Send")}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className="transcription-text-preview"
+            onClick={onTranscriptionClick}
+            title={t("overlay.clickToEdit", "Click to edit")}
+          >
+            {transcriptionPreview}
+          </div>
+        )}
+      </div>
 
       {/* Countdown progress bar */}
       {countdown > 0 && !isEditing && !routerResult && (
