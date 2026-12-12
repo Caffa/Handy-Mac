@@ -30,8 +30,12 @@ import { computeCaptionGrowRequest } from "./captionSegments";
 
 // Under-clamp invariant: whatever the box measures while still growing
 // under the screen clamp, the grow request fed back as the viewport always
-// leaves the scrollport TALLER than the measured box — scrolling must never
-// engage while the panel is still growing (the clamp is the only bound).
+// leaves the scrollport room for the measured box PLUS one incoming caption
+// line (18·1.4·s px) — scrolling must never engage while the panel is
+// still growing. Post-grow headroom is 40·s slack − 8·s margin − 2 border
+// = 32·s − 2 px, more than the 25.2·s line step at every supported scale
+// (s ≥ 0.75), so an intermediate line wrap can neither flash the
+// .overflowing fade nor jitter the bottom pin before the grow lands.
 {
   for (const measured of [40, 100, 300, 600]) {
     for (const scale of [0.75, 1, 1.5, 2]) {
@@ -42,10 +46,11 @@ import { computeCaptionGrowRequest } from "./captionSegments";
           scale,
           reserve,
         );
+        const oneLine = 18 * 1.4 * scale;
         assert.ok(
-          maxHeight > measured,
-          `scrollport ${maxHeight}px must exceed measured box ${measured}px ` +
-            `(scale=${scale}, reserve=${reserve})`,
+          maxHeight >= measured + oneLine,
+          `scrollport ${maxHeight}px must fit measured box ${measured}px ` +
+            `+ one line (${oneLine}px) (scale=${scale}, reserve=${reserve})`,
         );
       }
     }

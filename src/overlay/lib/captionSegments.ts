@@ -351,9 +351,15 @@ export function sliceCaptionTail(
 }
 
 /** CSS px of headroom requested above the measured box height so the next
- * word does not immediately re-trigger a resize. Moved from
- * useCaptionPanelGrow so the grow request math lives in one testable place. */
-const HEIGHT_SLACK_UNIT = 32;
+ * word does not immediately re-trigger a resize, sized to leave the
+ * scrollport more than one caption line of headroom after each grow lands:
+ * post-grow scrollport headroom is 40·s − 8·s (edge margin) − 2 (border) =
+ * 32·s − 2 px, which exceeds the 18·1.4·s = 25.2·s line step for all
+ * supported scales (s ≥ 0.75), so an intermediate line wrap during growth
+ * never overflows the clamp (no .overflowing fade flash, no pin jitter).
+ * Moved from useCaptionPanelGrow so the grow request math lives in one
+ * testable place. */
+const HEIGHT_SLACK_UNIT = 40;
 
 /**
  * Height request (CSS px) for the grown overlay panel: measured box height +

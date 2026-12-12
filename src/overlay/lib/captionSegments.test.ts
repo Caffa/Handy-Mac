@@ -549,10 +549,11 @@ const fromWords = (words: Array<[string, boolean]>) =>
 }
 
 // ── computeCaptionGrowRequest (overlay grow request) ──
+// Slack 40: the request exceeds the old (slack-32) values by 8·s.
 {
-  assert.equal(computeCaptionGrowRequest(300, 1, 80), 412);
-  assert.equal(computeCaptionGrowRequest(300, 1, 292), 624);
-  assert.equal(computeCaptionGrowRequest(300, 2, 80), 524);
+  assert.equal(computeCaptionGrowRequest(300, 1, 80), 420);
+  assert.equal(computeCaptionGrowRequest(300, 1, 292), 632);
+  assert.equal(computeCaptionGrowRequest(300, 2, 80), 540);
 }
 
 // ── shouldGrowCaptionPanel (grow trigger gate, box-height baseline) ──
