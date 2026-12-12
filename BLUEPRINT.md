@@ -2,7 +2,7 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-12-11
+updated: 2026-12-12
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
@@ -14,6 +14,14 @@ discord_channel: https://discord.com/channels/1529123294631166223
 - Voice-insert work (HTTP token API, audio-time final-paste anchors, router-mode live-captions fix, and 2026-12-11 word-timing live placement — tokens now land at the spoken position in live captions via the `stream_anchor_ms` press anchor + `splice_display_with_words`, instead of splicing to the front; 46e816d4 + 1c7d0a8d close the final-paste half — a press inside a word's span now resolves after that word, no more mid-word splices) carried on the main line via feature/voice-insert-api being an ancestor of the merged sync branch — pending on-device QA: token placement in tinyasr live captions AND in the final paste (press while finishing a long word), router-mode captions, joint router→normal transition.
 
 ## Log
+
+### 2026-12-12 — Live captions auto-scroll at the screen clamp (router confirming preview pinned too)
+
+Pamela reported live captions clipping the newest words once the panel hit its max height — "stopped expanding and it hit the limit" — in both the router transcription window and the normal view, "not scrolling anymore". Investigation (`research/live-captions-max-height-no-autoscroll-investigation.md`) found there was NO scroll mechanism at all: the design relied on the `computeCaptionWordCap` 12-words-per-line estimate to slice old words so the tail fits, but at the Rust window clamp (`overlay_window_height_for_state`, `monitor_h − OVERLAY_TOP_OFFSET`) the cap recomputed the same constant forever, under-reserved box padding, and the real box wraps at ≈11–13 words/line at its 600·s min-width — the sliced tail rendered 1–4 lines taller than the visible region and the window clipped it (newest words, top-anchored). Not a sync regression: the cap machinery is fork-built (Dec 7–10); before Dec 7 there was no max-height state at all, which is why it "used to work". Router confirming preview had a second instance: `max-height: 80vh; overflow-y: auto` with nothing ever driving scrollTop. Fix (frontend-only; upstream `d6c20be2` scroll pattern ported): pure helpers in `src/overlay/lib/captionScroll.ts` (+32 unit assertions incl. a rest-plus-one-line under-clamp invariant); `LiveCaptionsBox` rebuilt as 3 layers — outer card (click-through, sheen intact) → `.live-captions-scroll` scrollport (`max-height: calc(100vh − reserve·s − 8·s − 2)`, `overflow-y: hidden` = programmatic scrollport, scrollbars hidden) → `.live-captions-content` (unconstrained; carries the forwarded `captionBoxRef` so `useCaptionPanelGrow` still measures intrinsic height — bottom-anchored 280·s mount < 292·s reserve would starve growth at 0px if it measured the capped scrollport); unconditional bottom pin (`useLayoutEffect` + `ResizeObserver` on scrollport AND content) — no pinnedRef because the box is pointer-events:none; `.overflowing` top-fade mask only while actually overflowing. `RouterResultDisplay` got the interactive variant (upstream `pinnedRef` + `isScrolledNearBottom`; effect deps deliberately exclude the 100ms `countdown` tick so scrolling up during the 2s countdown is never yanked; edit round-trip re-pins; result cards open at top) with `.countdown-progress` moved to the non-scrolling outer card after deep review (it rode up mid-text on >80vh transcripts). Deep review also forced `HEIGHT_SLACK_UNIT` 32→40 in captionSegments.ts: post-grow scrollport headroom was `24·s − 2` < one line step `25.2·s`, flashing the fade + 2–4px jitter on every line wrap during growth. Two-tier review: analytic PASS; deep REQUEST-CHANGES → 3 fix commits (adac9571, 1ae1ac74, 0be6fbe1). 8 commits ebc1eb7c..0be6fbe1 pushed to origin/sync/upstream-2026-12; `bun test src/overlay/lib/`, `bun run build`, lint delta 0 vs the 49 pre-existing i18next errors.
+
+Next: rebuild + reinstall (scripts/build-reinstall.sh), then on-device QA: a long dictation past the screen clamp in Top AND Bottom positions (newest words stay pinned at the bottom, older lines fade off the top, clicks pass through); router mode with a long prompt → confirming preview opens scrolled to the bottom, manual scroll-up holds during the countdown, Cancel-edit re-pins to bottom.
+
+https://discord.com/channels/1486966847810043924/1581235273256407163
 
 ### 2026-12-11 — Voice-insert final paste no longer splits words (word-end snap + after-the-word rule)
 
