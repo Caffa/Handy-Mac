@@ -129,7 +129,9 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.5);
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: calc(12px * var(--overlay-scale));
-  padding: calc(8px * var(--overlay-scale)) calc(12px * var(--overlay-scale));
+  /* Padding lives on the inner .live-captions-content so the middle
+     .live-captions-scroll layer measures pure content against its clamp. */
+  padding: 0;
   opacity: 1;
   z-index: 9998;
   font-size: calc(18px * var(--overlay-scale));
@@ -180,6 +182,37 @@
 .live-captions-box.overlay-position-bottom {
   top: auto;
   bottom: calc(292px * var(--overlay-scale));
+}
+
+/* Programmatic scrollport inside the caption card. The max-height mirrors
+   computeCaptionScrollMaxHeightPx (../lib/captionScroll.ts): window height
+   minus the box's window reserve (top offset / bottom-anchored pill region,
+   via --caption-box-reserve-px), the edge margin, and the card border — so
+   the newest words PIN to the bottom edge instead of clipping at the clamp.
+   overflow-y: hidden keeps it a JS-scrolled port: no visible scrollbars
+   ever, and the box stays click-through (pointer-events: none holds). */
+.live-captions-scroll {
+  max-height: max(
+    0px,
+    calc(
+      100vh - (var(--caption-box-reserve-px, 80px) * var(--overlay-scale)) -
+        (var(--caption-box-edge-margin-px, 8px) * var(--overlay-scale)) -
+        var(--caption-box-border-px, 2px)
+    )
+  );
+  overflow-y: hidden;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.live-captions-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.live-captions-content {
+  box-sizing: border-box;
+  padding: calc(8px * var(--overlay-scale)) calc(12px * var(--overlay-scale));
 }
 
 /* Voice-insert tokens ([[...]] wikilinks, brackets stripped, alias applied)

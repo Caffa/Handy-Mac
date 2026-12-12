@@ -9,15 +9,29 @@
  * spans (alias-resolved, brackets stripped); everything else renders exactly
  * as before.
  *
- * Scope: Pure presentational — no state or side effects beyond i18n.
+ * Scope: Presentational with a scroll layer — the only state is the
+ * overflow flag driving the top-edge fade, and the only side effects are
+ * the unconditional bottom-pin syncs (see ../lib/captionScroll).
  *
  * Glide applies to word-path tentative segments only. `captions-streaming`
  * enables the sweep.
  */
-import React from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { splitTokenSpans } from "../lib/tokenText";
 import type { CaptionSegment } from "../lib/captionSegments";
+import {
+  CAPTION_BOX_BORDER_PX,
+  CAPTION_BOX_EDGE_MARGIN_PX,
+  isScrollOverflowing,
+  resolveCaptionBoxReservePx,
+} from "../lib/captionScroll";
 
 interface LiveCaptionsBoxProps {
   /** Transcribed text; omitted when the box shows a loading notice. */
@@ -95,32 +109,81 @@ export const LiveCaptionsBox = React.memo(
 
       const hasTentative = segments?.some((s) => s.isTentative) ?? false;
 
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const [overflowing, setOverflowing] = useState(false);
+      const reservePx = resolveCaptionBoxReservePx(flipForBottom);
+
+      // Unconditional bottom pin: the box is pointer-events: none (the user
+      // can never scroll it), so every sync re-anchors the scrollport to the
+      // newest words and refreshes the overflow flag for the top-edge fade.
+      const syncScroll = useCallback(() => {
+        const el = scrollRef.current;
+        if (!el) return;
+        setOverflowing(isScrollOverflowing(el.scrollHeight, el.clientHeight));
+        el.scrollTop = el.scrollHeight;
+      }, []);
+
+      useLayoutEffect(() => {
+        syncScroll();
+      }, [syncScroll, segments, text, notice, overlayScale, flipForBottom]);
+
+      // Content-height changes without a prop change (font settling, window
+      // resize reflow) re-pin via the scrollport's own resize observations.
+      useEffect(() => {
+        const el = scrollRef.current;
+        if (!el || typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(() => syncScroll());
+        observer.observe(el);
+        return () => observer.disconnect();
+      }, [syncScroll]);
+
       return (
         <div
-          ref={ref}
           dir={direction}
           className={`live-captions-box fade-in ${isRouter ? "routing-mode" : ""}${flipForBottom ? " overlay-position-bottom" : ""}${hasTentative || streaming ? " captions-streaming" : ""}`}
-          style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
+          style={
+            {
+              "--overlay-scale": overlayScale,
+              "--caption-box-reserve-px": `${reservePx}px`,
+              "--caption-box-edge-margin-px": `${CAPTION_BOX_EDGE_MARGIN_PX}px`,
+              "--caption-box-border-px": `${CAPTION_BOX_BORDER_PX}px`,
+            } as React.CSSProperties
+          }
           role="status"
           aria-live="polite"
           aria-label="Live transcription"
         >
-          {streaming && (
-            <span
-              className="live-captions-indicator"
-              aria-label={t("overlay.liveIndicator")}
-            >
-              <span className="live-captions-dot" aria-hidden="true" />
-              <span className="live-captions-label">{t("overlay.live")}</span>
-            </span>
-          )}
-          {notice ? (
-            <span className="live-captions-loading">{notice}</span>
-          ) : segments?.length ? (
-            renderCaptionSegments(segments)
-          ) : text ? (
-            renderCaptionText(text)
-          ) : null}
+          <div
+            ref={scrollRef}
+            className={`live-captions-scroll${overflowing ? " overflowing" : ""}`}
+          >
+            {/* The forwarded ref must sit on this UNCONSTRAINED wrapper, not
+                the capped scrollport above: useCaptionPanelGrow's
+                ResizeObserver measures intrinsic content height — the
+                bottom-anchored initial window (280·s px) is shorter than the
+                292·s px reserve, so a scrollport measurement would read 0
+                and starve panel growth. */}
+            <div ref={ref} className="live-captions-content">
+              {streaming && (
+                <span
+                  className="live-captions-indicator"
+                  aria-label={t("overlay.liveIndicator")}
+                >
+                  <span className="live-captions-dot" aria-hidden="true" />
+                  <span className="live-captions-label">
+                    {t("overlay.live")}
+                  </span>
+                </span>
+              )}
+              {notice ? (
+                <span className="live-captions-loading">{notice}</span>
+              ) : segments?.length ? (
+                renderCaptionSegments(segments)
+              ) : text ? (
+                renderCaptionText(text)
+              ) : null}
+            </div>
+          </div>
         </div>
       );
     },
