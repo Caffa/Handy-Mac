@@ -9,9 +9,10 @@
  * Scope: Presentational with callback props — no internal state management.
  * Dependencies: i18n for translations.
  */
-import React from "react";
+import React, { useCallback, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { commands } from "@/bindings";
+import { isScrolledNearBottom } from "../lib/captionScroll";
 import type { RouterResultEvent } from "../hooks/useOverlayState";
 
 /// Handler icon mapping
@@ -95,6 +96,47 @@ export function RouterResultDisplay({
     return `${seconds}s`;
   };
 
+  // Scroll pin state for the preview scrollport (see ../lib/captionScroll):
+  // pinned while the user is at/near the bottom, false once they scroll up
+  // past one caption line to read older text.
+  const previewRef = useRef<HTMLDivElement>(null);
+  const pinnedRef = useRef(true);
+  const prevPreviewRef = useRef<string>("");
+  const wasEditingRef = useRef<boolean>(false);
+
+  const handlePreviewScroll = useCallback(() => {
+    const el = previewRef.current;
+    if (!el) return;
+    pinnedRef.current = isScrolledNearBottom(
+      el.scrollHeight,
+      el.scrollTop,
+      el.clientHeight,
+    );
+  }, []);
+
+  // Re-anchor the preview on content changes. Keyed deliberately on
+  // [transcriptionPreview, isEditing, routerResult] and NOT countdown:
+  // the countdown re-renders every 100ms and must never yank the scroll.
+  useLayoutEffect(() => {
+    if (
+      transcriptionPreview !== prevPreviewRef.current ||
+      (wasEditingRef.current && !isEditing)
+    ) {
+      pinnedRef.current = true;
+    }
+    prevPreviewRef.current = transcriptionPreview;
+    wasEditingRef.current = isEditing;
+
+    const el = previewRef.current;
+    if (!el) return;
+    if (routerResult) {
+      // Result cards read from the top.
+      el.scrollTop = 0;
+    } else if (!isEditing && transcriptionPreview && pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [transcriptionPreview, isEditing, routerResult]);
+
   // Mouse passthrough handlers for macOS overlay click-through.
   // When the mouse enters the interactive preview area, the overlay must accept
   // mouse events so the user can click/scroll/interact. When the mouse leaves,
@@ -108,9 +150,11 @@ export function RouterResultDisplay({
 
   return (
     <div
+      ref={previewRef}
       dir={direction}
       className={`transcription-preview ${isEditing ? "editing" : ""} ${routerResult ? "has-result" : ""} ${isFadingOut ? "fade-out" : ""}`}
       style={{ "--overlay-scale": overlayScale } as React.CSSProperties}
+      onScroll={handlePreviewScroll}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
     >
