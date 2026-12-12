@@ -210,6 +210,23 @@
   display: none;
 }
 
+/* Signal clipped older lines at the top only while actually overflowing
+   (ported from upstream .stext-cap.overflowing): resting under-clamp text
+   stays crisp, and masking the inner scrollport keeps the card border and
+   backdrop-filter sharp. */
+.live-captions-scroll.overflowing {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 calc(20px * var(--overlay-scale))
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 calc(20px * var(--overlay-scale))
+  );
+}
+
 .live-captions-content {
   box-sizing: border-box;
   padding: calc(8px * var(--overlay-scale)) calc(12px * var(--overlay-scale));
