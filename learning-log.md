@@ -1,5 +1,21 @@
 # Handy-Fork Learning Log
 
+## Live captions clipped at the screen clamp: no scroll mechanism below the grow equilibrium (2026-12-12)
+
+### Problem
+
+- Long dictations eventually stopped growing the overlay panel (the screen clamp binds) and from then on the newest caption words clipped at the window edge with no recovery — the box just kept eating words into an invisible region. The router's confirming preview had the same shape of problem in miniature: a >80vh transcript rendered with the newest text below the fold of `.transcription-preview`'s own `max-height: 80vh; overflow-y: auto`, and nothing ever scrolled it.
+
+### Root cause
+
+- An equilibrium gap between the panel-grow machinery and the screen clamp. `computeCaptionWordCap` slices the rendered tail using a frozen 12-words-per-line estimate (an average at the box's min width — never exact), and the panel only grows while the clamp allows. Once the window hits the screen clamp, the box's `height: auto; overflow: hidden` let the content simply overflow past the clipped edge: there was no scrollport anywhere in the caption DOM, so the estimate's error landed on invisible words. The router preview had scrollability but no scroll driver — its scrollTop sat at 0 forever. Investigation memo: `research/live-captions-max-height-no-autoscroll-investigation.md` (untracked scratch).
+
+### Fix
+
+- Four commits, tests-first where pure. (1) `src/overlay/lib/captionScroll.ts` + tests: the scrollport max-height math (`computeCaptionScrollMaxHeightPx` = viewport − reserve·s − edge margin·s − border, floor 0), the reserve selector (`resolveCaptionBoxReservePx`, 80 top / 292 bottom from overlayView), a >1px overflow test, and a 16px bottom-pin test — with an under-clamp invariant test proving the scrollport always exceeds the measured box while `computeCaptionGrowRequest` still fits under the clamp (ebc1eb7c). (2) LiveCaptionsBox grew two wrapper layers: `.live-captions-scroll` (capped programmatic scrollport, `overflow-y: hidden` so no scrollbar ever shows and `pointer-events: none` keeps the box click-through) and `.live-captions-content` (the box's old padding moved here). `syncScroll` sets `scrollTop = scrollHeight` unconditionally after content/scale/layout changes and on ResizeObserver ticks; `overflowing` drives an upstream-ported `.overflowing` top-edge fade so clipped older lines fade instead of hard-clipping (4de44b2d, b40bddce). (3) RouterResultDisplay got the interactive variant: `handlePreviewScroll` maintains a `pinnedRef` via `isScrolledNearBottom`, and one `useLayoutEffect` keyed on `[transcriptionPreview, isEditing, routerResult]` — deliberately NOT the 100ms `countdown` — re-pins to bottom on new text or an edit round-trip, jumps to top when a result arrives, and leaves the user alone while they scroll up reading (3e690c4b).
+- Critical wiring detail: the forwarded `captionBoxRef` (observed by `useCaptionPanelGrow`'s ResizeObserver) had to move to the UNCONSTRAINED `.live-captions-content` wrapper, never the capped scrollport. In the bottom-anchored layout the initial window is 280·s px but the reserve is 292·s px, so a scrollport measurement at spawn would read `max-height: 0` — panel growth would starve at zero forever.
+- Pin discipline split: the caption box is `pointer-events: none`, so the user can never scroll it — no `pinnedRef` there, every sync pins unconditionally. The router preview is interactive (`pointer-events: auto` with mouse-passthrough toggles), so it needs the upstream pinnedRef pattern (`.stext-cap` in upstream `RecordingOverlay.tsx`) or every re-render would yank the reader back down.
+
 ## Voice-insert final paste split a word: mid-span interpolation + 5-char snap failure (2026-12-11)
 
 ### Problem
