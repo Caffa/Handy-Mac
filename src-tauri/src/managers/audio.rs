@@ -1313,7 +1313,7 @@ impl AudioRecordingManager {
                 capture.last_batch_invoke_ms.store(now, Ordering::Relaxed);
 
                 // Capture the session generation at spawn time; a later re-arm
-                // (cancel→record, stop, USB cycling) bumps it and makes this
+                // (stop, cancel, next session arm) bumps it and makes this
                 // in-flight decode stale before it ever folds into the seam.
                 let generation_at_spawn = capture_generation.load(Ordering::Acquire);
 
@@ -4153,21 +4153,23 @@ impl Drop for StreamingDecodeGuard {
     }
 }
 
-/// Truncate a sample buffer to its last `window` samples, prepending `pad`
-/// zero samples when truncation occurred (a short lead-in so a window that
-/// starts mid-word still decodes the boundary word). Returns a copy of the
-/// buffer unchanged when it already fits the window.
 /// Returns `true` when a batch-fallback decode spawned in a previous capture
 /// generation can no longer be folded into the current seam. `capture_generation`
 /// bumps on every session edge *before* `arm_capture` resets the seam, both at
 /// the fresh-sink arm (`new AudioSink` → `arm_capture`) and the standing-capture
 /// arm, so the next session's generation is already current the moment the seam
 /// is empty — there is no poison window in which a stale decode can follow a
-/// fresh `on_decode`.
-pub(crate) fn stale_fallback_decode(spawn_generation: u64, current_generation: u64) -> bool {
+/// fresh `on_decode`. On the standing-capture arm a nanosecond claim→load
+/// straddle across the arm's fetch_add can in theory fold idle-warm content
+/// after a reset; pre-existing, content trivial in practice.
+fn stale_fallback_decode(spawn_generation: u64, current_generation: u64) -> bool {
     spawn_generation != current_generation
 }
 
+/// Truncate a sample buffer to its last `window` samples, prepending `pad`
+/// zero samples when truncation occurred (a short lead-in so a window that
+/// starts mid-word still decodes the boundary word). Returns a copy of the
+/// buffer unchanged when it already fits the window.
 fn window_tail(buffer: &[f32], window: usize, pad: usize) -> Vec<f32> {
     if buffer.len() <= window {
         return buffer.to_vec();

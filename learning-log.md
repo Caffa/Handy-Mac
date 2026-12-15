@@ -1,5 +1,20 @@
 # Handy-Fork Learning Log
 
+## Live captions from a cancelled recording leaked into the next session's overlay (2026-12-15)
+
+### Problem
+
+- After cancelling a recording and starting a new one, live captions from the cancelled session could appear (folded into) the next session's overlay seam, poisoning the fresh caption stream.
+
+### Root cause
+
+- A batch-fallback decode task could still be in flight across the cancel → re-arm boundary. It passed its post-transcribe cancel check only *after* the next session's start had cleared the cancel flag, while the re-arm reset the seam — the stale decode then folded its (cancelled-session) text into the freshly emptied seam.
+
+### Fix
+
+- Commit bc5b2b83 gates the batch-fallback decode on `capture_generation` at three points: at spawn time, at task start, and immediately before `on_decode`. Combined with the bump-before-reset invariant at both arm sites (fresh-sink arm via `new AudioSink` → `arm_capture`, and the standing-capture arm), a cancelled session's in-flight decode is recognized as stale and dropped before it can fold into the next session's seam.
+- Documented exceptions: `set_router_attached`'s mid-session seam reset stays un-gated, since that is a same-session protocol flip and the race window is negligible; USB stream restart (`start/stop_microphone_stream`) bumps nothing, so the gate is inert there and same-session captions continue uninterrupted.
+
 ## Live captions clipped at the screen clamp: no scroll mechanism below the grow equilibrium (2026-12-12)
 
 ### Problem
