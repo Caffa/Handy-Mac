@@ -1203,6 +1203,11 @@ impl AudioRecordingManager {
             Mutex::new(crate::fallback_captions::FallbackCaptionsSeam::new()),
         );
 
+        // Hoisted above `on_audio` so the closure can clone it. Bumps on every
+        // session edge (fresh-sink arm, standing-capture arm, stop, cancel) and
+        // always before the seam reset; see `stale_fallback_decode`.
+        let capture_generation = Arc::new(AtomicU64::new(0));
+
         let on_levels: LevelCallback = {
             let app_handle = app.clone();
             Arc::new(move |levels| utils::emit_levels(&app_handle, &levels))
@@ -1221,6 +1226,7 @@ impl AudioRecordingManager {
             let batch_buffer = Arc::clone(&batch_buffer);
             let fallback_seam = Arc::clone(&fallback_seam);
             let app_handle = app.clone();
+            let capture_generation = Arc::clone(&capture_generation);
             let seam = Arc::new(StreamingSeamState::new(
                 app_handle.clone(),
                 Arc::clone(&capture),
@@ -1306,6 +1312,11 @@ impl AudioRecordingManager {
                 }
                 capture.last_batch_invoke_ms.store(now, Ordering::Relaxed);
 
+                // Capture the session generation at spawn time; a later re-arm
+                // (cancel→record, stop, USB cycling) bumps it and makes this
+                // in-flight decode stale before it ever folds into the seam.
+                let generation_at_spawn = capture_generation.load(Ordering::Acquire);
+
                 // This closure runs on the sink's delivery thread, so spawn a
                 // blocking task to keep transcription off audio capture.
                 let app_handle = app_handle.clone();
@@ -1313,12 +1324,24 @@ impl AudioRecordingManager {
                 let tm = Arc::clone(&tm);
                 let fallback_seam = Arc::clone(&fallback_seam);
                 let capture_in_flight = Arc::clone(&capture);
+                let capture_generation = Arc::clone(&capture_generation);
                 tauri::async_runtime::spawn_blocking(move || {
                     // Clear the in-flight flag on every exit path, including
                     // early returns and panics.
                     let _decode_guard = StreamingDecodeGuard(capture_in_flight);
                     if cancel_flag.load_flag() {
                         debug!("[STREAM-CB] Skipping streaming transcription (blocking) — cancellation requested");
+                        return;
+                    }
+                    // A generation bump during the blocking wait (cancel →
+                    // re-arm, stop, USB re-open) means this decode no longer
+                    // belongs to any live seam; drop before transcript work.
+                    let current_generation_at_start = capture_generation.load(Ordering::Acquire);
+                    if stale_fallback_decode(generation_at_spawn, current_generation_at_start) {
+                        debug!(
+                            "[SEAM] stale decode dropped (generation {} → {})",
+                            generation_at_spawn, current_generation_at_start
+                        );
                         return;
                     }
 
@@ -1343,6 +1366,18 @@ impl AudioRecordingManager {
                         Ok(result) if !result.text.is_empty() => {
                             if cancel_flag.load_flag() {
                                 debug!("[STREAM-CB] Discarding streaming transcription result — cancelled");
+                                return;
+                            }
+                            let current_generation_at_decode =
+                                capture_generation.load(Ordering::Acquire);
+                            if stale_fallback_decode(
+                                generation_at_spawn,
+                                current_generation_at_decode,
+                            ) {
+                                debug!(
+                                    "[SEAM] stale decode dropped (generation {} → {})",
+                                    generation_at_spawn, current_generation_at_decode
+                                );
                                 return;
                             }
                             // Seam: fold the window reading into the
@@ -1476,7 +1511,7 @@ impl AudioRecordingManager {
             cached_device: Arc::new(Mutex::new(None)),
             standing_active: Arc::new(AtomicBool::new(false)),
             recording_active: Arc::new(AtomicBool::new(false)),
-            capture_generation: Arc::new(AtomicU64::new(0)),
+            capture_generation,
             device_monitor: Arc::new(Mutex::new(None)),
             device_monitor_stop: Arc::new(Mutex::new(None)),
             prev_input_devices: Arc::new(Mutex::new(Vec::new())),
@@ -4122,6 +4157,17 @@ impl Drop for StreamingDecodeGuard {
 /// zero samples when truncation occurred (a short lead-in so a window that
 /// starts mid-word still decodes the boundary word). Returns a copy of the
 /// buffer unchanged when it already fits the window.
+/// Returns `true` when a batch-fallback decode spawned in a previous capture
+/// generation can no longer be folded into the current seam. `capture_generation`
+/// bumps on every session edge *before* `arm_capture` resets the seam, both at
+/// the fresh-sink arm (`new AudioSink` → `arm_capture`) and the standing-capture
+/// arm, so the next session's generation is already current the moment the seam
+/// is empty — there is no poison window in which a stale decode can follow a
+/// fresh `on_decode`.
+pub(crate) fn stale_fallback_decode(spawn_generation: u64, current_generation: u64) -> bool {
+    spawn_generation != current_generation
+}
+
 fn window_tail(buffer: &[f32], window: usize, pad: usize) -> Vec<f32> {
     if buffer.len() <= window {
         return buffer.to_vec();
@@ -4180,6 +4226,24 @@ mod tests {
         let custom_id = "custom/my-streaming-model.gguf";
         assert!(should_attach_router(custom_id, |id| id == custom_id));
         assert!(!should_attach_router(custom_id, |_| false));
+    }
+
+    #[test]
+    fn stale_fallback_decode_same_generation_is_not_stale() {
+        assert!(!stale_fallback_decode(7, 7));
+    }
+
+    #[test]
+    fn stale_fallback_decode_generation_bump_is_stale() {
+        // bump-before-arm: the session that spawned the decode ended, so the
+        // seam generation advanced and the late decode must not fold in.
+        assert!(stale_fallback_decode(7, 8));
+    }
+
+    #[test]
+    fn stale_fallback_decode_direction_independent_is_stale() {
+        // Fail safe for any mismatch, including a skipped/desynced counter.
+        assert!(stale_fallback_decode(8, 7));
     }
 
     #[test]
