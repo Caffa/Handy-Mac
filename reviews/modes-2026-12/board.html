@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Handy modes board — 2026-12</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; background: #14161a; color: #e6e8eb;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 4px; }
+  code { background: #232730; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  .muted { color: #8b93a1; }
+  .slug { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    color: #8b93a1; font-weight: 400; margin-left: 4px; }
+  .summary { margin: 6px 0 0; color: #b9c2d0; }
+  .mode { margin: 26px 0; padding: 18px; background: #1b1e24; border: 1px solid #2a2f39;
+    border-radius: 12px; }
+  .caption { margin: 0 0 12px; color: #9aa3b2; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+  figure, .hig { margin: 0; background: #14161a; border: 1px solid #2a2f39; border-radius: 10px;
+    padding: 10px; min-width: 0; }
+  figcaption { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+    color: #8b93a1; margin-bottom: 8px; }
+  img { display: block; max-width: 100%; height: auto; border-radius: 6px;
+    background-color: #2a2f39;
+    background-image: linear-gradient(45deg, #20242c 25%, transparent 25%, transparent 75%, #20242c 75%),
+      linear-gradient(45deg, #20242c 25%, transparent 25%, transparent 75%, #20242c 75%);
+    background-size: 16px 16px; background-position: 0 0, 8px 8px; }
+  .placeholder { display: flex; align-items: center; justify-content: center; text-align: center;
+    min-height: 120px; padding: 16px; border: 1px dashed #3a4150; border-radius: 6px;
+    color: #b9c2d0; }
+  .diff { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    margin-left: 8px; vertical-align: middle; }
+  .diff.same { background: #1d3326; color: #7fe0a3; }
+  .diff.changed { background: #3a2a16; color: #ffc56b; }
+  .overall { margin: 0 0 8px; }
+  ul.violations { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  ul.violations li { background: #1b1e24; border-left: 3px solid #3a4150; border-radius: 6px;
+    padding: 8px 10px; }
+  .sev.high { border-left-color: #ff6b6b; }
+  .sev.medium { border-left-color: #ffc56b; }
+  .sev.low { border-left-color: #6bb6ff; }
+</style>
+</head>
+<body>
+<h1>Handy modes board — 2026-12</h1>
+<p class="summary">Generated 2026-12-20T06:45:31.491Z · monthly capture of the live Handy.app windows · pixelmatch vs <code>reviews/modes-baseline/</code></p>
+<p class="summary">HIG: 5 violation(s) — high 3, medium 1, low 1 · reviewed 2026-12-20T06:44:29.739Z</p>
+<section class="mode">
+  <h2>Main window <span class="slug">main-window</span> <span class="diff same">no baseline</span></h2>
+  <p class="caption">Settings window (label `main`) captured as-is: sidebar + whichever section the app is currently showing (General after a fresh launch; the active section is in-memory state and is not forced).</p>
+  <div class="cols">
+    <figure class="shot">
+      <figcaption>Baseline</figcaption>
+      <div class="placeholder">baseline — first run<br><span class="muted">review, then <code>bun scripts/modes-board.ts --promote</code></span></div>
+    </figure>
+    <figure class="shot">
+      <figcaption>Current (2026-12)</figcaption>
+      <img src="main-window.png" alt="current main-window">
+    </figure>
+    <div class="hig">
+      <figcaption>HIG notes <span class="muted">(qwen3-vl)</span></figcaption>
+      <p class="overall">Violations in touch target size for interactive icons and arbitrary color usage in logo.</p>
+<ul class="violations"><li class="sev high"><strong>Touch target size</strong> — Star icons (favorite buttons) and trash icons (delete buttons) have height less than 44px<br><span class="muted">→ Increase the height of interactive icons to at least 44px</span></li>
+<li class="sev low"><strong>Color usage</strong> — The 'handy' logo uses an arbitrary hex color instead of a semantic color<br><span class="muted">→ Replace the logo color with a system semantic color (e.g., .pink)</span></li></ul>
+    </div>
+  </div>
+  <p class="muted" style="font-size:12px">window #180675 (680x570), window capture (-l, no shadow)</p>
+</section>
+<section class="mode">
+  <h2>Recording overlay <span class="slug">recording-overlay</span> <span class="diff same">no baseline</span></h2>
+  <p class="caption">Always-on-top overlay (label `recording_overlay`): status pill + visualizer; live captions appear when speech is picked up.</p>
+  <div class="cols">
+    <figure class="shot">
+      <figcaption>Baseline</figcaption>
+      <div class="placeholder">baseline — first run<br><span class="muted">review, then <code>bun scripts/modes-board.ts --promote</code></span></div>
+    </figure>
+    <figure class="shot">
+      <figcaption>Current (2026-12)</figcaption>
+      <img src="recording-overlay.png" alt="current recording-overlay">
+    </figure>
+    <div class="hig">
+      <figcaption>HIG notes <span class="muted">(qwen3-vl)</span></figcaption>
+      <p class="overall">The recording overlay has critical issues with the close button size and visual hierarchy, and a medium issue with color usage.</p>
+<ul class="violations"><li class="sev high"><strong>Touch target size</strong> — The close button (X) is too small (about 20px in diameter) and does not meet the 44px minimum height requirement for interactive elements.<br><span class="muted">→ Increase the close button size to at least 44px by 44px.</span></li>
+<li class="sev high"><strong>Visual hierarchy</strong> — The close button (X) is important but is not visually prominent due to its small size, which violates the visual hierarchy principle.<br><span class="muted">→ Make the close button larger (at least 44px) and/or use a different visual treatment to make it stand out.</span></li>
+<li class="sev medium"><strong>Color usage</strong> — The pink color used for the icon and close button is an arbitrary hex value and should be replaced with a semantic color (e.g., NSColor.systemPink).<br><span class="muted">→ Replace the pink color with the system color NSColor.systemPink.</span></li></ul>
+    </div>
+  </div>
+  <p class="muted" style="font-size:12px">window #180678 (800x280), window capture (-l, alpha kept); started via &quot;ctrl_right+command_right+y&quot;, cancelled via &quot;command_left+escape&quot;</p>
+</section>
+<section class="mode">
+  <h2>Skipped modes</h2>
+  <ul><li><strong>settings-view</strong> — skipped: No separate settings window or route: tray Settings calls show_main_window() (src-tauri/src/lib.rs) and the main window renders the settings sidebar. Captured as main-window.</li></ul>
+</section>
+<footer class="summary" style="font-size:12px">
+  Promote reviewed captures to the baseline (manual only): <code>bun scripts/modes-board.ts --promote</code> ·
+  HIG: <code>bun run review:hig --input reviews/modes-current --output reviews/modes-2026-12/hig.json</code> then <code>bun scripts/modes-board.ts --board-only</code>
+</footer>
+</body>
+</html>

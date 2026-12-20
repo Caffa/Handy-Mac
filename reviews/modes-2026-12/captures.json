@@ -1,0 +1,14 @@
+[
+  {
+    "slug": "main-window",
+    "ok": true,
+    "note": "window #180675 (680x570), window capture (-l, no shadow)",
+    "file": "/Users/caffae/Local-Projects-2026/Handy-Fork/stable-handy/reviews/modes-2026-12/main-window.png"
+  },
+  {
+    "slug": "recording-overlay",
+    "ok": true,
+    "note": "window #180678 (800x280), window capture (-l, alpha kept); started via \"ctrl_right+command_right+y\", cancelled via \"command_left+escape\"",
+    "file": "/Users/caffae/Local-Projects-2026/Handy-Fork/stable-handy/reviews/modes-2026-12/recording-overlay.png"
+  }
+]

@@ -2,14 +2,14 @@
 /**
  * Apple HIG Review Script
  *
- * Feeds Loki reference screenshots to a local vision LLM (Ollama) for
+ * Feeds the modes-board captures to a local vision LLM (Ollama) for
  * evaluation against Apple Human Interface Guidelines.
  *
  * Usage:
  *   bun scripts/hig-review.ts                   # Process all screenshots
  *   bun scripts/hig-review.ts --limit 3         # Process only first 3 screenshots
  *   bun scripts/hig-review.ts --model llava     # Use a specific model
- *   bun scripts/hig-review.ts --input <dir>     # Screenshot dir (default .loki/reference)
+ *   bun scripts/hig-review.ts --input <dir>     # Screenshot dir (default reviews/modes-current)
  *   bun scripts/hig-review.ts --output <path>   # Final report path (default .loki/hig-review.json)
  *
  * Relative --input/--output paths are resolved against the current directory.
@@ -38,7 +38,7 @@ import { join, resolve } from "node:path";
 // ── Configuration ──────────────────────────────────────────────────────────
 
 const PROJECT_ROOT = resolve(import.meta.dir, "..");
-const DEFAULT_INPUT_DIR = join(PROJECT_ROOT, ".loki", "reference");
+const DEFAULT_INPUT_DIR = join(PROJECT_ROOT, "reviews", "modes-current");
 const DEFAULT_OUTPUT_FILE = join(PROJECT_ROOT, ".loki", "hig-review.json");
 const OLLAMA_URL = "http://localhost:11434";
 const DEFAULT_MODEL = "qwen3-vl";
@@ -293,7 +293,7 @@ function getScreenshots(screenshotsDir: string): string[] {
   if (!existsSync(screenshotsDir)) {
     console.error(`Screenshots directory not found: ${screenshotsDir}`);
     console.error(
-      "Run `bun run test:visual` to generate Loki reference screenshots first.",
+      "Run `bun scripts/modes-board.ts` first to capture reviews/modes-current.",
     );
     process.exit(1);
   }
