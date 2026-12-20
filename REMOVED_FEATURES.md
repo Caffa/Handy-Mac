@@ -84,3 +84,16 @@ After the removal:
 - `cargo check` and `cargo build` pass in `src-tauri`.
 - `tsc --noEmit` passes for the frontend.
 - ESLint reports no new errors in the files touched by this port.
+
+## Visual Widget Regression Tests (Storybook + Loki) — removed 2026-12-20
+
+- **What it was:** Storybook stories for the UI primitives and overlay VisualizerBars, with Loki screenshot baselines in `.loki/reference` and the `bun run storybook` / `build-storybook` / `test:visual` / `test:visual:update` scripts.
+- **Why removed:** Widget-level visual regression was superseded by the app-level modes board review (run monthly, not weekly); the monthly HIG step now covers the same ground. The baselines were 5 months stale and drifted with Chrome rendering, not app code.
+- **Files changed:**
+  - `package.json` — removed the Storybook/Loki scripts, the `loki` config key, and devDependencies `storybook`, `@storybook/*`, `loki`, `eslint-plugin-storybook`; `bun.lock` and `.nix/bun.nix` regenerated.
+  - `.storybook/main.cjs`, `.storybook/preview.tsx` — deleted.
+  - `src/components/ui/{Badge,Button,Input,Slider,ToggleSwitch}.stories.tsx`, `src/overlay/components/VisualizerBars.stories.tsx` — deleted.
+  - `eslint.config.js` — removed the `eslint-plugin-storybook` import and flat preset.
+  - `vite.config.ts` — removed the Storybook doc link comment.
+  - `.gitignore` — removed the `storybook`/Loki output entries.
+  - `.loki/reference` and `.loki/hig-review.json` are kept for now; `bun run review:hig` (app-level captures, monthly) is the replacement.

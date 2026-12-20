@@ -22,10 +22,6 @@
     "check:translations": "bun scripts/check-translations.ts",
     "check:i18n-coverage": "bun scripts/check-i18n-coverage.ts",
     "postinstall": "bun scripts/check-nix-deps.ts",
-    "storybook": "storybook dev -p 6006",
-    "build-storybook": "storybook build",
-    "test:visual": "loki",
-    "test:visual:update": "loki update",
     "lint:css": "stylelint \"src/**/*.css\"",
     "lint:css:fix": "stylelint \"src/**/*.css\" --fix",
     "review:hig": "bun scripts/hig-review.ts"
@@ -60,10 +56,6 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
     "@playwright/test": "^1.58.0",
-    "@storybook/addon-a11y": "8.6.18",
-    "@storybook/addon-essentials": "8.6.18",
-    "@storybook/addon-interactions": "8.6.18",
-    "@storybook/react-vite": "8.6.18",
     "@tauri-apps/cli": "^2.10.0",
     "@types/node": "^24.9.1",
     "@types/react": "^18.3.26",
@@ -76,25 +68,12 @@
     "@vitest/coverage-v8": "^4.1.10",
     "eslint": "^9.39.1",
     "eslint-plugin-i18next": "^6.1.3",
-    "eslint-plugin-storybook": "0.11.0",
-    "loki": "0.35.1",
     "playwright": "^1.61.1",
     "prettier": "^3.6.2",
-    "storybook": "8.6.18",
     "stylelint": "17.14.0",
     "stylelint-config-standard": "40.0.0",
     "typescript": "~5.6.3",
     "vite": "^6.4.1",
     "vitest": "^4.1.10"
-  },
-  "loki": {
-    "configurations": {
-      "chrome.local": {
-        "target": "chrome.app",
-        "width": 1440,
-        "height": 900,
-        "deviceScaleFactor": 2
-      }
-    }
   }
 }
