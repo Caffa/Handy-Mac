@@ -172,10 +172,7 @@
    margin-block: 0 drops the 4px top margin the flip makes meaningless. */
 .recording-overlay.overlay-position-bottom {
   position: fixed;
-  top: auto;
-  bottom: calc(216px * var(--overlay-scale));
-  left: 0;
-  right: 0;
+  inset: auto 0 calc(216px * var(--overlay-scale));
   margin-block: 0;
 }
 
@@ -200,8 +197,7 @@
         var(--caption-box-border-px, 2px)
     )
   );
-  overflow-y: hidden;
-  overflow-x: hidden;
+  overflow: hidden;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
