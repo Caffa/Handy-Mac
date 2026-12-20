@@ -6,23 +6,40 @@
  * evaluation against Apple Human Interface Guidelines.
  *
  * Usage:
- *   bun scripts/hig-review.ts              # Process all screenshots
- *   bun scripts/hig-review.ts --limit 3    # Process only first 3 screenshots
- *   bun scripts/hig-review.ts --model llava # Use a specific model
+ *   bun scripts/hig-review.ts                   # Process all screenshots
+ *   bun scripts/hig-review.ts --limit 3         # Process only first 3 screenshots
+ *   bun scripts/hig-review.ts --model llava     # Use a specific model
+ *   bun scripts/hig-review.ts --input <dir>     # Screenshot dir (default .loki/reference)
+ *   bun scripts/hig-review.ts --output <path>   # Final report path (default .loki/hig-review.json)
+ *
+ * Relative --input/--output paths are resolved against the current directory.
+ *
+ * Checkpoint/resume:
+ *   Each reviewed screenshot is appended to `<output>.partial` as one JSON object
+ *   per line as soon as it finishes. On start, entries already in the partial are
+ *   reused (keyed by filename) instead of re-reviewing. Entries that failed with
+ *   an `error` are retried. The final report is aggregated and written only at
+ *   the end, in the same JSON shape as before.
  *
  * Output:
  *   .loki/hig-review.json  — Structured JSON report
  *   stdout                  — Human-readable summary
  */
 
-import { readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import {
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  appendFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 // ── Configuration ──────────────────────────────────────────────────────────
 
 const PROJECT_ROOT = resolve(import.meta.dir, "..");
-const SCREENSHOTS_DIR = join(PROJECT_ROOT, ".loki", "reference");
-const OUTPUT_FILE = join(PROJECT_ROOT, ".loki", "hig-review.json");
+const DEFAULT_INPUT_DIR = join(PROJECT_ROOT, ".loki", "reference");
+const DEFAULT_OUTPUT_FILE = join(PROJECT_ROOT, ".loki", "hig-review.json");
 const OLLAMA_URL = "http://localhost:11434";
 const DEFAULT_MODEL = "qwen3-vl";
 const FALLBACK_MODELS = ["llava", "qwen3.5:4b", "qwen3.5:9b"];
@@ -91,10 +108,17 @@ interface ReviewReport {
 
 // ── CLI argument parsing ───────────────────────────────────────────────────
 
-function parseArgs(): { limit: number; model: string } {
+function parseArgs(): {
+  limit: number;
+  model: string;
+  inputDir: string;
+  outputFile: string;
+} {
   const args = process.argv.slice(2);
   let limit = Infinity;
   let model = DEFAULT_MODEL;
+  let inputDir = DEFAULT_INPUT_DIR;
+  let outputFile = DEFAULT_OUTPUT_FILE;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--limit" && args[i + 1]) {
@@ -103,10 +127,60 @@ function parseArgs(): { limit: number; model: string } {
     } else if (args[i] === "--model" && args[i + 1]) {
       model = args[i + 1];
       i++;
+    } else if (args[i] === "--input" && args[i + 1]) {
+      inputDir = resolve(args[i + 1]);
+      i++;
+    } else if (args[i] === "--output" && args[i + 1]) {
+      outputFile = resolve(args[i + 1]);
+      i++;
     }
   }
 
-  return { limit, model };
+  return { limit, model, inputDir, outputFile };
+}
+
+// ── Checkpoint helpers ─────────────────────────────────────────────────────
+
+function partialFilePath(outputFile: string): string {
+  return `${outputFile}.partial`;
+}
+
+/**
+ * Load finished entries from `<output>.partial` (JSONL), keyed by filename.
+ * Malformed lines (e.g. a torn write) are skipped. Entries carrying an `error`
+ * field are NOT considered done, so they get retried on the next run.
+ */
+function loadCheckpoint(outputFile: string): Map<string, ComponentReview> {
+  const path = partialFilePath(outputFile);
+  const done = new Map<string, ComponentReview>();
+  if (!existsSync(path)) return done;
+
+  let malformed = 0;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed) as ComponentReview;
+      if (entry && typeof entry.component === "string" && !entry.error) {
+        done.set(entry.component, entry);
+      }
+    } catch {
+      malformed++;
+    }
+  }
+
+  console.log(
+    `Checkpoint: ${done.size} completed entr${done.size === 1 ? "y" : "ies"} loaded from ${path}` +
+      (malformed > 0 ? ` (${malformed} malformed line(s) ignored)` : ""),
+  );
+  return done;
+}
+
+function appendCheckpoint(outputFile: string, entry: ComponentReview): void {
+  const path = partialFilePath(outputFile);
+  const needsNewline =
+    existsSync(path) && readFileSync(path, "utf8").slice(-1) !== "\n";
+  appendFileSync(path, `${needsNewline ? "\n" : ""}${JSON.stringify(entry)}\n`);
 }
 
 // ── Ollama helpers ─────────────────────────────────────────────────────────
@@ -215,21 +289,21 @@ async function findVisionModel(
 
 // ── Screenshot processing ──────────────────────────────────────────────────
 
-function getScreenshots(): string[] {
-  if (!existsSync(SCREENSHOTS_DIR)) {
-    console.error(`Screenshots directory not found: ${SCREENSHOTS_DIR}`);
+function getScreenshots(screenshotsDir: string): string[] {
+  if (!existsSync(screenshotsDir)) {
+    console.error(`Screenshots directory not found: ${screenshotsDir}`);
     console.error(
       "Run `bun run test:visual` to generate Loki reference screenshots first.",
     );
     process.exit(1);
   }
 
-  const files = readdirSync(SCREENSHOTS_DIR)
+  const files = readdirSync(screenshotsDir)
     .filter((f) => f.endsWith(".png"))
     .sort();
 
   if (files.length === 0) {
-    console.error("No PNG screenshots found in .loki/reference/");
+    console.error(`No PNG screenshots found in ${screenshotsDir}`);
     process.exit(1);
   }
 
@@ -239,8 +313,9 @@ function getScreenshots(): string[] {
 async function reviewScreenshot(
   filename: string,
   model: string,
+  screenshotsDir: string,
 ): Promise<ComponentReview> {
-  const filePath = join(SCREENSHOTS_DIR, filename);
+  const filePath = join(screenshotsDir, filename);
   const imageBuffer = readFileSync(filePath);
   const base64Image = imageBuffer.toString("base64");
 
@@ -280,7 +355,7 @@ async function reviewScreenshot(
           required: ["component", "violations", "overall"],
         },
       }),
-      signal: AbortSignal.timeout(120_000), // 2 minute timeout per image
+      signal: AbortSignal.timeout(240_000), // 4 minute timeout per image
     });
 
     if (!res.ok) {
@@ -422,7 +497,7 @@ function buildSummary(results: ComponentReview[]): ReviewReport["summary"] {
   };
 }
 
-function printSummary(report: ReviewReport): void {
+function printSummary(report: ReviewReport, outputFile: string): void {
   console.log("\n" + "═".repeat(60));
   console.log("  Apple HIG Review Report");
   console.log("═".repeat(60));
@@ -475,14 +550,19 @@ function printSummary(report: ReviewReport): void {
   }
 
   console.log("═".repeat(60));
-  console.log(`  Full report saved to: ${OUTPUT_FILE}`);
+  console.log(`  Full report saved to: ${outputFile}`);
   console.log("═".repeat(60) + "\n");
 }
 
 // ── Main ────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const { limit, model: requestedModel } = parseArgs();
+  const {
+    limit,
+    model: requestedModel,
+    inputDir,
+    outputFile,
+  } = parseArgs();
 
   // 1. Check if Ollama is running
   console.log("Checking Ollama...");
@@ -520,7 +600,7 @@ async function main(): Promise<void> {
   }
 
   // 3. Get screenshots
-  const screenshots = getScreenshots();
+  const screenshots = getScreenshots(inputDir);
   const limitedScreenshots = screenshots.slice(
     0,
     limit === Infinity ? screenshots.length : limit,
@@ -529,21 +609,41 @@ async function main(): Promise<void> {
     `Found ${screenshots.length} screenshots, processing ${limitedScreenshots.length}...`,
   );
 
-  // 4. Process each screenshot
+  // 4. Process each screenshot (reusing checkpointed results where available)
+  const checkpoint = loadCheckpoint(outputFile);
   const results: ComponentReview[] = [];
   let processed = 0;
+  let resumed = 0;
 
   for (const filename of limitedScreenshots) {
     processed++;
     const progress = `[${processed}/${limitedScreenshots.length}]`;
+
+    const cached = checkpoint.get(filename);
+    if (cached) {
+      results.push(cached);
+      resumed++;
+      console.log(
+        `${progress} ${filename} — already reviewed, skipped (${cached.violations.length} violation(s))`,
+      );
+      continue;
+    }
+
     process.stdout.write(`${progress} Reviewing ${filename}... `);
 
-    const result = await reviewScreenshot(filename, visionModel);
+    const result = await reviewScreenshot(filename, visionModel, inputDir);
+    appendCheckpoint(outputFile, result);
     results.push(result);
 
     const violationCount = result.violations.length;
     const errorFlag = result.error ? " ❌" : "";
     console.log(`${violationCount} violation(s)${errorFlag}`);
+  }
+
+  if (resumed > 0) {
+    console.log(
+      `Resumed ${resumed} screenshot(s) from checkpoint, reviewed ${processed - resumed} now.`,
+    );
   }
 
   // 5. Build report
@@ -558,11 +658,11 @@ async function main(): Promise<void> {
   };
 
   // 6. Save JSON report
-  writeFileSync(OUTPUT_FILE, JSON.stringify(report, null, 2));
-  console.log(`\nReport saved to ${OUTPUT_FILE}`);
+  writeFileSync(outputFile, JSON.stringify(report, null, 2));
+  console.log(`\nReport saved to ${outputFile}`);
 
   // 7. Print summary
-  printSummary(report);
+  printSummary(report, outputFile);
 }
 
 main().catch((err) => {
