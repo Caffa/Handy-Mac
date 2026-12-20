@@ -96,4 +96,5 @@ After the removal:
   - `eslint.config.js` — removed the `eslint-plugin-storybook` import and flat preset.
   - `vite.config.ts` — removed the Storybook doc link comment.
   - `.gitignore` — removed the `storybook`/Loki output entries.
-  - `.loki/reference` and `.loki/hig-review.json` are kept for now; `bun run review:hig` (app-level captures, monthly) is the replacement.
+  - `.loki/reference` was removed on 2026-12-20 (tracked files deleted). `.loki/hig-review.json` is legacy dirty state — do not write it; always pass `--output` explicitly.
+  - Replacement: the monthly modes board (`bun scripts/modes-board.ts` → `reviews/modes-YYYY-MM/`). `bun run review:hig` now defaults `--input` to `reviews/modes-current` (the latest modes-board captures) instead of `.loki/reference`.

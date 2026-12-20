@@ -2,7 +2,7 @@
 title: Handy (stable fork)
 one_liner: Pamela's working fork of Handy, the free offline speech-to-text Mac app, carrying local fixes for live captions, overlays, and mic watchdogs.
 status: active
-updated: 2026-12-15
+updated: 2026-12-20
 discord_channel: https://discord.com/channels/1529123294631166223
 ---
 
@@ -14,6 +14,10 @@ discord_channel: https://discord.com/channels/1529123294631166223
 - Voice-insert work (HTTP token API, audio-time final-paste anchors, router-mode live-captions fix, and 2026-12-11 word-timing live placement — tokens now land at the spoken position in live captions via the `stream_anchor_ms` press anchor + `splice_display_with_words`, instead of splicing to the front; 46e816d4 + 1c7d0a8d close the final-paste half — a press inside a word's span now resolves after that word, no more mid-word splices) carried on the main line via feature/voice-insert-api being an ancestor of the merged sync branch — pending on-device QA: token placement in tinyasr live captions AND in the final paste (press while finishing a long word), router-mode captions, joint router→normal transition.
 
 ## Log
+
+### 2026-12-20 — Modes board: monthly live-app capture + baseline diff + HIG review
+
+Built `scripts/modes-board.ts` (+ `scripts/modes-board/{macos,capture,board}.ts`) — the app-level replacement for the removed Storybook/Loki widget tests, run **monthly**. It captures the running Handy.app windows into `reviews/modes-YYYY-MM/<slug>.png`: `main-window` (the settings window, captured as-is) and `recording-overlay` (pill + visualizer). `settings-view` is skipped: tray Settings calls `show_main_window()` and the main window *is* the settings UI (verified `src-tauri/src/lib.rs`, `src/App.tsx`) — no separate settings window/route exists. Mechanics: CoreGraphics window enumeration (`Quartz` via `/usr/bin/python3`), capture `screencapture -x -o -l<windowid>` (no shadow; overlay alpha preserved so transparent regions stay transparent — region capture not needed); recording toggled by posting the user's *configured* handy_keys bindings read from `~/Library/Application Support/com.pais.handy/settings_store.json` (currently `ctrl_right+command_right+y` / `command_left+escape` — not the option+space/escape defaults), cancel verified stopped, refuses to interrupt an already-running recording, main window hidden again when the run opened it. `board.html`: inline-CSS dark single file, baseline | current | diff% (pixelmatch+pngjs devDeps) + HIG notes column from `reviews/modes-YYYY-MM/hig.json`; `--promote` copies current → `reviews/modes-baseline/` (manual only, never auto); `--board-only` rebuilds the board; `reviews/modes-current` symlinks the latest month. HIG integration: `scripts/hig-review.ts` default `--input` is now `reviews/modes-current` (was `.loki/reference`), `.loki/reference` removed; `.loki/hig-review.json` left untouched (legacy dirty state — always pass `--output`). First run 2026-12-20: 2 captures (main-window 680x570 on the History section; overlay 800x280), qwen3-vl HIG: 5 violations (3 high, 1 medium, 1 low) in 2m54s, baseline not promoted. Caveats: main-window follows whichever settings section the app is currently showing (in-memory state, not forced), and the overlay's live captions depend on ambient speech — both add legitimate diff noise between months.
 
 ### 2026-12-15 — Live captions no longer leak a cancelled recording's text into the next recording
 
