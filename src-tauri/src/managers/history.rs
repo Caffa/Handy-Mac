@@ -1219,8 +1219,8 @@ impl HistoryManager {
         let conn = self.get_connection()?;
         let count: usize =
             conn.query_row("SELECT COUNT(*) FROM transcription_history ", [], |row| {
-                row.get(0)
-            })?;
+                row.get::<_, i64>(0)
+            })? as usize;
         Ok(count)
     }
 
@@ -1775,31 +1775,31 @@ impl HistoryManager {
         let total_transcriptions: usize = conn.query_row(
             "SELECT COUNT(*) FROM transcription_history WHERE LENGTH(transcription_text) > 0",
             [],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? as usize;
 
         // Total words (space-separated count)
         let total_words: usize = conn.query_row(
             "SELECT COALESCE(SUM(LENGTH(TRIM(transcription_text)) - LENGTH(REPLACE(TRIM(transcription_text), ' ', '')) + 1), 0)
              FROM transcription_history WHERE LENGTH(transcription_text) > 0",
             [],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? as usize;
 
         // Today's transcriptions
         let today_transcriptions: usize = conn.query_row(
             "SELECT COUNT(*) FROM transcription_history WHERE LENGTH(transcription_text) > 0 AND timestamp >= ?1",
             params![today_timestamp],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? as usize;
 
         // Today's words
         let today_words: usize = conn.query_row(
             "SELECT COALESCE(SUM(LENGTH(TRIM(transcription_text)) - LENGTH(REPLACE(TRIM(transcription_text), ' ', '')) + 1), 0)
              FROM transcription_history WHERE LENGTH(transcription_text) > 0 AND timestamp >= ?1",
             params![today_timestamp],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? as usize;
 
         // Daily stats for last 30 days
         let thirty_days_ago = now - chrono::Duration::days(30);
@@ -1817,8 +1817,8 @@ impl HistoryManager {
             .query_map(params![thirty_days_ago_ts], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, usize>(1)?,
-                    row.get::<_, usize>(2)?,
+                    row.get::<_, i64>(1)? as usize,
+                    row.get::<_, i64>(2)? as usize,
                 ))
             })?
             .filter_map(|r| r.ok())
