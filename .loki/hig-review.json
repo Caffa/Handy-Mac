@@ -1,42 +1,393 @@
 {
-  "timestamp": "2026-07-17T12:12:14.864Z",
+  "timestamp": "2026-12-20T05:49:09.632Z",
   "model": "qwen3-vl",
   "totalScreenshots": 53,
-  "processedScreenshots": 2,
+  "processedScreenshots": 53,
   "results": [
     {
       "component": "chrome_local_Overlay_VisualizerBars_All_Max_Bars.png",
-      "violations": [
-        {
-          "rule": "Touch target size: interactive elements should be ≥44px height",
-          "severity": "high",
-          "description": "The visualizer bar component has a height less than the minimum required 44px for mouse/trackpad interaction.",
-          "suggestion": "Increase the height of the interactive element to at least 44px."
-        }
-      ],
-      "overall": "The component violates touch target size guidelines due to insufficient vertical dimension for user interaction."
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
     },
     {
       "component": "chrome_local_Overlay_VisualizerBars_Empty_Levels.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Few_Bars.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Many_Bars.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Quiet_Bars.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Router_Mode.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Router_Mode_All_Max.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_Overlay_VisualizerBars_Router_Mode_Many_Bars.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Custom_Class_Name.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Info_Badge.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Number_Badge.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Primary.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Secondary.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Status_Badge.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_Success.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Badge_With_Title.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Danger.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Danger_Ghost.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Disabled.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Disabled_Danger.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Ghost.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Large.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Medium.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Primary.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Primary_Soft.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Secondary.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Button_Small.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Compact.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Default.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Disabled.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Disabled_With_Value.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Email_Input.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Number_Input.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Password_Input.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_Search_Input.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Input_With_Value.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_At_Maximum.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_At_Minimum.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Default.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Disabled.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Grouped.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Hidden_Value.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Inline_Description.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Integer_Range.png",
       "violations": [
         {
           "rule": "Touch target size",
           "severity": "high",
-          "description": "Interactive element (black oval) has height less than required minimum of 44px",
-          "suggestion": "Increase the height of the interactive element to at least 44px"
+          "description": "The slider knob (interactive element) has a diameter smaller than 44px, making it difficult to interact with.",
+          "suggestion": "Increase the knob's size to at least 44px in diameter to meet touch target requirements."
         }
       ],
-      "overall": "The primary interactive element is too small for touch targets as per HIG, compromising usability."
+      "overall": "Slider knob is too small for touch targets, violating the HIG's minimum size requirement."
+    },
+    {
+      "component": "chrome_local_UI_Slider_Percentage_Range.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Checked.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Disabled.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Disabled_Checked.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Grouped.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Inline_Description.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Tooltip_Description.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Unchecked.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
+    },
+    {
+      "component": "chrome_local_UI_ToggleSwitch_Updating.png",
+      "violations": [],
+      "overall": "Error: The operation timed out.",
+      "error": "The operation timed out."
     }
   ],
   "summary": {
-    "totalViolations": 2,
-    "highSeverity": 2,
+    "totalViolations": 1,
+    "highSeverity": 1,
     "mediumSeverity": 0,
     "lowSeverity": 0,
     "perComponent": {
-      "chrome_local_Overlay_VisualizerBars_All_Max_Bars.png": 1,
-      "chrome_local_Overlay_VisualizerBars_Empty_Levels.png": 1
+      "chrome_local_Overlay_VisualizerBars_All_Max_Bars.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Empty_Levels.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Few_Bars.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Many_Bars.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Quiet_Bars.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Router_Mode.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Router_Mode_All_Max.png": 0,
+      "chrome_local_Overlay_VisualizerBars_Router_Mode_Many_Bars.png": 0,
+      "chrome_local_UI_Badge_Custom_Class_Name.png": 0,
+      "chrome_local_UI_Badge_Info_Badge.png": 0,
+      "chrome_local_UI_Badge_Number_Badge.png": 0,
+      "chrome_local_UI_Badge_Primary.png": 0,
+      "chrome_local_UI_Badge_Secondary.png": 0,
+      "chrome_local_UI_Badge_Status_Badge.png": 0,
+      "chrome_local_UI_Badge_Success.png": 0,
+      "chrome_local_UI_Badge_With_Title.png": 0,
+      "chrome_local_UI_Button_Danger.png": 0,
+      "chrome_local_UI_Button_Danger_Ghost.png": 0,
+      "chrome_local_UI_Button_Disabled.png": 0,
+      "chrome_local_UI_Button_Disabled_Danger.png": 0,
+      "chrome_local_UI_Button_Ghost.png": 0,
+      "chrome_local_UI_Button_Large.png": 0,
+      "chrome_local_UI_Button_Medium.png": 0,
+      "chrome_local_UI_Button_Primary.png": 0,
+      "chrome_local_UI_Button_Primary_Soft.png": 0,
+      "chrome_local_UI_Button_Secondary.png": 0,
+      "chrome_local_UI_Button_Small.png": 0,
+      "chrome_local_UI_Input_Compact.png": 0,
+      "chrome_local_UI_Input_Default.png": 0,
+      "chrome_local_UI_Input_Disabled.png": 0,
+      "chrome_local_UI_Input_Disabled_With_Value.png": 0,
+      "chrome_local_UI_Input_Email_Input.png": 0,
+      "chrome_local_UI_Input_Number_Input.png": 0,
+      "chrome_local_UI_Input_Password_Input.png": 0,
+      "chrome_local_UI_Input_Search_Input.png": 0,
+      "chrome_local_UI_Input_With_Value.png": 0,
+      "chrome_local_UI_Slider_At_Maximum.png": 0,
+      "chrome_local_UI_Slider_At_Minimum.png": 0,
+      "chrome_local_UI_Slider_Default.png": 0,
+      "chrome_local_UI_Slider_Disabled.png": 0,
+      "chrome_local_UI_Slider_Grouped.png": 0,
+      "chrome_local_UI_Slider_Hidden_Value.png": 0,
+      "chrome_local_UI_Slider_Inline_Description.png": 0,
+      "chrome_local_UI_Slider_Integer_Range.png": 1,
+      "chrome_local_UI_Slider_Percentage_Range.png": 0,
+      "chrome_local_UI_ToggleSwitch_Checked.png": 0,
+      "chrome_local_UI_ToggleSwitch_Disabled.png": 0,
+      "chrome_local_UI_ToggleSwitch_Disabled_Checked.png": 0,
+      "chrome_local_UI_ToggleSwitch_Grouped.png": 0,
+      "chrome_local_UI_ToggleSwitch_Inline_Description.png": 0,
+      "chrome_local_UI_ToggleSwitch_Tooltip_Description.png": 0,
+      "chrome_local_UI_ToggleSwitch_Unchecked.png": 0,
+      "chrome_local_UI_ToggleSwitch_Updating.png": 0
     }
   }
 }
