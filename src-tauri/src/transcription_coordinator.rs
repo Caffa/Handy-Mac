@@ -671,8 +671,8 @@ impl CoordinatorCore {
                         let mut drop_pending = false;
                         if let Some(pending) = self.pending_press.as_mut() {
                             if pending.binding_id == binding_id && !pending.locked {
-                                let held = received_at
-                                    .saturating_duration_since(pending.pressed_at);
+                                let held =
+                                    received_at.saturating_duration_since(pending.pressed_at);
                                 if activation == ShortcutActivation::PushToTalk
                                     || held >= effective_threshold
                                 {
@@ -707,13 +707,10 @@ impl CoordinatorCore {
                     // (upstream c6fa60da).
                     if classification == BusyAction::Forget
                         && !external
-                        && self
-                            .pending_press
-                            .as_ref()
-                            .is_some_and(|p| {
-                                received_at.saturating_duration_since(p.pressed_at)
-                                    < self.stop_press_grace
-                            })
+                        && self.pending_press.as_ref().is_some_and(|p| {
+                            received_at.saturating_duration_since(p.pressed_at)
+                                < self.stop_press_grace
+                        })
                     {
                         info!(
                             "Press for '{}' swallowed within stop-press grace of the pending press: pending press survives",

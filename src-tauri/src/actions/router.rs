@@ -610,10 +610,7 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                             // as the transcribe path.
                             crate::notices::raise(
                                 &ah,
-                                Notice::new(
-                                    NoticeCode::MicrophoneSilent,
-                                    NoticeSource::Dictation,
-                                ),
+                                Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation),
                             );
 
                             let duration_secs = raw_sample_count as f32 / 16000.0;
@@ -1203,10 +1200,7 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                 // its transcript): end any notice an earlier
                                 // session left before this one can add its
                                 // own.
-                                crate::notices::clear(
-                                    &ah_for_router,
-                                    NoticeSource::Dictation,
-                                );
+                                crate::notices::clear(&ah_for_router, NoticeSource::Dictation);
                                 if let (Some(ref s), Some(tracker)) = (
                                     &sid_for_router,
                                     ah_for_router.try_state::<Arc<SessionTracker>>(),
@@ -1272,10 +1266,7 @@ impl super::ShortcutAction for TranscribeWithRouterAction {
                                     // The dictation succeeded and was pasted:
                                     // end any notice an earlier session left
                                     // before this one can add its own.
-                                    crate::notices::clear(
-                                        &ah_for_paste,
-                                        NoticeSource::Dictation,
-                                    );
+                                    crate::notices::clear(&ah_for_paste, NoticeSource::Dictation);
                                     utils::hide_recording_overlay(&ah_for_paste);
                                     set_tray_state(&ah_for_paste, TrayIconState::Idle);
                                 });

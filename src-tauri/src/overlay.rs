@@ -513,8 +513,8 @@ pub fn set_overlay_caption_content_height(app: AppHandle, height: f64) -> Result
         let apply_resize = {
             let window = overlay_window.clone();
             move || {
-                let _ = window
-                    .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+                let _ =
+                    window.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
                 let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
                     width: actual_width,
                     height: actual_height,
@@ -964,7 +964,8 @@ fn overlay_window_y(
     match position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            let y0 = monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET
+            let y0 = monitor_y + monitor_height
+                - OVERLAY_BOTTOM_OFFSET
                 - (OVERLAY_PILL_HEIGHT + 4.0) * overlay_scale;
             if is_live_captions_geometry {
                 // Bottom-anchored live-captions window on macOS: bottom
@@ -2318,12 +2319,24 @@ mod tests {
         reset_caption_content_height();
 
         assert_eq!(
-            overlay_window_height_for_state("recording", &OverlayMode::Transcribe, 1.0, 1080.0, None),
+            overlay_window_height_for_state(
+                "recording",
+                &OverlayMode::Transcribe,
+                1.0,
+                1080.0,
+                None
+            ),
             OVERLAY_LIVE_CAPTIONS_HEIGHT,
             "scale 1: no override → 280 base"
         );
         assert_eq!(
-            overlay_window_height_for_state("recording", &OverlayMode::Transcribe, 2.0, 1080.0, None),
+            overlay_window_height_for_state(
+                "recording",
+                &OverlayMode::Transcribe,
+                2.0,
+                1080.0,
+                None
+            ),
             OVERLAY_LIVE_CAPTIONS_HEIGHT * 2.0,
             "scale 2: no override → scaled base"
         );
@@ -2425,7 +2438,10 @@ mod tests {
 
         // Stored for the current session → Some.
         CAPTION_CONTENT_HEIGHT.store(600, Ordering::SeqCst);
-        CAPTION_HEIGHT_SESSION.store(OVERLAY_SESSION.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(
+            OVERLAY_SESSION.load(Ordering::SeqCst) as usize,
+            Ordering::SeqCst,
+        );
         assert_eq!(read_caption_content_height(), Some(600.0));
 
         // New recording bumps the session → the stale height is invisible.
@@ -2438,7 +2454,10 @@ mod tests {
 
         // Zero height reads as None even with a matching session tag.
         CAPTION_CONTENT_HEIGHT.store(0, Ordering::SeqCst);
-        CAPTION_HEIGHT_SESSION.store(OVERLAY_SESSION.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        CAPTION_HEIGHT_SESSION.store(
+            OVERLAY_SESSION.load(Ordering::SeqCst) as usize,
+            Ordering::SeqCst,
+        );
         assert_eq!(read_caption_content_height(), None);
     }
 
@@ -2476,10 +2495,8 @@ mod tests {
     #[test]
     fn overlay_window_y_bottom_matches_legacy_formula() {
         for scale in [1.0, 2.0] {
-            let expected = 100.0 + 900.0
-                - OVERLAY_BOTTOM_OFFSET
-                - OVERLAY_PILL_HEIGHT * scale
-                - 4.0 * scale;
+            let expected =
+                100.0 + 900.0 - OVERLAY_BOTTOM_OFFSET - OVERLAY_PILL_HEIGHT * scale - 4.0 * scale;
             assert_eq!(
                 overlay_window_y(
                     &OverlayPosition::Bottom,
