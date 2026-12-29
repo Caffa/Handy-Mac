@@ -54,6 +54,9 @@ impl NoiseSuppressionLevel {
 ///
 /// # Usage
 /// ```no_run
+/// use handy_app_lib::audio_toolkit::NoiseSuppressor;
+/// use handy_app_lib::settings::NoiseSuppressionLevel;
+/// # let noisy_frame = vec![0.0f32; 480]; // one 30 ms frame at 16 kHz
 /// let mut ns = NoiseSuppressor::new(NoiseSuppressionLevel::Medium);
 /// let clean_frame = ns.process(&noisy_frame);
 /// ```
