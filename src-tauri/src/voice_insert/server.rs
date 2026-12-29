@@ -44,6 +44,11 @@ pub trait InsertDeps {
     /// routes that leave the registry buffer unfinalized (cancel,
     /// coordinator timeouts, panic recovery, USB cycle) still answer 409.
     fn is_recording(&self) -> bool;
+    /// True only while the coordinator is in `AppState::Recording` for the
+    /// router binding (`transcribe_with_router`). /state labels these
+    /// `"mode":"router"` so clients can tell router recordings apart from
+    /// direct transcriptions.
+    fn is_router_recording(&self) -> bool;
     /// Record a token against the active recording.
     /// `Err(RegistryError::NotRecording)` maps to HTTP 409,
     /// `Err(RegistryError::BufferFull)` to HTTP 413.
@@ -96,12 +101,17 @@ pub fn handle_request(
             if !bearer_ok(auth_header, expected_token) {
                 return (401, error_body("unauthorized"));
             }
-            let state = if deps.is_recording() {
-                "recording"
+            // Router recordings additionally report `"mode":"router"`; the
+            // literal keeps the documented key order (serde_json sorts map
+            // keys). Plain recording and idle bodies are unchanged.
+            let body = if deps.is_router_recording() {
+                r#"{"state":"recording","mode":"router"}"#.to_string()
+            } else if deps.is_recording() {
+                json!({ "state": "recording" }).to_string()
             } else {
-                "idle"
+                json!({ "state": "idle" }).to_string()
             };
-            (200, json!({ "state": state }).to_string())
+            (200, body)
         }
         "/insert" => {
             if method != "POST" {
@@ -331,6 +341,16 @@ impl<R: tauri::Runtime> InsertDeps for AppInsertDeps<R> {
         )
     }
 
+    fn is_router_recording(&self) -> bool {
+        use crate::transcription_coordinator::{AppState, TranscriptionCoordinator};
+        // Router iff the recording came from the router binding; plain
+        // transcribe (and every other binding) keeps the un-modeled body.
+        matches!(
+            tauri::Manager::state::<TranscriptionCoordinator>(&self.app).get_state(),
+            AppState::Recording { binding_id, .. } if binding_id == "transcribe_with_router"
+        )
+    }
+
     fn record_token(&self, text: &str) -> Result<(), RegistryError> {
         match tauri::Manager::try_state::<Arc<VoiceInsertRegistry>>(&self.app) {
             Some(registry) => {
@@ -411,15 +431,21 @@ mod tests {
     use std::net::Shutdown;
     use std::time::Duration;
 
-    /// Test fake: recording flag + recorded-token log.
+    /// Test fake: recording mode flags + recorded-token log.
     struct FakeDeps {
         recording: bool,
+        /// Router binding recording (only meaningful while `recording`).
+        router: bool,
         recorded: Arc<RwLock<Vec<String>>>,
     }
 
     impl InsertDeps for FakeDeps {
         fn is_recording(&self) -> bool {
             self.recording
+        }
+
+        fn is_router_recording(&self) -> bool {
+            self.recording && self.router
         }
 
         fn record_token(&self, text: &str) -> Result<(), RegistryError> {
@@ -443,6 +469,10 @@ mod tests {
             self.recording
         }
 
+        fn is_router_recording(&self) -> bool {
+            false
+        }
+
         fn record_token(&self, text: &str) -> Result<(), RegistryError> {
             self.registry.record_token(text)
         }
@@ -453,6 +483,20 @@ mod tests {
         (
             FakeDeps {
                 recording,
+                router: false,
+                recorded: Arc::clone(&recorded),
+            },
+            recorded,
+        )
+    }
+
+    /// Recording fake for a `transcribe_with_router` (router) recording.
+    fn fake_router() -> (FakeDeps, Arc<RwLock<Vec<String>>>) {
+        let recorded = Arc::new(RwLock::new(Vec::new()));
+        (
+            FakeDeps {
+                recording: true,
+                router: true,
                 recorded: Arc::clone(&recorded),
             },
             recorded,
@@ -586,6 +630,9 @@ mod tests {
         struct AlwaysOkDeps;
         impl InsertDeps for AlwaysOkDeps {
             fn is_recording(&self) -> bool {
+                false
+            }
+            fn is_router_recording(&self) -> bool {
                 false
             }
             fn record_token(&self, _text: &str) -> Result<(), RegistryError> {
@@ -749,6 +796,38 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert_eq!(body, r#"{"state":"idle"}"#);
+    }
+
+    #[test]
+    fn state_endpoint_reports_router_recording_with_mode() {
+        let (deps, _) = fake_router();
+        let (status, body) = handle_request(
+            "GET",
+            "/state",
+            Some(&format!("Bearer {TOKEN}")),
+            b"",
+            &deps,
+            TOKEN,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"state":"recording","mode":"router"}"#);
+    }
+
+    #[test]
+    fn state_endpoint_plain_recording_body_is_unchanged() {
+        // Regression guard: router mode must not alter the plain transcribe
+        // body — byte-exact `{"state":"recording"}`, no `mode` key.
+        let (deps, _) = fake(true);
+        let (status, body) = handle_request(
+            "GET",
+            "/state",
+            Some(&format!("Bearer {TOKEN}")),
+            b"",
+            &deps,
+            TOKEN,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"state":"recording"}"#);
     }
 
     // ── socket-level integration tests ────────────────────────────────
