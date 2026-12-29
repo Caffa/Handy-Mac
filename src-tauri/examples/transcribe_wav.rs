@@ -90,6 +90,8 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         &transcribe_cpp::ModelOptions {
             backend: transcribe_cpp::Backend::Auto,
             device: None,
+            no_mmap: false,
+            metadata_only: false,
         },
     )?;
     let mut session = model.session()?;
