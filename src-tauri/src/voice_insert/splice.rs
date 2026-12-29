@@ -25,7 +25,14 @@
 //! commas/semicolons/colons attach with one space. The tidy is join-local
 //! and conservative: token text is never mutated, CJK-mark joins and
 //! newline-adjacent joins are byte-level no-ops, and dictations without
-//! tokens are untouched. On a whitespace-only lead the post-token side
+//! tokens are untouched. Token text itself is never mutated, but the first
+//! following base word may be lowercased at a sentence-adjacent join — when
+//! (a) the trimmed output-so-far ends sentence-final, (b) the lead is
+//! whitespace-only (no punctuation will render after the token), and (c) the
+//! base char at the join's `lead_end` is an ASCII uppercase letter. That
+//! capital is an ASR artifact of the insert pause (bug row 62949); exactly
+//! one char is lowercased, and no other base text is touched. On a
+//! whitespace-only lead the post-token side
 //! falls back to the pre-existing pad rules verbatim, but the pre-token
 //! strip still applies when the gate is satisfied by the token's own
 //! lowercase text.
@@ -346,7 +353,7 @@ fn strip_pre_token_punct(out: &mut String, base_run_start: usize, continues: boo
 /// which is exactly how the `]] ,` artifact was born.
 pub(super) fn insert_token_at(
     out: &mut String,
-    base_chars: &[char],
+    base_chars: &mut [char],
     copied: &mut usize,
     text: &str,
     base_run_start: usize,
@@ -360,6 +367,28 @@ pub(super) fn insert_token_at(
         .is_some_and(|join| sentence_continues(join, text));
 
     strip_pre_token_punct(out, base_run_start, continues);
+
+    // Sentence-adjacent join (bug row 62949): when the trimmed output so far
+    // ends sentence-final, the lead is whitespace-only (no punctuation will
+    // render after the token), and the next base word starts with an ASCII
+    // uppercase letter, that capital is an ASR artifact of the pause —
+    // lowercase it in the base chars so the remainder copy renders it.
+    // Token text itself is never touched.
+    let lowercase_next = join.as_ref().is_some_and(|join| {
+        join.punct.is_empty()
+            && out
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(is_sentence_final)
+            && base_chars
+                .get(join.lead_end)
+                .is_some_and(|&c| c.is_ascii_uppercase())
+    });
+    if lowercase_next {
+        let lead_end = join.as_ref().map_or(0, |join| join.lead_end);
+        base_chars[lead_end] = base_chars[lead_end].to_ascii_lowercase();
+    }
 
     if !out.is_empty() && !out.ends_with(char::is_whitespace) {
         out.push(' ');
@@ -573,7 +602,7 @@ pub fn splice_tokens_with_timeline(
         return base.to_string();
     }
 
-    let base_chars: Vec<char> = base.chars().collect();
+    let mut base_chars: Vec<char> = base.chars().collect();
     let base_len = base_chars.len();
 
     let mut out = String::with_capacity(base.len());
@@ -588,7 +617,7 @@ pub fn splice_tokens_with_timeline(
         copy_base_chars_up_to(&base_chars, &mut out, &mut copied, index);
         insert_token_at(
             &mut out,
-            &base_chars,
+            &mut base_chars,
             &mut copied,
             &token.text,
             base_run_start,
@@ -614,7 +643,7 @@ pub fn splice_display(live_text: &str, tokens: &[InjectedToken]) -> String {
         return live_text.to_string();
     }
 
-    let live_chars: Vec<char> = live_text.chars().collect();
+    let mut live_chars: Vec<char> = live_text.chars().collect();
     let live_len = live_chars.len();
 
     let mut out = String::with_capacity(live_text.len());
@@ -626,7 +655,7 @@ pub fn splice_display(live_text: &str, tokens: &[InjectedToken]) -> String {
         copy_base_chars_up_to(&live_chars, &mut out, &mut copied, index);
         insert_token_at(
             &mut out,
-            &live_chars,
+            &mut live_chars,
             &mut copied,
             &token.text,
             base_run_start,
@@ -872,10 +901,13 @@ mod tests {
 
     #[test]
     fn pre_strip_gated_off_by_capital_continuation() {
-        // "Then" is capitalized: a genuine sentence boundary — the dot and
-        // the capital both survive untouched.
+        // "Then" is capitalized: a genuine sentence boundary — the dot
+        // survives untouched. The capital itself is now lowercased: at a
+        // sentence-adjacent whitespace-only join it reads as the ASR pause
+        // artifact from bug row 62949 (2026-12-29) — expectation flipped
+        // for that motivating case.
         let out = splice_display("I was done. Then we", &[token("[[X]]", 11, 0)]);
-        assert_eq!(out, "I was done. [[X]] Then we");
+        assert_eq!(out, "I was done. [[X]] then we");
     }
 
     #[test]
@@ -1028,11 +1060,14 @@ mod tests {
 
     #[test]
     fn pre_and_post_gated_off_by_capital_continuation() {
-        // Test matrix 10b: capital continuation gates off both sides at
+        // Test matrix 10b: capital continuation gates off both tidy sides at
         // once — the pre-token dot stays in place and no post artifact
-        // cleanup fires.
+        // cleanup fires. The capital is still lowercased at the
+        // sentence-adjacent whitespace-only join (ASR pause artifact, bug
+        // row 62949 (2026-12-29) — expectation flipped for that motivating
+        // case).
         let out = splice_display("as I said in. Then we", &[token("[[X]]", 13, 0)]);
-        assert_eq!(out, "as I said in. [[X]] Then we");
+        assert_eq!(out, "as I said in. [[X]] then we");
     }
 
     #[test]
@@ -1091,6 +1126,88 @@ mod tests {
         // naive out-tail scan would eat: "a [[X1] [[x2]] b").
         let out = splice_display("a. b", &[token("[[X1]].", 2, 0), token("[[x2]]", 2, 0)]);
         assert_eq!(out, "a [[X1]]. [[x2]] b");
+    }
+
+    // --- Sentence-adjacent capital lowercase (bug row 62949) ---
+
+    #[test]
+    fn sentence_adjacent_capital_lowercased_after_token() {
+        // Bug row 62949 (2026-12-29) repro: the token lands right after a
+        // sentence boundary and ASR capitalized the next word mid-sentence.
+        // Conditions (a) output ends '.', (b) whitespace-only lead,
+        // (c) 'H' ASCII uppercase all hold → "had".
+        let out = splice_display(
+            "They were children. Had 12 fuels.",
+            &[token("[[Char - Si Zonglian|Zonglian]]", 20, 0)],
+        );
+        assert_eq!(
+            out,
+            "They were children. [[Char - Si Zonglian|Zonglian]] had 12 fuels."
+        );
+    }
+
+    #[test]
+    fn sentence_adjacent_capital_lowercased_finalize_path() {
+        // Finalize-path twin of the bug repro through the fraction anchor
+        // (19/33 lands on the whitespace before "Had"; the word-boundary
+        // snap keeps it there) — same lowercase via the remainder copy.
+        let base = "They were children. Had 12 fuels.";
+        let out = splice_tokens_with_timeline(
+            base,
+            &[token("[[X]]", 19, 0)],
+            &AnchorTotals {
+                total_chars: base.chars().count(),
+                total_ms: 0,
+                total_clip_ms: None,
+                leading_pad_ms: 0,
+            },
+            None,
+        );
+        assert_eq!(out, "They were children. [[X]] had 12 fuels.");
+    }
+
+    #[test]
+    fn genuine_punct_after_token_position_keeps_capital() {
+        // Boundary: the genuine sentence-final mark renders after the token
+        // (join.punct non-empty), so the capital is truly sentence-initial —
+        // condition (b) fails and the output is unchanged.
+        let out = splice_display("back to. It anchored", &[token("[[Zettelkasten]]", 7, 0)]);
+        assert_eq!(out, "back to [[Zettelkasten]]. It anchored");
+    }
+
+    #[test]
+    fn next_word_lowercase_or_digit_leaves_join_unchanged() {
+        // Condition (c) fails: the next base char is not an ASCII uppercase
+        // letter, so the new rule adds nothing. Both outputs are the
+        // pre-fix renders — in the lowercase variant the pre-token strip's
+        // own lowercase-continuation gate still removes the artifact dot
+        // (documented behavior, unchanged by this rule); the digit variant
+        // is byte-identical.
+        let lower = splice_display(
+            "They were children. had 12 fuels.",
+            &[token("[[X]]", 20, 0)],
+        );
+        assert_eq!(lower, "They were children [[X]] had 12 fuels.");
+        let digit = splice_display("They were children. 12 fuels.", &[token("[[X]]", 20, 0)]);
+        assert_eq!(digit, "They were children. [[X]] 12 fuels.");
+    }
+
+    #[test]
+    fn token_at_text_start_keeps_capital() {
+        // Condition (a) fails: nothing precedes the token, so there is no
+        // sentence-adjacent join — the capital is genuine and kept.
+        let out = splice_display("Had 12 fuels.", &[token("[[X]]", 0, 0)]);
+        assert_eq!(out, "[[X]] Had 12 fuels.");
+    }
+
+    #[test]
+    fn token_own_trailing_period_is_not_the_lowercase_trigger() {
+        // The token's own trailing '.' is token text — never mutated — and
+        // must not count as condition (a)'s sentence-final trigger (that is
+        // measured on the output before the token). "Then" keeps its
+        // capital and "[[X]]." passes through byte-identical.
+        let out = splice_display("as I said in Then we", &[token("[[X]].", 12, 0)]);
+        assert_eq!(out, "as I said in [[X]]. Then we");
     }
 
     // --- Chunk timelines (audio-time anchors) ---

@@ -146,7 +146,7 @@ fn splice_at_indices(base: &str, placements: &[(usize, &str)]) -> String {
     if placements.is_empty() {
         return base.to_string();
     }
-    let chars: Vec<char> = base.chars().collect();
+    let mut chars: Vec<char> = base.chars().collect();
     let len = chars.len();
     let mut out = String::with_capacity(base.len());
     let mut copied = 0usize;
@@ -154,7 +154,7 @@ fn splice_at_indices(base: &str, placements: &[(usize, &str)]) -> String {
         let index = index.min(len).max(copied);
         let base_run_start = out.len();
         copy_base_chars_up_to(&chars, &mut out, &mut copied, index);
-        insert_token_at(&mut out, &chars, &mut copied, text, base_run_start);
+        insert_token_at(&mut out, &mut chars, &mut copied, text, base_run_start);
     }
     copy_base_chars_up_to(&chars, &mut out, &mut copied, len);
     out
